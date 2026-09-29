@@ -1145,6 +1145,13 @@ export class VscodeTerminalManager implements ITerminalPool {
           if (session.status === 'running') {
             log.info({ id: session.id, timeoutMs: opts.timeoutMs }, 'session timeout; continuing');
             process.continue();
+            // 零输出超时：疑似卡在输入等待（含 PS2）→ 若跑在沙箱复用终端上，标记脏，
+            // 下一条前台命令执行前自动 Ctrl+C 清理（与前台超时同策略；会话状态已报 killed，
+            // 此处使实际终端状态与报告对齐，避免后续命令被吞）
+            if (!session.output.trim() && terminalInfo === this.sandboxTerminal) {
+              this.sandboxTerminalDirty = true;
+              log.warn({ id: session.id }, 'background zero-output timeout; sandbox terminal marked dirty');
+            }
             process.emit('completed', { exitCode: null, signal: 'SIGTERM' });
           }
         }, opts.timeoutMs);

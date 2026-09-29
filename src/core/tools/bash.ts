@@ -471,8 +471,11 @@ const INCOMPLETE_PARSE_RE =
  * 用与终端一致的 shell 做 `-n` 语法解析，只拦截「解析不完整（EOF 类）」命令——
  * 它们在交互终端会卡在 PS2 等待输入，导致工具超时并污染后续命令。
  * 其它语法错误放行（执行时立即退出、不会卡死）；检查机制自身失败一律放行（fail-open）。
+ *
+ * 导出供其他向交互终端发送命令的入口复用（如 panel「↪终端」重放），
+ * 防止历史会话中的坏命令绕过工具层预检直接卡死用户终端。
  */
-async function checkCommandParseComplete(
+export async function checkCommandParseComplete(
   command: string,
 ): Promise<{ incomplete: false } | { incomplete: true; detail: string }> {
   if (process.platform === 'win32') return { incomplete: false };

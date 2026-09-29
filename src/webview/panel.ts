@@ -73,6 +73,7 @@ import {
 } from '../core/storage/index.js';
 import { TaskLoop } from '../core/task/loop.js';
 import { ToolRegistry, ToolRunner } from '../core/tools/registry.js';
+import { checkCommandParseComplete } from '../core/tools/bash.js';
 import { classifyCommand } from '../core/tools/safety-classifier.js';
 import {
   ReadFileTool,
@@ -2107,14 +2108,27 @@ export class DualMindChatPanel {
           const cmd = msg.command;
           if (cmd) {
             const cwd = msg.cwd ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
-            this.terminalManager.runCommandOnUserTerminal(
-              {
-                command: cmd,
-                cwd,
-              },
-              { allowMultilineShellIntegration: true },
-            ).catch((e: unknown) => {
-              log.error({ err: String(e) }, 'open_terminal failed');
+            // 语法完整性预检（与 bash 工具侧同源）：历史会话中的坏命令（未闭合引号/反引号，
+            // 如 2026-09-29 实测案例）经「↪终端」重放会让用户终端卡在 PS2 续行等待，此处拦截。
+            void checkCommandParseComplete(cmd).then((check) => {
+              if (check.incomplete) {
+                log.warn({ cmd: cmd.slice(0, 120) }, 'open_terminal blocked: incomplete shell parse');
+                void vscode.window.showWarningMessage(
+                  `已阻止发送到终端：命令语法不完整（${check.detail}）。未闭合的引号/反引号会使终端卡在续行等待，请修正后重试。`,
+                );
+                return;
+              }
+              this.terminalManager
+                .runCommandOnUserTerminal(
+                  {
+                    command: cmd,
+                    cwd,
+                  },
+                  { allowMultilineShellIntegration: true },
+                )
+                .catch((e: unknown) => {
+                  log.error({ err: String(e) }, 'open_terminal failed');
+                });
             });
           }
         }
