@@ -356,4 +356,23 @@ describe('BashTool · 超时语义（TOOL.EXEC.TIMEOUT，与普通失败区分�
     expect(r.errorCode).toBe(ErrorCodes.TOOL_EXEC_FAILED);
     expect(r.content).not.toContain('[timeout]');
   });
+
+  it('grep 无匹配（exit=1）→ 附 grep 语义诊断（仍为失败状态）', async () => {
+    const tool = new BashTool({ terminalManager: createMockTerminalManager() } as BashToolDeps);
+    await fs.writeFile(path.join(tmpRoot, 'sample.md'), 'hello\n', 'utf-8');
+    const r = await tool.execute({ command: "grep -c '不存在xyz' sample.md" }, ctx());
+    expect(r.ok).toBe(false);
+    expect(r.display?.exitCode).toBe(1);
+    expect(r.content).toContain('无匹配');
+    expect(r.content).toContain('|| true');
+  });
+
+  it('非 grep 的 exit=1 → 附通用结果性退出码诊断', async () => {
+    const tool = new BashTool({ terminalManager: createMockTerminalManager() } as BashToolDeps);
+    const r = await tool.execute({ command: 'node -e "process.exit(1)"' }, ctx());
+    expect(r.ok).toBe(false);
+    expect(r.display?.exitCode).toBe(1);
+    expect(r.content).toContain('结果性');
+    expect(r.content).toContain('|| true');
+  });
 });

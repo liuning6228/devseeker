@@ -860,8 +860,9 @@ export class VscodeTerminalManager implements ITerminalPool {
       // cwd 对齐：复用单例终端的 cwd 会漂移（用户手动 cd / 上条命令内嵌 cd 残留）
       const runPromise = process.run(terminalInfo.terminal, command, opts.cwd);
 
+      let timerId: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<TerminalCompletionDetails>((resolve) => {
-        setTimeout(() => {
+        timerId = setTimeout(() => {
           timedOut = true;
           process.continue();
           // 零输出超时：大概率 shell 卡在 PS2 续行等待（未闭合引号/反引号），
@@ -882,6 +883,11 @@ export class VscodeTerminalManager implements ITerminalPool {
       });
 
       const details = await Promise.race([completionPromise, timeoutPromise]);
+      // 命令已完成（completionPromise 胜出）→ 清除超时定时器，
+      // 防止定时器在函数已返回后仍触发并错误标记终端为脏
+      // （实测：git commit -q 等零输出命令 shell integration 自然完成后，
+      //  未清除的定时器仍会触发 zero-output 误报）
+      clearTimeout(timerId);
 
       return {
         output: output.trimEnd(),
@@ -969,8 +975,9 @@ export class VscodeTerminalManager implements ITerminalPool {
       // cwd 对齐：用户可见终端复用后 cwd 易被用户手动 cd 漂移
       const runPromise = process.run(terminalInfo.terminal, command, opts.cwd);
 
+      let timerId: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<TerminalCompletionDetails>((resolve) => {
-        setTimeout(() => {
+        timerId = setTimeout(() => {
           timedOut = true;
           process.continue();
           // 零输出超时：大概率 shell 卡在 PS2 续行等待 → 标记脏，下一条命令前清理
@@ -989,6 +996,8 @@ export class VscodeTerminalManager implements ITerminalPool {
       });
 
       const details = await Promise.race([completionPromise, timeoutPromise]);
+      // 同 runCommand：命令已完成时清除超时定时器，防止延迟回调误标终端脏
+      clearTimeout(timerId);
 
       return {
         output: output.trimEnd(),

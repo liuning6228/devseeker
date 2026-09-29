@@ -158,7 +158,7 @@ export interface BashToolDeps {
 export class BashTool implements ITool<BashArgs, ToolResult> {
   readonly name = 'bash';
   readonly description =
-    '在工作区根执行单行 shell 命令（Windows=PowerShell, 其他=sh）。返回合并的 stdout/stderr 与 exit code。有黑名单拦截（rm -rf、format、shutdown、git reset --hard、sudo 等）。command 必须是单行：多条语句用 ; 或 && 串接；需要多行脚本时先写入脚本文件再执行（含内嵌换行的命令无法可靠跟踪输出与退出码）。引号/反引号必须成对闭合：双引号内出现未配对的反引号（如 Markdown 代码块 ```）会被语法预检拒绝；包含反引号文本时用单引号包裹或转义。对于上传、下载、编译、打包等长时间执行的命令，请设置 is_background=true 避免超时，再用 get_terminal_output 等轮询获取结果。';
+    '在工作区根执行单行 shell 命令（Windows=PowerShell, 其他=sh）。返回合并的 stdout/stderr 与 exit code。有黑名单拦截（rm -rf、format、shutdown、git reset --hard、sudo 等）。command 必须是单行：多条语句用 ; 或 && 串接；需要多行脚本时先写入脚本文件再执行（含内嵌换行的命令无法可靠跟踪输出与退出码）。引号/反引号必须成对闭合：双引号内出现未配对的反引号（如 Markdown 代码块 ```）会被语法预检拒绝；包含反引号文本时用单引号包裹或转义。注意结果性退出码：grep 无匹配时退出码为 1（grep 约定 0=有匹配/1=无匹配/2=错误），若希望无匹配也按成功返回，命令末尾追加 " || true"（如 grep -c PAT file || true）；条件判断为假、diff 有差异同理。对于上传、下载、编译、打包等长时间执行的命令，请设置 is_background=true 避免超时，再用 get_terminal_output 等轮询获取结果。';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'destructive';
   // 由 ToolRunner 的 decideApproval 统一管理审批。
@@ -414,12 +414,23 @@ export class BashTool implements ITool<BashArgs, ToolResult> {
           `系统会在下一条命令执行前自动清理终端残留输入。重试前请先修正引号/反引号配对；` +
           `长任务请用 is_background=true + get_terminal_output 轮询，不要重复执行。\n`
         : '';
+      // 结果性退出码诊断（2026-09-29 实证）：grep 无匹配（exit=1）等“语义性失败”被反复
+      // 误读为命令异常，模型重试浪费轮次。exit=1 非异常信号时附注解释与惯用修法。
+      const exitCodeNote =
+        !ok && !timedOut && !hasSignal && !sandboxingDetected && exitCode === 1
+          ? /\bgrep\b/.test(command)
+            ? `[exit] 退出码 1：命令含 grep —— 很可能是「无匹配」（grep 约定：0=有匹配 / 1=无匹配 / 2=错误），并非命令异常。\n` +
+              `如需无匹配也按成功返回，可写 \`grep -c PATTERN FILE || true\`（或命令末尾追加 \` || true\`）。\n`
+            : `[exit] 退出码 1 属于「结果性」退出码（如条件判断为假 / 无匹配 / diff 有差异），不代表命令未执行。\n` +
+              `若该结果并非错误，可在命令末尾追加 \` || true\` 使其按成功返回。\n`
+          : '';
       const header =
         `$ ${preview(command)}\n` +
         `exit=${exitCodeStr}${result.signal ? ` signal=${result.signal}` : ''}` +
         `${escalationApproved ? ' [escalated]' : ''}\n` +
         multilineNote +
         timeoutNote +
+        exitCodeNote +
         `---\n`;
       const sandboxHint = sandboxingDetected
         ? `\n---\n> SANDBOXING suspected. If this failure is caused by sandbox restrictions (and NOT a syntax/dependency/logic error), you MAY retry the same command with required_permissions='all' to request a user approval.\n`
