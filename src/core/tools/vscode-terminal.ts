@@ -701,9 +701,10 @@ export class VscodeTerminalManager implements ITerminalPool {
   }
 
   /**
-   * 脏终端消毒（命令下发前调用）：上次命令超时零输出 → 疑似 shell 卡在 PS2 续行等待，
-   * 发送 ETX (Ctrl+C) 清除未闭合的残留输入，避免下一条命令被当作续行吞掉。
-   * 参考 VS Code TerminalInstance.runCommand 的 ETX 清理（terminalInstance.ts L1048-1055）。
+   * 脏终端消毒（用户可见终端，命令下发前调用）：上次命令超时零输出 → 疑似 shell 卡在
+   * PS2 续行等待，发送 ETX (Ctrl+C) 清除未闭合的残留输入。
+   * 沙箱终端改用更强的「销毁重建」策略（见 recreateSandboxTerminalIfDirty）：
+   * 用户可见终端不宜直接 dispose（可能含用户自己的会话/滚动历史），保留 ETX 轻量清理。
    */
   private async sanitizeTerminalIfDirty(
     which: 'sandbox' | 'user',
@@ -720,6 +721,31 @@ export class VscodeTerminalManager implements ITerminalPool {
       log.warn({ which }, 'dirty terminal sanitized: ETX sent to clear stale input (possible PS2 wait)');
     } catch (e) {
       log.warn({ which, err: String(e) }, 'terminal sanitize failed');
+    }
+  }
+
+  /**
+   * 脏沙箱终端重建（命令下发前调用）：上次命令超时零输出 → 终端状态不可信：
+   * - shell 侧可能残留 PS2 续行输入（未闭合引号/反引号类命令）；
+   * - VS Code 侧 shell integration 可能丢失执行绑定（read() 流永不结束的已知竞态，
+   *   见 microsoft/vscode#316556 等）。
+   * 直接销毁旧终端并在下次执行时重建：一次性复位 shell 输入 + shell integration 执行队列。
+   * 旧实现只发 ETX 仅能清 shell 侧，VS Code 侧挂起状态会累积——2026-09-29 实证：
+   * 同一命令文本一成一败（约 6% 间歇命中），ETX 后仍反复复发。
+   */
+  private async recreateSandboxTerminalIfDirty(): Promise<void> {
+    if (!this.sandboxTerminalDirty) return;
+    this.sandboxTerminalDirty = false;
+    const old = this.sandboxTerminal;
+    this.sandboxTerminal = undefined;
+    this.sandboxShellIntegrationReady = false;
+    if (old) {
+      try {
+        old.terminal.dispose();
+        log.warn('dirty sandbox terminal disposed; a fresh one will be created for next command');
+      } catch (e) {
+        log.warn({ err: String(e) }, 'dirty sandbox terminal dispose failed');
+      }
     }
   }
 
@@ -793,6 +819,10 @@ export class VscodeTerminalManager implements ITerminalPool {
       return this.runCommandFallback(opts);
     }
 
+    // 脏终端重建：上次命令超时零输出（终端状态存疑）→ 先销毁旧沙箱终端，
+    // 由 getOrCreateTerminal 重建新终端，一次性复位 shell + shell integration 状态
+    await this.recreateSandboxTerminalIfDirty();
+
     // 获取/创建 VS Code 终端（沙箱单终端）
     const terminalInfo = await this.getOrCreateTerminal(opts.cwd);
 
@@ -810,8 +840,6 @@ export class VscodeTerminalManager implements ITerminalPool {
     }
 
     // 有 shell integration → 在沙箱终端中执行
-    // 脏终端消毒：上次超时零输出（疑似 PS2 卡死）→ 先 Ctrl+C 清理残留输入再下发
-    await this.sanitizeTerminalIfDirty('sandbox', terminalInfo.terminal);
     terminalInfo.busy = true;
     terminalInfo.lastCommand = command;
     terminalInfo.lastActive = Date.now();
@@ -1185,6 +1213,8 @@ export class VscodeTerminalManager implements ITerminalPool {
       await this.executeFallback(session, opts);
       return;
     }
+    // 脏终端重建：后台命令共用同一沙箱终端，先消费脏标记避免命中卡死终端
+    await this.recreateSandboxTerminalIfDirty();
     const terminalInfo = await this.getOrCreateTerminal(opts.cwd);
     return this.executeInTerminalWithInfo(session, opts, terminalInfo);
   }

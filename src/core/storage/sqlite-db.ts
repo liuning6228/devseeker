@@ -222,14 +222,20 @@ class SqlJsDatabase implements SqliteDatabaseLike {
 
   private saveToDisk(): void {
     if (this.closed && this.inner === null) return;
+    const tmpPath = `${this.dbPath}.tmp-${process.pid}`;
     try {
       const data = this.inner.export();
       const dir = path.dirname(this.dbPath);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      fs.writeFileSync(this.dbPath, Buffer.from(data));
+      // 原子写：先写临时文件再 rename（同盘 rename 原子）。
+      // 2026-09-29 实证：旧实现直接 writeFileSync 覆写，进程在写盘中途被重启
+      //（窗口重载/扩展宿主重启）会留下截断文件 → 下次打开报 database disk image is malformed。
+      fs.writeFileSync(tmpPath, Buffer.from(data));
+      fs.renameSync(tmpPath, this.dbPath);
     } catch (e) {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
       log.error({ err: String(e), path: this.dbPath }, 'failed to save SQLite to disk');
     }
   }
@@ -468,9 +474,20 @@ async function defaultFactory(filePath: string): Promise<SqliteDatabaseLike> {
 
     let db: SqlJsInnerDb;
     if (fs.existsSync(filePath)) {
-      const buffer = fs.readFileSync(filePath);
-      db = new SQL.Database(buffer);
-      log.info({ path: filePath, size: buffer.length }, 'SQLite database loaded from disk (sql.js)');
+      try {
+        const buffer = fs.readFileSync(filePath);
+        db = new SQL.Database(buffer);
+        // 立即验证可读性：malformed 文件（多为历史非原子写被中断导致）
+        // 可能延迟到首次查询才报错，这里提前探测
+        db.exec('PRAGMA user_version');
+        log.info({ path: filePath, size: buffer.length }, 'SQLite database loaded from disk (sql.js)');
+      } catch (e) {
+        // 文件损坏 → 隔离备份 + 重建空库：避免此后每次操作都失败（2026-09-29 实证）
+        const quarantine = `${filePath}.corrupt-${Date.now()}`;
+        try { fs.renameSync(filePath, quarantine); } catch { /* ignore */ }
+        log.warn({ err: String(e), quarantine }, 'corrupt SQLite quarantined; recreating fresh database');
+        db = new SQL.Database();
+      }
     } else {
       db = new SQL.Database();
       log.info({ path: filePath }, 'SQLite database created (sql.js)');

@@ -146,6 +146,26 @@ describe('sqlite-db · openSqliteDatabase + applyMigrations', () => {
     expect(idx).toContain('idx_usage_sessionId');
     db.close();
   });
+
+  it('quarantines a corrupt db file and recreates a fresh usable one (malformed 自愈)', async () => {
+    // 2026-09-29 实证：非原子写被中断 → "database disk image is malformed"，
+    // 旧行为下此后每次操作都失败；现行为：隔离备份 + 重建空库
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sst-corrupt-'));
+    const dbPath = path.join(tmpDir, 'corrupt.sqlite');
+    await fs.writeFile(dbPath, Buffer.from('this is definitely not a sqlite database file'));
+
+    const db = await openSqliteDatabase({ dbPath });
+    const entries = await fs.readdir(tmpDir);
+    expect(entries.some((e) => e.startsWith('corrupt.sqlite.corrupt-'))).toBe(true);
+
+    // 重建后的库可用且可持久化
+    setMetaString(db, 'k1', 'v1');
+    expect(getMetaString(db, 'k1')).toBe('v1');
+    db.close();
+    const db2 = await openSqliteDatabase({ dbPath });
+    expect(getMetaString(db2, 'k1')).toBe('v1');
+    db2.close();
+  });
 });
 
 describe('sqlite-db · meta helpers', () => {

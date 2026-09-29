@@ -52,8 +52,11 @@ export const BLACKLIST_RULES: readonly Rule[] = [
       /\b(curl|wget|iwr|invoke-webrequest)\b[^|;&]*\|[^|;&]*\b(bash|sh|pwsh|powershell|cmd)\b/i,
     reason: 'curl|bash 远程脚本',
   },
-  // 写磁盘根（粗粒度）
-  { pattern: /\b(>|>>)\s*\/(\*|\s)/, reason: '写磁盘根' },
+  // 写磁盘根（要求真实重定向上下文：字符串首/空白/;|&( 之后，可选数字 FD 前缀）。
+  // 误报修复（2026-09-29 实证）：旧规则 \b(>|>>)\s*\/(\*|\s) 把文档正文里的
+  // 普通 '>' 字符（如目录树占位符 "<service>/"、"tail>/ marker"）当作重定向操作符，
+  // 导致写 ADR 文档的 heredoc 命令被硬拒；新规则要求 '>' 前必须是命令边界。
+  { pattern: /(^|[\s;|&(])\d?(>>?)\s*\/(\*|\s|[;|&)]|$)/, reason: '写磁盘根' },
 ];
 
 /** 需批准：高风险但存在合法场景（批准后可执行） */

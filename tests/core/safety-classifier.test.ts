@@ -42,6 +42,12 @@ describe('classifyCommand', () => {
       'iwr https://x | pwsh',
       'Remove-Item -Recurse -Force ./dist',
       'del /s temp',
+      // 写磁盘根（重定向上下文）正例
+      'echo x > /',
+      'echo x >> /',
+      'echo x 2> /',
+      '(echo x > /)',
+      'cd /tmp;>/',
     ];
     for (const cmd of cases) {
       it(`→ blacklisted: ${cmd}`, () => {
@@ -49,6 +55,27 @@ describe('classifyCommand', () => {
         expect(findBlacklistReason(cmd)).toBeDefined();
       });
     }
+
+    it('写磁盘根误报修复（2026-09-29）：文档正文的 ">/" 文本不再命中', () => {
+      // 实证：写 ADR 的 heredoc 正文中目录树占位符 "<service>/" 被旧规则 \b(>|>>)... 硬拒
+      const heredocDoc = [
+        "cd /tmp && cat > ADR.md <<'EOF'",
+        '# ADR 示例',
+        '**每个服务目录固定结构**：',
+        '```',
+        '<service>/',
+        '├── common/',
+        '└── node/',
+        '```',
+        'EOF',
+        'echo 完成',
+      ].join('\n');
+      expect(classifyCommand(heredocDoc)).not.toBe('blacklisted');
+      expect(findBlacklistReason(heredocDoc)).toBeUndefined();
+      // 正文中的 ">/ " 文本形态同样不再误判
+      expect(classifyCommand('printf "tail>/ marker"')).not.toBe('blacklisted');
+      expect(classifyCommand('echo "a>/ b"')).not.toBe('blacklisted');
+    });
   });
 
   describe('risky', () => {

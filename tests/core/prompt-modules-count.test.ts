@@ -186,6 +186,8 @@ describe('B-P2-9 · prompt modules抽离 · V2 M3.14', () => {
     // 4. tool-contracts
     expect(full).toContain('read_file');
     expect(full).toContain('get_problems');
+    // 工具契约清单必须与 registry 同步：todo_write 遗漏过（Tasks 待办下拉因此长期无数据）
+    expect(full).toContain('todo_write');
     // 5. general-behavior
     expect(full).toContain('Prefer minimal diffs');
     // 6. refactoring-sop (V2 精简)
