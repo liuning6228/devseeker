@@ -83,8 +83,26 @@ export class WriteFileTool implements ITool<WriteFileArgs, ToolResult> {
     if (!args || typeof args.file_path !== 'string' || !args.file_path.trim()) {
       return fail(ErrorCodes.TOOL_ARGS_INVALID, 'file_path 不能为空');
     }
+    // 参数校验（实测根因防护）：LLM 会把会话历史中被截断的调用形态
+    // {"file_path":"...","_truncated":"..."} 误当作「成功模板」（紧随其后的工具结果
+    // 显示 Created/Overwrote 成功），进而对新文件生成无 content 的调用。
+    // 命中 _truncated 标记时给出定向纠正指令，保证 healing 重试一次到位。
     if (typeof args.content !== 'string') {
-      return fail(ErrorCodes.TOOL_ARGS_INVALID, 'content 必须是字符串');
+      const rawArgs = args as unknown as Record<string, unknown>;
+      if ('_truncated' in rawArgs) {
+        return fail(
+          ErrorCodes.TOOL_ARGS_INVALID,
+          '检测到 _truncated 标记且缺少 content：该标记是会话历史对超长内容的截断显示（历史中的成功调用实际都携带了完整 content），不是有效工具参数。' +
+          '请重新调用 write_file 并显式提供完整 content；大文件（>500 行）建议先写头部再用 append_file 分段追加。',
+        );
+      }
+      if (args.content == null) {
+        return fail(ErrorCodes.TOOL_ARGS_INVALID, 'content 不能为空（收到 null/undefined）');
+      }
+      return fail(
+        ErrorCodes.TOOL_ARGS_INVALID,
+        `content 必须是字符串（收到 ${Array.isArray(args.content) ? 'array' : typeof args.content}），请将完整文件内容作为单个 JSON 字符串传入`,
+      );
     }
     const mode: WriteFileMode = args.mode ?? 'overwrite';
     // W15.9 · 智能模式变量（在路径解析后赋值）

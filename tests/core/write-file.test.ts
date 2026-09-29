@@ -82,6 +82,35 @@ describe('WriteFileTool', () => {
     );
     expect(r.ok).toBe(false);
     expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
+    // 明确告知收到的类型，便于 LLM 修正
+    expect(r.content).toContain('必须是字符串');
+    expect(r.content).toContain('number');
+  });
+
+  it('rejects content as object with type-aware message', async () => {
+    const r = await tool.execute(
+      { file_path: 'a.txt', content: { type: 'text' } as unknown as string },
+      ctx(),
+    );
+    expect(r.ok).toBe(false);
+    expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
+    expect(r.content).toContain('必须是字符串');
+    expect(r.content).toContain('object');
+  });
+
+  it('rejects _truncated marker contamination with targeted regeneration hint', async () => {
+    // 复现 2026-09-29 实证失败：LLM 把历史中截断显示 {"_truncated": ...} 当作成功模板
+    const r = await tool.execute(
+      {
+        file_path: 'a.txt',
+        _truncated: '会话历史截断显示：…',
+      } as unknown as { file_path: string; content: string },
+      ctx(),
+    );
+    expect(r.ok).toBe(false);
+    expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
+    expect(r.content).toContain('_truncated');
+    expect(r.content).toContain('完整 content');
   });
 
   it('rejects invalid mode', async () => {

@@ -112,6 +112,31 @@ describe('BashTool', () => {
     expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
   });
 
+  describe('parse-completeness pre-check (PS2 hang prevention)', () => {
+    it('rejects command with unclosed backtick (``` in double quotes)', async () => {
+      // 复现 2026-09-29 实证事故：双引号内 3 个反引号 → shell 卡在 PS2 续行等待 → 120s 超时
+      const r = await tool.execute(
+        { command: 'echo "=== 检查（每文件 ``` 数应为偶数）===" && echo done' },
+        ctx(),
+      );
+      expect(r.ok).toBe(false);
+      expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
+      expect(r.content).toContain('解析不完整');
+    });
+
+    it('rejects command with unclosed single quote', async () => {
+      const r = await tool.execute({ command: "echo 'abc" }, ctx());
+      expect(r.ok).toBe(false);
+      expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
+    });
+
+    it('does not false-positive on properly quoted backticks', async () => {
+      const r = await tool.execute({ command: "echo '```'" }, ctx());
+      expect(r.ok).toBe(true);
+      expect(r.display?.exitCode).toBe(0);
+    }, 15_000);
+  });
+
   it('rejects without workspace', async () => {
     const r = await tool.execute({ command: 'node -v' }, ctxNoWs());
     expect(r.ok).toBe(false);
@@ -286,7 +311,7 @@ describe('BashTool - 子代理只读守卫（自动拒绝，不弹审批）', ()
 });
 
 describe('BashTool · 超时语义（TOOL.EXEC.TIMEOUT，与普通失败区分）', () => {
-  it('timedOut 标记 → 专属 errorCode + 转后台提示（引导 poll 而非重跑）', async () => {
+  it('timedOut 标记 → 专属 errorCode + 续行等待诊断提示（引导修引号而非重跑）', async () => {
     const tool = new BashTool({
       terminalManager: {
         runCommand: () =>
@@ -302,7 +327,7 @@ describe('BashTool · 超时语义（TOOL.EXEC.TIMEOUT，与普通失败区分�
     expect(r.ok).toBe(false);
     expect(r.errorCode).toBe(ErrorCodes.TOOL_EXEC_TIMEOUT);
     expect(r.content).toContain('[timeout]');
-    expect(r.content).toContain('已转后台');
+    expect(r.content).toContain('续行等待');
     expect(r.content).toContain('get_terminal_output');
   });
 

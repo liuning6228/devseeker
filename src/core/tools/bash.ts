@@ -26,6 +26,7 @@
  */
 
 import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
+import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import type { ITool, ToolContext, ToolResult, ToolSafetyLevel } from './types.js';
 import { ErrorCodes } from '../errors/index.js';
@@ -33,7 +34,7 @@ import { getLogger } from '../../infra/logger.js';
 import { classifyCommand, findBlacklistReason } from './safety-classifier.js';
 import { findWorkspaceMutationReason } from '../subagent/delegate-guards.js';
 import type { ITerminalPool } from './terminal-pool.js';
-import { VscodeTerminalManager, hasMultilineCommand } from './vscode-terminal.js';
+import { VscodeTerminalManager, hasMultilineCommand, fallbackShell } from './vscode-terminal.js';
 import {
   detectSandboxingError,
   makeAuditEntry,
@@ -157,7 +158,7 @@ export interface BashToolDeps {
 export class BashTool implements ITool<BashArgs, ToolResult> {
   readonly name = 'bash';
   readonly description =
-    '在工作区根执行单行 shell 命令（Windows=PowerShell, 其他=sh）。返回合并的 stdout/stderr 与 exit code。有黑名单拦截（rm -rf、format、shutdown、git reset --hard、sudo 等）。command 必须是单行：多条语句用 ; 或 && 串接；需要多行脚本时先写入脚本文件再执行（含内嵌换行的命令无法可靠跟踪输出与退出码）。对于上传、下载、编译、打包等长时间执行的命令，请设置 is_background=true 避免超时，再用 get_terminal_output 等轮询获取结果。';
+    '在工作区根执行单行 shell 命令（Windows=PowerShell, 其他=sh）。返回合并的 stdout/stderr 与 exit code。有黑名单拦截（rm -rf、format、shutdown、git reset --hard、sudo 等）。command 必须是单行：多条语句用 ; 或 && 串接；需要多行脚本时先写入脚本文件再执行（含内嵌换行的命令无法可靠跟踪输出与退出码）。引号/反引号必须成对闭合：双引号内出现未配对的反引号（如 Markdown 代码块 ```）会被语法预检拒绝；包含反引号文本时用单引号包裹或转义。对于上传、下载、编译、打包等长时间执行的命令，请设置 is_background=true 避免超时，再用 get_terminal_output 等轮询获取结果。';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'destructive';
   // 由 ToolRunner 的 decideApproval 统一管理审批。
@@ -217,6 +218,20 @@ export class BashTool implements ITool<BashArgs, ToolResult> {
     }
     // 兼容：历史 DANGEROUS_PATTERNS 已被 classifier 覆盖（保留数组仅供阅读）
     void DANGEROUS_PATTERNS;
+
+    // 2c. 命令解析完整性自检（POSIX，noexec 预检）：拦截会让交互终端卡死的「未闭合」类命令。
+    // 实测（2026-09-29）：`echo "... ``` ..."` 中双引号内的未配对反引号会被 shell 判定为
+    // 输入不完整 → 进入 PS2 续行等待 → 命令永不执行 → 工具 120s 超时，
+    // 且卡死状态会污染复用终端、吞掉后续命令。
+    const parseCheck = await checkCommandParseComplete(command);
+    if (parseCheck.incomplete) {
+      return fail(
+        ErrorCodes.TOOL_ARGS_INVALID,
+        `命令解析不完整（shell 语法自检：${parseCheck.detail}）。此类命令会让交互式终端进入续行等待（PS2）卡死并超时。` +
+        '最常见原因：双引号字符串内有未闭合的反引号（如 Markdown 代码块 ```）或引号未配对。' +
+        '修复：把命令中的反引号转义为 \\`，或改用 $(...) / 单引号包裹，检查引号配对后重试。',
+      );
+    }
 
     // 2.1 W9.13 沙箱升级审批：required_permissions='all'
     //  - 黑名单已在上方拦截；此处仅处理 non-blacklisted 命令的 escalation
@@ -394,9 +409,10 @@ export class BashTool implements ITool<BashArgs, ToolResult> {
           : '[note] 含内嵌换行 → 已用 child_process 降级执行（shell integration 多行不可靠）\n'
         : '';
       const timeoutNote = timedOut
-        ? `[timeout] 命令 ${Math.round(timeout / 1000)}s 未返回，已转后台（进程未杀）。可能仍在终端执行/等待输入——` +
-          `若命令本应很快完成，多为终端捕获异常：请检查终端是否被占用，或改用其它方式验证；` +
-          `长任务请用 get_terminal_output 轮询，不要重复执行。\n`
+        ? `[timeout] 命令 ${Math.round(timeout / 1000)}s 未返回（进程未杀，可能仍在终端运行/等待输入）。` +
+          `若零输出且本应秒回，常见原因是命令含未闭合的引号/反引号，shell 卡在续行等待（PS2）——` +
+          `系统会在下一条命令执行前自动清理终端残留输入。重试前请先修正引号/反引号配对；` +
+          `长任务请用 is_background=true + get_terminal_output 轮询，不要重复执行。\n`
         : '';
       const header =
         `$ ${preview(command)}\n` +
@@ -442,6 +458,57 @@ export class BashTool implements ITool<BashArgs, ToolResult> {
 }
 
 // ─────────── helpers ───────────
+
+/**
+ * 不完整解析类错误特征（bash/zsh/dash/fish 常见中英 locale）。
+ * 此类命令在交互终端会卡在 PS2 续行等待（2026-09-29 实证），必须拦截。
+ */
+const INCOMPLETE_PARSE_RE =
+  /unexpected EOF|EOF in backquote|end of file unexpected|unexpected end of file|unexpected end of string|unterminated|unclosed|unmatched|here-document|delimited by end-of-file|未预期的 EOF|寻找匹配|未找到匹配/i;
+
+/**
+ * 命令解析完整性自检（POSIX only，noexec）：
+ * 用与终端一致的 shell 做 `-n` 语法解析，只拦截「解析不完整（EOF 类）」命令——
+ * 它们在交互终端会卡在 PS2 等待输入，导致工具超时并污染后续命令。
+ * 其它语法错误放行（执行时立即退出、不会卡死）；检查机制自身失败一律放行（fail-open）。
+ */
+async function checkCommandParseComplete(
+  command: string,
+): Promise<{ incomplete: false } | { incomplete: true; detail: string }> {
+  if (process.platform === 'win32') return { incomplete: false };
+  const shell = fallbackShell();
+  return new Promise((resolve) => {
+    let settled = false;
+    let stderr = '';
+    const settle = (r: { incomplete: false } | { incomplete: true; detail: string }) => {
+      if (!settled) {
+        settled = true;
+        resolve(r);
+      }
+    };
+    try {
+      const child = spawn(shell, ['-n', '-c', command], { windowsHide: true });
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        settle({ incomplete: false });
+      }, 2_000);
+      timer.unref?.();
+      child.stderr?.on('data', (d: Buffer) => { stderr += d.toString(); });
+      child.on('error', () => { clearTimeout(timer); settle({ incomplete: false }); });
+      child.on('close', () => {
+        clearTimeout(timer);
+        if (INCOMPLETE_PARSE_RE.test(stderr)) {
+          const detail = stderr.trim().split('\n').pop() ?? '';
+          settle({ incomplete: true, detail });
+        } else {
+          settle({ incomplete: false });
+        }
+      });
+    } catch {
+      settle({ incomplete: false });
+    }
+  });
+}
 
 async function safeRealpath(p: string): Promise<string> {
   try {

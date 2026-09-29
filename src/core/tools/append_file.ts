@@ -65,8 +65,24 @@ export class AppendFileTool implements ITool<AppendFileArgs, ToolResult> {
     if (!args || typeof args.file_path !== 'string' || !args.file_path.trim()) {
       return fail(ErrorCodes.TOOL_ARGS_INVALID, 'file_path 不能为空');
     }
+    // 参数校验（同 write_file 的 _truncated 防护）：LLM 可能从会话历史中
+    // 复制被截断的调用形态，导致对新内容生成无 content 的调用。
     if (typeof args.content !== 'string') {
-      return fail(ErrorCodes.TOOL_ARGS_INVALID, 'content 必须是字符串');
+      const rawArgs = args as unknown as Record<string, unknown>;
+      if ('_truncated' in rawArgs) {
+        return fail(
+          ErrorCodes.TOOL_ARGS_INVALID,
+          '检测到 _truncated 标记且缺少 content：该标记是会话历史对超长内容的截断显示（历史中的成功调用实际都携带了完整 content），不是有效工具参数。' +
+          '请重新调用 append_file 并显式提供完整 content（建议每次 100-200 行）。',
+        );
+      }
+      if (args.content == null) {
+        return fail(ErrorCodes.TOOL_ARGS_INVALID, 'content 不能为空（收到 null/undefined）');
+      }
+      return fail(
+        ErrorCodes.TOOL_ARGS_INVALID,
+        `content 必须是字符串（收到 ${Array.isArray(args.content) ? 'array' : typeof args.content}），请将追加内容作为单个 JSON 字符串传入`,
+      );
     }
     if (args.content.length > MAX_CONTENT_SIZE) {
       return fail(

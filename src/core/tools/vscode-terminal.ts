@@ -179,7 +179,7 @@ let cachedPosixShell: string | undefined;
  * 改动前它们在集成终端里由用户 shell 执行；固定 /bin/sh 在 Ubuntu 是 dash，
  * 会让 `set -o pipefail` / `[[ ]]` / 数组等本来可用的脚本出现“单行能跑、多行报错”。
  */
-function fallbackShell(): string {
+export function fallbackShell(): string {
   if (platform() === 'win32') return 'powershell.exe';
   if (cachedPosixShell !== undefined) return cachedPosixShell;
   const envShell = process.env.SHELL;
@@ -653,6 +653,12 @@ export class VscodeTerminalManager implements ITerminalPool {
   private sandboxCwd: string | undefined;
   /** 沙箱终端的 shellIntegration 是否已经确认就绪过 */
   private sandboxShellIntegrationReady = false;
+  /**
+   * 沙箱终端脏标记（超时零输出后置位）：
+   * 疑似 shell 卡在 PS2 续行等待（未闭合引号/反引号使命令永不执行，2026-09-29 实证）。
+   * 下一条命令执行前发送 Ctrl+C 清理残留输入，避免后续命令被当续行吞掉。
+   */
+  private sandboxTerminalDirty = false;
 
   /** 用户可见终端单例 */
   private userTerminal: TerminalInfo | undefined;
@@ -660,6 +666,8 @@ export class VscodeTerminalManager implements ITerminalPool {
   private userTerminalCwd: string | undefined;
   /** 用户可见终端的 shellIntegration 是否已经确认就绪过 */
   private userTerminalShellIntegrationReady = false;
+  /** 用户可见终端脏标记（语义同 sandboxTerminalDirty） */
+  private userTerminalDirty = false;
 
   constructor() {
     // 注册 shell integration 事件监听（提升输出一致性）
@@ -690,6 +698,29 @@ export class VscodeTerminalManager implements ITerminalPool {
       if (terminal.shellIntegration?.executeCommand) return true;
     }
     return false;
+  }
+
+  /**
+   * 脏终端消毒（命令下发前调用）：上次命令超时零输出 → 疑似 shell 卡在 PS2 续行等待，
+   * 发送 ETX (Ctrl+C) 清除未闭合的残留输入，避免下一条命令被当作续行吞掉。
+   * 参考 VS Code TerminalInstance.runCommand 的 ETX 清理（terminalInstance.ts L1048-1055）。
+   */
+  private async sanitizeTerminalIfDirty(
+    which: 'sandbox' | 'user',
+    terminal: vscode.Terminal,
+  ): Promise<void> {
+    const dirty = which === 'sandbox' ? this.sandboxTerminalDirty : this.userTerminalDirty;
+    if (!dirty) return;
+    if (which === 'sandbox') this.sandboxTerminalDirty = false;
+    else this.userTerminalDirty = false;
+    try {
+      terminal.sendText('\x03', false);
+      // 等 Ctrl+C 被 shell 评估完（参考 VS Code 的 100ms 缓冲）
+      await new Promise((r) => setTimeout(r, 120));
+      log.warn({ which }, 'dirty terminal sanitized: ETX sent to clear stale input (possible PS2 wait)');
+    } catch (e) {
+      log.warn({ which, err: String(e) }, 'terminal sanitize failed');
+    }
   }
 
   async spawn(opts: SpawnOptions): Promise<TerminalSnapshot> {
@@ -779,6 +810,8 @@ export class VscodeTerminalManager implements ITerminalPool {
     }
 
     // 有 shell integration → 在沙箱终端中执行
+    // 脏终端消毒：上次超时零输出（疑似 PS2 卡死）→ 先 Ctrl+C 清理残留输入再下发
+    await this.sanitizeTerminalIfDirty('sandbox', terminalInfo.terminal);
     terminalInfo.busy = true;
     terminalInfo.lastCommand = command;
     terminalInfo.lastActive = Date.now();
@@ -803,6 +836,12 @@ export class VscodeTerminalManager implements ITerminalPool {
         setTimeout(() => {
           timedOut = true;
           process.continue();
+          // 零输出超时：大概率 shell 卡在 PS2 续行等待（未闭合引号/反引号），
+          // 标记终端为脏 → 下一条命令执行前自动 Ctrl+C 清理，防止吞掉后续命令
+          if (!output.trim()) {
+            this.sandboxTerminalDirty = true;
+            log.warn({ cmd: command.slice(0, 80) }, 'zero-output timeout; sandbox terminal marked dirty');
+          }
           resolve({ exitCode: null, signal: 'SIGTERM' });
         }, timeoutMs);
       });
@@ -882,6 +921,8 @@ export class VscodeTerminalManager implements ITerminalPool {
     // 确保用户能看到终端
     terminalInfo.terminal.show(true);
 
+    // 脏终端消毒：上次超时零输出（疑似 PS2 卡死）→ 先 Ctrl+C 清理残留输入再下发
+    await this.sanitizeTerminalIfDirty('user', terminalInfo.terminal);
     terminalInfo.busy = true;
     terminalInfo.lastCommand = command;
     terminalInfo.lastActive = Date.now();
@@ -904,6 +945,11 @@ export class VscodeTerminalManager implements ITerminalPool {
         setTimeout(() => {
           timedOut = true;
           process.continue();
+          // 零输出超时：大概率 shell 卡在 PS2 续行等待 → 标记脏，下一条命令前清理
+          if (!output.trim()) {
+            this.userTerminalDirty = true;
+            log.warn({ cmd: command.slice(0, 80) }, 'zero-output timeout; user terminal marked dirty');
+          }
           resolve({ exitCode: null, signal: 'SIGTERM' });
         }, timeoutMs);
       });

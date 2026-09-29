@@ -89,14 +89,19 @@ const RESULT_PREVIEW_MAX = 2000;
 
 /**
  * 截断 argsRaw 中大字段，防止历史消息内存爆炸。
- * 方案 B：对 write_file/append_file 的 content 等大 payload，直接整个移除，
- * 只保留 _truncated 标记。content 已由 StreamingFileWriter 写入临时文件，
- * LLM 不需要在历史中看到自己的输出内容。
+ * 方案 B：对 write_file/append_file 的 content 等大 payload，直接整个移除。
+ *
+ * 实测教训（2026-09-29 会话）：截断标记不能用 `_truncated: true` —— LLM 会把
+ * {"file_path":"...","_truncated":true} 误读为「成功模板」（因紧随其后的工具结果
+ * 显示 Created/Overwrote 成功），进而误以为「不提供 content 也能写入」，
+ * 对新文件生成无 content 的调用 → TOOL.ARGS.INVALID。
+ * 因此标记改为自解释说明字符串，让模型在历史中读到正确信息：
+ * content 只是「历史展示」时被省略，每次真实调用都必须提供完整 content。
  *
  * 对其他工具（bash.command、search_replace.new_string 等），保留前 5_000 字符
  * 作为参考（这些没有 StreamingFileWriter 兜底）。
  */
-function truncateArgsRawForHistory(argsRaw: string, toolName: string): string {
+export function truncateArgsRawForHistory(argsRaw: string, toolName: string): string {
   if (argsRaw.length < 10_000) return argsRaw;
   try {
     const parsed = JSON.parse(argsRaw) as Record<string, unknown>;
@@ -128,7 +133,10 @@ function truncateArgsRawForHistory(argsRaw: string, toolName: string): string {
       }
     }
     if (truncated) {
-      (parsed as Record<string, unknown>)._truncated = true;
+      (parsed as Record<string, unknown>)._truncated =
+        toolName === 'write_file' || toolName === 'append_file' || toolName === 'create_file'
+          ? '会话历史截断显示：本次调用的 content 大字段已从历史中省略（真实调用携带了完整内容，此处仅历史展示差异）。禁止复制本标记；新的调用必须自行提供完整 content。'
+          : '会话历史截断显示：本次调用的超大参数已截断，仅保留前段供参考；禁止照抄，重新调用时必须提供完整参数。';
     }
     return JSON.stringify(parsed);
   } catch {
@@ -1062,8 +1070,8 @@ export class TaskLoop {
           argsRaw: c.argsParts.join(''),
         }));
     // 截断的 argsRaw（仅用于历史消息，防止大 content 膨胀 CTX）
-    // 方案 B：write_file/append_file 的 content 字段完全移除，只有 _truncated 标记
-    // content 已由 StreamingFileWriter 写入临时文件，LLM 不需要在历史中看到它
+    // 方案 B：write_file/append_file 的 content 字段完全移除，代之以自解释的
+    // _truncated 说明字符串（禁止用 true —— 会被 LLM 误读为「成功模板」，见函数注释）
     const historyCalls: ToolCall[] = isStreamError
       ? []
       : Array.from(toolCalls.values()).map((c) => ({
