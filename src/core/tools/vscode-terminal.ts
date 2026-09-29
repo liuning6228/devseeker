@@ -308,6 +308,8 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
   private eventExitCodePromise: Promise<number | undefined> | undefined;
   /** 超时/continue 时标记，让 for await 循环能主动 break */
   private aborted = false;
+  /** 流迭代中止解析器：continue() 调用时立即解除 stream.next() 阻塞 */
+  private streamAbortResolver: ((result: IteratorResult<string>) => void) | null = null;
 
   /**
    * 在 VS Code 终端中执行命令并流式读取输出。
@@ -342,19 +344,29 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
       });
 
       const stream = execution.read();
+      const streamIterator = stream[Symbol.asyncIterator]();
       let isFirstChunk = true;
       let didOutputNonCommand = false;
       let didEmitEmptyLine = false;
       // 命令行（trim 后、去空行）用于回显过滤：仅整行完全一致才视为回显（见 stripLeadingCommandEcho）
       const commandLines = buildCommandLines(effectiveCommand);
-      // 标准 for await...of 消费 stream —— Cline 方案
-      // stream 自然结束即命令完成，不再需要 Promise.race / idle timeout
-      // 注意：emitIfChunk 已确保每次 chunk 都立即 emit（不等待换行），
-      // 因此不再需要 idleFlushTimer。
-      // 超时/continue 时标记 aborted，让循环能主动 break，
-      // 避免 pipe/&& 命令不发射 633;D 导致 stream 永不休止。
-      for await (const rawChunk of stream) {
-        if (this.aborted) break;
+      // 关键修复：使用 Promise.race 在 stream.next() 层面竞速，
+      // 当 continue() 调用时立即解除阻塞（而非等待下一个 chunk 才检查 aborted）
+      // 旧实现：for await (const rawChunk of stream) { if (this.aborted) break; ... }
+      // 缺陷：aborted 标志在循环体内检查，但循环被阻塞在 stream.next()，
+      // 设置 aborted=true 不会解除流的阻塞——流永不发射时循环永远挂起。
+      while (true) {
+        const nextPromise = streamIterator.next();
+        const abortPromise = new Promise<IteratorResult<string>>((resolve) => {
+          if (this.aborted) {
+            resolve({ done: true, value: undefined });
+          } else {
+            this.streamAbortResolver = resolve;
+          }
+        });
+        const result = await Promise.race([nextPromise, abortPromise]);
+        if (result.done) break;
+        const rawChunk = result.value;
         // 从流数据解析 OSC 633;D;exitCode（第一 exitCode 来源）
         const completionMatches = [...rawChunk.matchAll(/\]633;D(?:;(-?\d+))?/g)];
         const latestMatch = completionMatches[completionMatches.length - 1];
@@ -531,6 +543,11 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
 
   continue(): void {
     this.aborted = true;
+    // 关键：立即解除 stream.next() 阻塞（修复流挂起 BUG）
+    if (this.streamAbortResolver) {
+      this.streamAbortResolver({ done: true, value: undefined });
+      this.streamAbortResolver = null;
+    }
     this.emitRemainingBufferIfListening();
     this.isListening = false;
     this.removeAllListeners('line');
