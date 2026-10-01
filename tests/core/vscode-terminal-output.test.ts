@@ -21,7 +21,11 @@ import { describe, it, expect } from 'vitest';
 import {
   stripLeadingCommandEcho,
   buildCommandLines,
+  stripAnsi,
 } from '../../src/core/tools/vscode-terminal.js';
+
+const ESC = '\u001B';
+const BEL = '\u0007';
 
 /** 直接使用生产端同一实现构建命令行集合（避免测试复制逻辑导致漂移） */
 const linesOf = buildCommandLines;
@@ -81,5 +85,41 @@ describe('stripLeadingCommandEcho', () => {
     const r = stripLeadingCommandEcho('hello world\n', linesOf('echo hi'), false);
     expect(r.data).toBe('hello world\n');
     expect(r.alreadyOutput).toBe(true);
+  });
+});
+
+/**
+ * stripAnsi 单测（ANSI/OSC 转义剥离）
+ *
+ * 回归背景：旧 ansiRegex 用受限字符类匹配 OSC 内容，不含空格/括号/反斜杠，
+ * 导致终端标题（`code (vitest)`）、shell integration 的 `633;P;Cwd=C:\foo bar` 等
+ * 含空格的 OSC 序列无法剥离，泄漏成大量垃圾输出（真实结果被淹没、agent 反复轮询看似卡住）。
+ * 同时必须保证：含括号/空格的真实输出文本（`ok (1)`、路径）不被误删。
+ */
+describe('stripAnsi', () => {
+  it('剥离含空格/括号的 OSC 标题序列', () => {
+    expect(stripAnsi(`${ESC}]0;code (vitest)${BEL}`)).toBe('');
+  });
+
+  it('剥离含空格路径的 shell integration OSC（633;P;Cwd=…）', () => {
+    expect(stripAnsi(`${ESC}]633;P;Cwd=C:\Users\foo bar${BEL}`)).toBe('');
+  });
+
+  it('剥离以 ST（ESC\\）结尾的 OSC 标题', () => {
+    expect(stripAnsi(`${ESC}]0;Node.js${ESC}\\`)).toBe('');
+  });
+
+  it('剥离 633 控制序列（C/D;exit/E）', () => {
+    expect(stripAnsi(`${ESC}]633;C${BEL}out${ESC}]633;D;0${BEL}`)).toBe('out');
+  });
+
+  it('剥离颜色与光标 CSI 序列', () => {
+    expect(stripAnsi(`${ESC}[32mpassed${ESC}[0m`)).toBe('passed');
+    expect(stripAnsi(`a${ESC}[2K${ESC}[1Gb`)).toBe('ab');
+  });
+
+  it('含括号/空格的真实输出文本不被误删', () => {
+    expect(stripAnsi(`${ESC}]633;D;0${BEL}ok (1)`)).toBe('ok (1)');
+    expect(stripAnsi('hello world (foo bar) 100%')).toBe('hello world (foo bar) 100%');
   });
 });

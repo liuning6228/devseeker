@@ -37,10 +37,22 @@ const log = getLogger('terminal.vscode');
 // ─────────── ANSI 剥离 ───────────
 
 function ansiRegex({ onlyFirst = false } = {}): RegExp {
+  // String Terminator：BEL(0x07) | ESC\ (0x1B 0x5C) | 8-bit ST(0x9C)
   const ST = '(?:\\u0007|\\u001B\\u005C|\\u009C)';
   const pattern = [
-    `[\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?${ST})`,
-    '(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]))',
+    // OSC / DCS / APC / PM 字符串：ESC + 引导符（] P ^ _）+ 任意内容 + ST。
+    // 关键：内容用「除 BEL/ESC/ST 外的任意字节」匹配，而非旧版的受限字符类——
+    // 旧类不含空格/括号/反斜杠，导致终端标题（如 `code (vitest)`）、
+    // shell integration 的 633;P;Cwd=… 等含空格路径的 OSC 无法被剥离，
+    // 泄漏成输出垃圾（真实结果被淹没、看似 agent 卡住）。
+    `\\u001B[\\]\\u0050\\u005E\\u005F][^\\u0007\\u001B\\u009C]*${ST}`,
+    // 8-bit OSC（0x9D … ST）
+    `\\u009D[^\\u0007\\u001B\\u009C]*${ST}`,
+    // CSI 序列（7-bit ESC[ 与 8-bit 0x9B）：参数(0x30-0x3F) 中间(0x20-0x2F) 终结(0x40-0x7E)
+    '\\u001B\\[[0-?]*[ -/]*[@-~]',
+    '\\u009B[0-?]*[ -/]*[@-~]',
+    // 其余 ESC 转义：ESC + 中间字节 + 终结字节（覆盖着色、光标、charset 等；排在 OSC/CSI 之后）
+    '\\u001B[ -/]*[0-~]',
   ].join('|');
   return new RegExp(pattern, onlyFirst ? undefined : 'g');
 }
