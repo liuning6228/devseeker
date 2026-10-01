@@ -143,10 +143,27 @@ function quotePosixSingle(value: string): string {
  * 漂移后命令在错误目录执行 → 相对路径全部失效（如 `cd DevSeeker` 报 "No such file or directory"），
  * 违背工具契约「cwd 默认 = workspaceRoot」。
  *
- * 包装形态（POSIX）：`cd '<cwd>' && (<command>)`
- * - 单引号包裹：cwd 内的 $、反引号、空格等一律按字面量处理；
- * - 括号子 shell：命令内部的 cd/export 不会残留到终端状态，终端 cwd 保持稳定；
- * - 原子性：cd 失败（目标不存在，理论上不会）时命令不执行，退出码 = cd 退出码。
+ * 包装形态（POSIX）：`<shell> -c '<脚本>'`，脚本为 `cd '<cwd>' && (<command>)`。
+ *
+ * 为什么必须是「单一简单命令」形态（2026-10-01 根因修复，pty 对照实证）：
+ * VS Code shell integration 用 OSC 633;E 向宿主上报「命令行」，集成脚本在 HISTCONTROL 命中
+ * ignoreboth/ignoredups/ignorespace 时走 $BASH_COMMAND 路径——对 `a && b` / `a; b` / `a | b`
+ * 复合命令只上报**第一个简单命令**（如 `cd '<cwd>'`），以子 shell `( ... )` 开头时甚至上报空串
+ * （上游缺陷：microsoft/vscode#254724、#324392）。扩展宿主将上报文本与待执行的 API 命令做
+ * 精确/逐词前缀匹配：旧包装 `cd '<cwd>' && (...)` 只能匹配上前缀 `cd '<cwd>'` 的单词，
+ * 剩余词被记为 unresolvedCommandLines——此后真实 633;D 完成信号被宿主忽略
+ * （endShellExecution 对 multiLine+unresolved 直接跳过），execution.read() 流既不结束也不吐数据：
+ * 线上表现即「命令卡死、必须 Ctrl+C、输出为空/exit=unknown」（日志实证
+ * "shell integration ended without exit code" + "captured empty output"）。
+ * 单一简单命令 `<shell> -c '...'` 的上报文本 = 整条命令 → 精确匹配 → 正常 C..D 收口。
+ *
+ * 脚本语义：
+ * - 单引号包裹：cwd 与命令内的 $、反引号等一律按字面量处理（外层单引号再转义）；
+ * - `cd '<cwd>' && (<command>)`：与旧包装相同的 cwd 对齐 + 子 shell 隔离语义；
+ *   外层 `-c` 子进程本身即临时环境，命令内 cd/export 不会残留到终端，终端 cwd 保持稳定；
+ * - 原子性：cd 失败（目标不存在，理论上不会）时命令不执行，退出码 = cd 退出码；
+ * - 用 $SHELL（fallbackShell()）执行脚本而非固定 sh：与 child_process 降级同口径，
+ *   保留用户登录 shell 语义（[[ ]]、数组、pipefail 等）。
  *
  * win32：暂不包装——PowerShell 5.1 不接受 `&&`、cmd 对 `;`/`&` 语义各异，
  * 单命令前缀无法跨 shell 方言兼容；保持原命令执行（cwd 漂移为已知限制）。
@@ -157,11 +174,15 @@ export function wrapCommandWithCwd(
   command: string,
   cwd: string | undefined,
   platformOverride?: NodeJS.Platform,
+  /** 测试注入用；缺省 = fallbackShell() */
+  shellOverride?: string,
 ): string {
   if (!cwd || !cwd.trim()) return command;
   const plat = platformOverride ?? platform();
   if (plat === 'win32') return command;
-  return `cd ${quotePosixSingle(cwd)} && (${command})`;
+  const shell = shellOverride ?? fallbackShell();
+  const script = `cd ${quotePosixSingle(cwd)} && (${command})`;
+  return `${shell} -c ${quotePosixSingle(script)}`;
 }
 
 // ─────────── child_process 降级 shell 解析 ───────────
@@ -314,7 +335,7 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
   /**
    * 在 VS Code 终端中执行命令并流式读取输出。
    *
-   * @param alignCwd 目标工作目录（POSIX 下包装为 `cd '<cwd>' && (cmd)` 前缀执行）。
+   * @param alignCwd 目标工作目录（POSIX 下包装为 `<shell> -c '…'` 形式执行，见 wrapCommandWithCwd）。
    *   终端为复用单例，cwd 会漂移（用户手动 cd / 命令内嵌 cd 残留），
    *   包装确保每条命令都在工具承诺的 cwd 下执行（见 wrapCommandWithCwd）。
    *   不传时保持历史行为（不包装）。
@@ -1103,7 +1124,7 @@ export class VscodeTerminalManager implements ITerminalPool {
    * cwd 参数仅在首次创建时生效。注意：`shellIntegration.executeCommand()` 是在终端
    * 「当前工作目录」执行命令（并非“每个命令独立目录”）——复用终端时 cwd 会漂移，
    * 因此每条命令由 `TerminalProcess.run(command, alignCwd)` 通过
-   * `wrapCommandWithCwd` 前缀包装逐条对齐（见该函数注释）。
+   * `wrapCommandWithCwd` 逐条包装对齐（见该函数注释）。
    * 终端被用户手动关闭后会自动重建。
    */
   private async getOrCreateTerminal(cwd: string): Promise<TerminalInfo> {

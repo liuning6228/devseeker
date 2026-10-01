@@ -98,18 +98,20 @@ describe('TerminalProcess · shell integration 流处理', () => {
 });
 
 describe('wrapCommandWithCwd · cwd 对齐包装', () => {
-  it('POSIX：包装为 cd \'<cwd>\' && (<cmd>)（子 shell 隔离命令内 cd 残留）', () => {
-    expect(wrapCommandWithCwd('ls -la', '/ws/root', 'linux')).toBe(
-      `cd '/ws/root' && (ls -la)`,
+  it('POSIX：包装为 <shell> -c \'…\' 单一简单命令（修复 shell integration 633;E 关联挂起）', () => {
+    // 单一简单命令形态：宿主 633;E 上报文本 = 整条命令 → 精确匹配 → 正常 C..D 收口。
+    // 旧形态 `cd '<cwd>' && (...)` 会被集成脚本只上报第一个简单命令，剩余词 unresolved → 挂起。
+    expect(wrapCommandWithCwd('ls -la', '/ws/root', 'linux', '/bin/bash')).toBe(
+      String.raw`/bin/bash -c 'cd '\''/ws/root'\'' && (ls -la)'`,
     );
-    expect(wrapCommandWithCwd('cd DevSeeker && wc -l src/a.ts', '/ws/root', 'darwin')).toBe(
-      `cd '/ws/root' && (cd DevSeeker && wc -l src/a.ts)`,
+    expect(wrapCommandWithCwd('cd DevSeeker && wc -l src/a.ts', '/ws/root', 'darwin', '/bin/bash')).toBe(
+      String.raw`/bin/bash -c 'cd '\''/ws/root'\'' && (cd DevSeeker && wc -l src/a.ts)'`,
     );
   });
 
   it('POSIX：路径含单引号/空格 → 单引号转义（字面量安全）', () => {
-    expect(wrapCommandWithCwd('pwd', `/tmp/it's here`, 'linux')).toBe(
-      `cd '/tmp/it'\\''s here' && (pwd)`,
+    expect(wrapCommandWithCwd('pwd', `/tmp/it's here`, 'linux', '/bin/bash')).toBe(
+      String.raw`/bin/bash -c 'cd '\''/tmp/it'\''\'\'''\''s here'\'' && (pwd)'`,
     );
   });
 
@@ -122,7 +124,8 @@ describe('wrapCommandWithCwd · cwd 对齐包装', () => {
 
 describe('TerminalProcess · cwd 对齐执行', () => {
   it('传入 alignCwd → executeCommand 收到包装命令，包装行回显被过滤且输出保留', async () => {
-    const wrapped = `cd '/home/ws' && (echo hello)`;
+    // 用实际 wrapCommandWithCwd 构造期望（与 run() 同一进程环境 → 同一 shell 解析，避免硬编码漂移）
+    const wrapped = wrapCommandWithCwd('echo hello', '/home/ws');
     const { lines, details, commands } = await runProcess(
       'echo hello',
       ['\x1b]633;C\x07', `${wrapped}\r\nhello\r\n`, '\x1b]633;D;0\x07'],
