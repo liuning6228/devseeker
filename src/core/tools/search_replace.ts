@@ -74,6 +74,36 @@ export class SearchReplaceTool implements ITool<SearchReplaceArgs, ToolResult> {
     '在工作区内的文件中执行字符串替换。支持多级匹配：精确匹配 → 行空白容忍匹配 → 模糊匹配（Levenshtein 相似度≥90%）。默认要求 old_string 唯一匹配，replace_all=true 可替换全部。';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'workspace_write';
+    /** 同 write_file：本地 fs 替写在 Windows 争用下可能被拖过默认 30s → 假超时。放宽到 120s。 */
+    readonly executionTimeoutMs = 120_000;
+  
+    /**
+     * 超时后回查：目标文件 mtime 落在本次调用窗口内 → 替写实际已落盘，改判成功。
+     * （若因读大文件而非写慢导致超时，mtime 未变 → 回查返回 null → 维持超时）。
+     */
+    async verifyTimeoutSuccess(args: SearchReplaceArgs, ctx: ToolContext, sinceMs: number): Promise<ToolResult | null> {
+      try {
+        if (!ctx.workspaceRoot || typeof args?.file_path !== 'string' || !args.file_path.trim()) return null;
+        const absPath = isAbsolute(args.file_path)
+          ? resolvePath(args.file_path)
+          : resolvePath(ctx.workspaceRoot, args.file_path);
+        const st = await fs.stat(absPath);
+        if (!st.isFile()) return null;
+        if (st.mtimeMs >= sinceMs - 1500) {
+          const relPath = relative(ctx.workspaceRoot, absPath).replace(/\\/g, '/');
+          return {
+            ok: true,
+            content:
+              `Replaced in ${relPath} (${st.size} bytes). ` +
+              `[超时回查: 替写实际已完成，非失败——文件 mtime 落在本次调用窗口内]`,
+            display: { filePath: relPath, bytes: st.size },
+          };
+        }
+      } catch {
+        /* 无法确认 → 维持超时判定 */
+      }
+      return null;
+    }
 
   async execute(args: SearchReplaceArgs, ctx: ToolContext): Promise<ToolResult> {
     // 1. 参数校验

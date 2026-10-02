@@ -77,6 +77,42 @@ export class WriteFileTool implements ITool<WriteFileArgs, ToolResult> {
     '创建或覆盖工作区内的文件。mode=create 需文件不存在，overwrite 覆盖，append 追加；父目录会自动创建。';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'workspace_write';
+  /**
+   * 本地 fs 写入：Windows 上 Defender 实时扫描 / tsc、vitest 监听器占用句柄 / libuv 线程池
+   * 争用，可能把一次几 KB 的写拖到默认 30s 之后 → 假超时。放宽到 120s；配合 verifyTimeoutSuccess
+   * 回查兜底极端拖慢场景。
+   */
+  readonly executionTimeoutMs = 120_000;
+
+  /**
+   * 超时后回查：若目标文件在本次调用窗口内 mtime 已更新（写入实际落盘），改判成功。
+   * withTimeout 不取消底层 Promise，fs 写通常在超时判定后随即完成 → 回查命中率高。
+   * mtime 容差 1500ms 抵消秒级文件系统时间粒度 / 时钟偏差。
+   */
+  async verifyTimeoutSuccess(args: WriteFileArgs, ctx: ToolContext, sinceMs: number): Promise<ToolResult | null> {
+    try {
+      if (!ctx.workspaceRoot || typeof args?.file_path !== 'string' || !args.file_path.trim()) return null;
+      const absPath = isAbsolute(args.file_path)
+        ? resolvePath(args.file_path)
+        : resolvePath(ctx.workspaceRoot, args.file_path);
+      const st = await fs.stat(absPath);
+      if (!st.isFile()) return null;
+      if (st.mtimeMs >= sinceMs - 1500) {
+        const relPath = relative(ctx.workspaceRoot, absPath).replace(/\\/g, '/');
+        const mode = args.mode ?? 'overwrite';
+        return {
+          ok: true,
+          content:
+            `Overwrote ${relPath} (${st.size} bytes). ` +
+            `[超时回查: 写入实际已完成，非失败——文件 mtime 落在本次调用窗口内]`,
+          display: { filePath: relPath, mode, existed: true, bytes: st.size },
+        };
+      }
+    } catch {
+      /* 无法确认 → 维持超时判定 */
+    }
+    return null;
+  }
 
   async execute(args: WriteFileArgs, ctx: ToolContext): Promise<ToolResult> {
     // 1. 参数校验

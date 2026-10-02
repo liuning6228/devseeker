@@ -121,6 +121,21 @@ export interface ITool<A = Record<string, unknown>, R extends ToolResult = ToolR
    */
   readonly executionTimeoutMs?: number;
 
+  /**
+   * 可选：超时后回查是否已实际生效。
+   *
+   * 背景：ToolRunner 的 withTimeout 只做竞速、**不取消**底层 execute 的 Promise（见本文件
+   * interactive 注释）。本地 fs 写入类工具（write_file / append_file / search_replace）在
+   * Windows 上可能因 Defender 实时扫描、tsc/vitest 监听器占用句柄、libuv 线程池争用而被
+   * 推迟到超时判定之后才落盘 → 造成「报了 TOOL.EXEC.TIMEOUT，但文件其实写成了」的假阴性，
+   * 诱导 LLM 无谓重试或误判状态。
+   *
+   * 实现者据 args / ctx / sinceMs（本次调用发起时的墙钟毫秒）判断操作是否已在该窗口内
+   * 生效：已生效返回一个成功 ToolResult（附确认说明），无法确认返回 null（维持超时判定）。
+   * 只对幂等、可通过文件系统状态回查的写类工具实现；纯读或有副作用无法回查的工具不应实现。
+   */
+  verifyTimeoutSuccess?(args: A, ctx: ToolContext, sinceMs: number): Promise<ToolResult | null>;
+
   execute(args: A, ctx: ToolContext): Promise<R>;
 }
 

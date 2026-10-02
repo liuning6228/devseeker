@@ -59,6 +59,35 @@ export class AppendFileTool implements ITool<AppendFileArgs, ToolResult> {
     '向已存在的文件末尾追加内容。用于大文件分段写入：先用 write_file 写文件头部，再用 append_file 逐段追加，降低流中断导致全部丢失的风险。';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'workspace_write';
+  /** 同 write_file：本地 fs 追加在 Windows 争用下可能被拖过默认 30s → 假超时。放宽到 120s。 */
+  readonly executionTimeoutMs = 120_000;
+
+  /**
+   * 超时后回查：目标文件 mtime 落在本次调用窗口内 → 追加实际已落盘，改判成功。
+   */
+  async verifyTimeoutSuccess(args: AppendFileArgs, ctx: ToolContext, sinceMs: number): Promise<ToolResult | null> {
+    try {
+      if (!ctx.workspaceRoot || typeof args?.file_path !== 'string' || !args.file_path.trim()) return null;
+      const absPath = isAbsolute(args.file_path)
+        ? resolvePath(args.file_path)
+        : resolvePath(ctx.workspaceRoot, args.file_path);
+      const st = await fs.stat(absPath);
+      if (!st.isFile()) return null;
+      if (st.mtimeMs >= sinceMs - 1500) {
+        const relPath = relative(ctx.workspaceRoot, absPath).replace(/\\/g, '/');
+        return {
+          ok: true,
+          content:
+            `Appended ${relPath} (${st.size} bytes total). ` +
+            `[超时回查: 追加实际已完成，非失败——文件 mtime 落在本次调用窗口内]`,
+          display: { filePath: relPath, mode: 'append', existed: true, bytes: st.size },
+        };
+      }
+    } catch {
+      /* 无法确认 → 维持超时判定 */
+    }
+    return null;
+  }
 
   async execute(args: AppendFileArgs, ctx: ToolContext): Promise<ToolResult> {
     // 1. 参数校验

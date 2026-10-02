@@ -408,11 +408,19 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
       // 2026-10 修复：再纳入权威「命令结束」事件竞速——read() 流挂起（不吐 633;D 也不 done）
       // 时，onDidEndTerminalShellExecution 仍会触发，据此及时收口，避免命令已结束却
       // 干等到外层 timeoutMs（最高 300s）才误报 TOOL.EXEC.TIMEOUT。
-      const endLoopPromise: Promise<IteratorResult<string>> | undefined = this.shellEndedPromise
-        ? this.shellEndedPromise.then(() => ({ done: true, value: undefined } as IteratorResult<string>))
+      // 哨兵区分「命令结束事件」与「流 done / continue 中止 / 排空超时」几种收口
+      const END_LOOP = Symbol('endLoop');
+      // R1 排空窗口：结束事件先到、但流里可能还压着已排队的尾块（含尾部输出 / 633;D）时，
+      // 不立即 break，而是用极短时间抽干已排队 chunk 再收口，避免丢失输出尾巴（截断竞态）。
+      const DRAIN_MS = 250;
+      let draining = false;
+      let drainDeadline = 0;
+      const endLoopPromise = this.shellEndedPromise
+        ? this.shellEndedPromise.then(() => END_LOOP as unknown as IteratorResult<string>)
         : undefined;
+      // 创建一次、跨迭代复用：END_LOOP 命中转排空时不重建，确保仍挂着的 next() 结果不被误弃
+      let pendingNext = streamIterator.next();
       while (true) {
-        const nextPromise = streamIterator.next();
         const abortPromise = new Promise<IteratorResult<string>>((resolve) => {
           if (this.aborted) {
             resolve({ done: true, value: undefined });
@@ -420,11 +428,30 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
             this.streamAbortResolver = resolve;
           }
         });
-        const result = await Promise.race(
-          endLoopPromise ? [nextPromise, abortPromise, endLoopPromise] : [nextPromise, abortPromise],
-        );
+        const racers: Promise<IteratorResult<string>>[] = [pendingNext, abortPromise];
+        // endLoopPromise 命中后即「耗尽」（shellEndedPromise 只 resolve 一次），
+        // 排空阶段不再纳入，否则已 resolve 的它会赢下每轮竞速造成忙循环。
+        if (!draining && endLoopPromise) racers.push(endLoopPromise);
+        if (draining) {
+          const remaining = Math.max(0, drainDeadline - Date.now());
+          racers.push(
+            new Promise<IteratorResult<string>>((resolve) => {
+              const t = setTimeout(() => resolve({ done: true, value: undefined }), remaining);
+              t.unref?.();
+            }),
+          );
+        }
+        const result = await Promise.race(racers);
+        if ((result as unknown) === END_LOOP) {
+          // 权威「命令结束」信号先到 → 不立即 break，转入短暂排空以抽干已排队尾块
+          draining = true;
+          drainDeadline = Date.now() + DRAIN_MS;
+          continue;
+        }
         if (result.done) break;
         const rawChunk = result.value;
+        // 本 chunk 来自 pendingNext（已 resolve），异步迭代器要求串行：此时可安全取下一个
+        pendingNext = streamIterator.next();
         // 从流数据解析 OSC 633;D;exitCode（第一 exitCode 来源）
         const completionMatches = [...rawChunk.matchAll(/\]633;D(?:;(-?\d+))?/g)];
         const latestMatch = completionMatches[completionMatches.length - 1];

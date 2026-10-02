@@ -380,15 +380,34 @@ export class ToolRunner {
       );
     } catch (e) {
       const err = toAgentError(e, ErrorCodes.TOOL_EXEC_FAILED);
-      log.warn(
-        { tool: tool.name, code: err.code, durationMs: Date.now() - startedAt },
-        'tool execution failed',
-      );
-      result = {
-        ok: false,
-        content: `Error: ${err.message}`,
-        errorCode: err.code,
-      };
+      // 假阴性消除：withTimeout 只竞速、不取消底层 Promise，本地 fs 写入可能在超时判定后才落盘。
+      // 给声明了 verifyTimeoutSuccess 的工具一次回查机会——确认已生效则改判成功，
+      // 避免把「其实写成了」误报为超时（如 write_file 假超时）。
+      let verdict: ToolResult | null = null;
+      if (err.code === ErrorCodes.TOOL_EXEC_TIMEOUT && tool.verifyTimeoutSuccess) {
+        try {
+          verdict = await tool.verifyTimeoutSuccess(execArgs as never, ctx, startedAt);
+        } catch (ve) {
+          log.warn({ tool: tool.name, err: String(ve) }, 'verifyTimeoutSuccess threw');
+        }
+      }
+      if (verdict) {
+        result = verdict;
+        log.info(
+          { tool: tool.name, durationMs: Date.now() - startedAt },
+          'tool timed out but verified actually applied; reclassified as success',
+        );
+      } else {
+        log.warn(
+          { tool: tool.name, code: err.code, durationMs: Date.now() - startedAt },
+          'tool execution failed',
+        );
+        result = {
+          ok: false,
+          content: `Error: ${err.message}`,
+          errorCode: err.code,
+        };
+      }
     }
 
     if (!result.ok) {
