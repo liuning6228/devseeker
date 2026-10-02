@@ -21,6 +21,14 @@ export function __fireVisibleTextEditors(editors: unknown[]): void {
   for (const cb of [...visibleEditorsListeners]) cb(editors);
 }
 
+/** shell execution 结束监听（单测可经 __fireEndTerminalShellExecution 触发） */
+const endShellExecutionListeners: Array<(e: unknown) => void> = [];
+
+/** 单测辅助：触发 onDidEndTerminalShellExecution 回调（模拟 VS Code 命令结束事件） */
+export function __fireEndTerminalShellExecution(event: unknown): void {
+  for (const cb of [...endShellExecutionListeners]) cb(event);
+}
+
 export const StatusBarAlignment = {
   Left: 1,
   Right: 2,
@@ -56,8 +64,16 @@ export const window = {
   }),
   /** 单测默认无激活终端（TerminalProcess 剪贴板回退会被跳过） */
   activeTerminal: undefined as unknown,
-  /** TerminalProcess exitCode 兜底事件：单测中永不触发（由 safety timer 兜底） */
-  onDidEndTerminalShellExecution: (_cb: (e: unknown) => void) => ({ dispose: () => undefined }),
+  /** TerminalProcess exitCode 兜底事件：默认永不触发（由 safety timer 兜底）；单测可经 __fireEndTerminalShellExecution 手动触发 */
+  onDidEndTerminalShellExecution: (cb: (e: unknown) => void) => {
+    endShellExecutionListeners.push(cb);
+    return {
+      dispose: () => {
+        const i = endShellExecutionListeners.indexOf(cb);
+        if (i >= 0) endShellExecutionListeners.splice(i, 1);
+      },
+    };
+  },
   /** 编辑器相关（InlineDiffController 等 UI 模块使用） */
   visibleTextEditors: [] as unknown[],
   activeTextEditor: undefined as unknown,

@@ -339,6 +339,14 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
   private signal: NodeJS.Signals | null = null;
   /** onDidEndTerminalShellExecution 事件 exitCode（兜底） */
   private eventExitCodePromise: Promise<number | undefined> | undefined;
+  /**
+   * 权威「命令结束」信号：仅在 onDidEndTerminalShellExecution 真正触发时 resolve。
+   * 用于解除读流循环阻塞（见 run 内三路竞速）——execution.read() 流既不吐 633;D
+   * 也不自然结束（已知竞态 microsoft/vscode#316556）时，仍能凭此事件及时收口，
+   * 不再干等到外层 timeoutMs 才误报 TOOL.EXEC.TIMEOUT。120s safety 走 resolve(undefined)
+   * 但**不** resolve 本 promise，避免长命令被误判提前结束。
+   */
+  private shellEndedPromise: Promise<void> | undefined;
   /** 超时/continue 时标记，让 for await 循环能主动 break */
   private aborted = false;
   /** 流迭代中止解析器：continue() 调用时立即解除 stream.next() 阻塞 */
@@ -355,6 +363,7 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
   async run(terminal: vscode.Terminal, command: string, alignCwd?: string): Promise<void> {
     this.exitCode = undefined;
     this.signal = null;
+    this.shellEndedPromise = undefined;
 
     // cwd 对齐：执行与回显过滤都使用包装后的命令（终端回显的是包装命令整行）
     const effectiveCommand = wrapCommandWithCwd(command, alignCwd);
@@ -364,10 +373,18 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
 
       // 注册 onDidEndTerminalShellExecution 作为 exitCode 第二来源（兜底）
       // stream 中 OSC 633;D 序列是第一来源
+      // 「命令结束」权威信号：onDidEnd 由 VS Code 在命令真正结束时发射，即使 read() 流挂起
+      // （不吐 633;D 也不 done）仍会触发。markShellEnded 仅在此真实回调内调用——
+      // 120s safety 只 resolve exitCode(undefined)，不解除读循环，避免长命令被误判提前结束。
+      let markShellEnded: () => void = () => {};
+      this.shellEndedPromise = new Promise<void>((resolve) => {
+        markShellEnded = resolve;
+      });
       this.eventExitCodePromise = new Promise<number | undefined>((resolve) => {
         const disposable = vscode.window.onDidEndTerminalShellExecution((event) => {
           if (event.execution === execution) {
             disposable.dispose();
+            markShellEnded();
             resolve(event.exitCode);
           }
         });
@@ -388,6 +405,12 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
       // 旧实现：for await (const rawChunk of stream) { if (this.aborted) break; ... }
       // 缺陷：aborted 标志在循环体内检查，但循环被阻塞在 stream.next()，
       // 设置 aborted=true 不会解除流的阻塞——流永不发射时循环永远挂起。
+      // 2026-10 修复：再纳入权威「命令结束」事件竞速——read() 流挂起（不吐 633;D 也不 done）
+      // 时，onDidEndTerminalShellExecution 仍会触发，据此及时收口，避免命令已结束却
+      // 干等到外层 timeoutMs（最高 300s）才误报 TOOL.EXEC.TIMEOUT。
+      const endLoopPromise: Promise<IteratorResult<string>> | undefined = this.shellEndedPromise
+        ? this.shellEndedPromise.then(() => ({ done: true, value: undefined } as IteratorResult<string>))
+        : undefined;
       while (true) {
         const nextPromise = streamIterator.next();
         const abortPromise = new Promise<IteratorResult<string>>((resolve) => {
@@ -397,7 +420,9 @@ export class TerminalProcess extends EventEmitter<TerminalProcessEvents> {
             this.streamAbortResolver = resolve;
           }
         });
-        const result = await Promise.race([nextPromise, abortPromise]);
+        const result = await Promise.race(
+          endLoopPromise ? [nextPromise, abortPromise, endLoopPromise] : [nextPromise, abortPromise],
+        );
         if (result.done) break;
         const rawChunk = result.value;
         // 从流数据解析 OSC 633;D;exitCode（第一 exitCode 来源）
