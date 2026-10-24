@@ -18,16 +18,16 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'node:fs';
-import * as os from 'node:os';
 import { join } from 'node:path';
 import { openSqliteDatabase, InMemoryDb } from '../../src/core/storage/sqlite-db.js';
 import type { SqliteDatabaseLike } from '../../src/core/storage/sqlite-db.js';
 import { GraphIndex } from '../../src/core/index/graph-index.js';
 import { GraphFileSync, buildGraphIndex } from '../../src/core/index/graph-sync.js';
+import { makeTempDir } from '../helpers/tmp.js';
 
 // 与 graph-index.test.ts 同款：better-sqlite3 缺失时降级 InMemoryDb
 async function openTestDb(): Promise<SqliteDatabaseLike> {
-  const tmpDir = await fs.mkdtemp(join(os.tmpdir(), 'graph-sync-'));
+  const tmpDir = await makeTempDir('graph-sync-');
   const dbPath = join(tmpDir, 'test.sqlite');
   try {
     return await openSqliteDatabase({ dbPath });
@@ -51,7 +51,7 @@ async function write(rel: string, content: string): Promise<void> {
 }
 
 beforeEach(async () => {
-  tmpRoot = await fs.mkdtemp(join(os.tmpdir(), 'graph-sync-'));
+  tmpRoot = await makeTempDir('graph-sync-files-');
   db = await openTestDb();
   graph = GraphIndex.create(db);
 });

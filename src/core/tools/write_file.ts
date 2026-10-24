@@ -250,6 +250,15 @@ export class WriteFileTool implements ITool<WriteFileArgs, ToolResult> {
     if (ctx.fileStateCache) {
       const cached = ctx.fileStateCache.get(absPath);
       if (cached) {
+        // M5-B3 · 跨 owner 的覆盖保护：另一个 loop（并行可写子代理）在本缓存条目
+        // 被刷新后已写过这个文件，本方的内容基于旧版本 → 必须拒写，而不是静默覆盖。
+        if (cached.writtenBy && cached.writtenBy !== ctx.taskId) {
+          return fail(
+            ErrorCodes.TOOL_PATCH_CONFLICT,
+            `文件已被另一个并行任务（${cached.writtenBy}）改写。` +
+            `请先 read_file 获取最新内容，合并后再写入（禁止整文件覆盖）。`,
+          );
+        }
         try {
           const currentStat = await fs.stat(absPath);
           if (cached.recordedMtimeMs !== currentStat.mtimeMs) {

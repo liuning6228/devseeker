@@ -56,6 +56,7 @@ import { detectReasoningNeed, detectDebugNeed, detectDebugNeedSemantic } from '.
 import type { DebugTier } from '../core/router/reasoning-probe.js';
 import { CostTracker } from '../core/cost/tracker.js';
 import { UsageJsonlStore } from '../core/cost/usage-store.js';
+import { createOnce } from '../core/util/once.js';
 import {
   SessionStore,
   extractTitleFromMessages,
@@ -72,6 +73,7 @@ import {
   InMemoryDb,
 } from '../core/storage/index.js';
 import { TaskLoop } from '../core/task/loop.js';
+import { resolveAgentSampling, resolveOutputReserve } from '../core/task/agent-defaults.js';
 import { ToolRegistry, ToolRunner } from '../core/tools/registry.js';
 import { checkCommandParseComplete } from '../core/tools/bash.js';
 import { classifyCommand } from '../core/tools/safety-classifier.js';
@@ -140,7 +142,11 @@ import {
   type Embedder,
   type IndexProgress,
 } from '../core/index/index.js';
-import { maybeAutoReindex, AUTO_INDEX_MARKER_KEY } from '../core/index/auto-indexer.js';
+import {
+  maybeAutoReindex,
+  AUTO_INDEX_MARKER_KEY,
+  resolveEffectiveEmbedProvider,
+} from '../core/index/auto-indexer.js';
 import { FusionSearcher, type SearchSource } from '../core/index/fusion-searcher.js';
 import { GraphIndex, GraphSearchSource } from '../core/index/graph-index.js';
 import { GraphFileSync, buildGraphIndex } from '../core/index/graph-sync.js';
@@ -152,6 +158,8 @@ import { VSCodeProblemsBridge, type ProblemsBridge } from '../core/problems/inde
 import { MemoryManager, MemoryStore, BuiltinMemoryProvider, enhanceWithVectorMatch, renderTaskContextSection, buildFrozenSnapshot, PrefetchEngine } from '../core/memory/index.js';
 import { buildMemoryTreeBlock } from '../core/memory/explore-inject.js';
 import { buildCodeHintsBlock, buildKnowledgeHintsBlock, type HintHit } from '../core/index/context-hints.js';
+import { expandHits, formatExpansionBlock } from '../core/index/hit-expansion.js';
+import { buildTaskPlanBlock } from '../core/prompts/task-plan.js';
 import type { MemoryExtractorFn } from '../core/memory/index.js';
 import { formatApprovedPlanXml, appendPlanToSystemPrompt, formatSpecXml, formatSpecTasksXml } from '../core/task/plan-injector.js';
 import { SpecManager, type SpecDocument } from '../core/task/spec-manager.js';
@@ -184,6 +192,7 @@ import {
   ALL_MODES,
   isToolAllowedInMode,
   type Mode,
+  type ToolsetProfile,
 } from '../core/modes/index.js';
 import {
   TavilyProvider,
@@ -197,10 +206,11 @@ import {
 } from '../core/web/index.js';
 import type { SubagentRunnerDeps, SubagentInvocation, SubagentResult } from '../core/subagent/index.js';
 import { runSubagent, createSubagentRegistry } from '../core/subagent/index.js';
-import { PromptBuilder, buildEnvironmentBlock, buildGitContextBlock, buildFrameworkContext, buildVlmOcrBlock, defaultGitCtxRunner, type OpenTabInfo } from '../core/prompts/index.js';
+import { PromptBuilder, buildEnvironmentBlock, buildGitContextBlock, buildFrameworkContext, buildVlmOcrBlock, buildToolContracts, buildRetrievalQuery, defaultGitCtxRunner, type OpenTabInfo } from '../core/prompts/index.js';
 import { clampImages } from '../core/image/image-clamp.js';
 import { IndexFileWatcher } from '../core/index/watcher.js';
 import { setIndexStatusBar } from '../ui/index-status-bar.js';
+import { coalesceTaskEvents } from './task-event-coalescer.js';
 import {
   CheckpointCoordinator,
   CheckpointStore,
@@ -299,6 +309,10 @@ export class DualMindChatPanel {
 
   private taskLoop: TaskLoop | null = null;
   /**
+   * M5-C1 · 事件节流器实例（每轮新建，旧实例必须 dispose，否则定时器与缓冲在长会话里累积）
+   */
+  private eventCoalescer: { dispose(): void } | null = null;
+  /**
    * P0-8 · 启动窗口期收到的 abort 预约。
    * 从 send_user_input 到 `this.taskLoop = loop` 之间有大量 await（构建 prompt、
    * 加载 hook/policy、Vision SubAgent 等），此期间 taskLoop 为 null，
@@ -306,6 +320,14 @@ export class DualMindChatPanel {
    * 用该标志记住请求，待 TaskLoop 就绪后立即兑现。
    */
   private pendingAbort = false;
+  /**
+   * M5-O1 · 启动窗口期内已注入的代码检索提示次数。
+   *
+   * codeHints 由 Panel 在构建 system prompt 时生成，而那一步早于
+   * `this.taskLoop = loop`，直接调 `this.taskLoop?.noteCodeHintsHit()` 会落空。
+   * 先记在这里，loop 就绪后一次性补记到本次运行的 metrics。
+   */
+  private pendingCodeHintsHits = 0;
   /** 当前 session：未开始时 undefined；第一次 send 时创建 */
   private currentSession: StoredSession | undefined;
   /** 暂停上下文：暂停时保存，继续时消费 */
@@ -428,7 +450,7 @@ export class DualMindChatPanel {
    * 运行期切换模式后要用同样的参数重建 prompt 交给活跃 TaskLoop。
    */
   private lastPromptContext:
-    | { hasVision?: boolean; userQuery?: string; modelId?: string; extraConstraint?: string }
+    | { hasVision?: boolean; userQuery?: string; retrievalQuery?: string; modelId?: string; extraConstraint?: string }
     | undefined;
   /** 用户终端：用于「终端运行」/「↪终端」，整个会话只创建一个，复用 sendText */
   // 用户终端管理已移至 VscodeTerminalManager.runCommandOnUserTerminal
@@ -474,6 +496,8 @@ export class DualMindChatPanel {
     DualMindChatPanel.current = new DualMindChatPanel(panel, context);
     // v1.4.0 · sql.js 是异步初始化的（加载 WASM），在构造后异步完成 DB 初始化
     await DualMindChatPanel.current.initDb();
+    // M4-B4 · D8：激活期后台预热图索引（不阻塞 UI），使首轮 <repo_map> 更可能就绪
+    DualMindChatPanel.current.warmupGraphOnce();
   }
 
   private constructor(panel: vscode.WebviewPanel, context: vscode.ExtensionContext) {
@@ -2773,10 +2797,13 @@ export class DualMindChatPanel {
     // V2 M3.14.6 · 用 provider id（如 "deepseek-v4"）+ modelOverride 确定 variant
     // provider.id 包含 "deepseek" 前缀 → 匹配 deepseek variant
     const modelId = modelOverride || provider.id;
+    // M4-A1 · 检索查询改写：把近轮 user 意图并入检索查询，避免跟进轮提示退化为噪声（D4 修复）
+    const retrievalQuery = buildRetrievalQuery(priorMessages, userInput);
     const systemPrompt = await this.buildSystemPrompt({
       hasVision,
       // v1.8.0: 传入当前轮 user 文本用于记忆语义匹配
       userQuery: userInput,
+      retrievalQuery,
       modelId,
     });
     // B-P1-10/B-P1-11 · pending 片段属于"寄出一次后清空"语义：
@@ -2803,6 +2830,7 @@ export class DualMindChatPanel {
     this.lastPromptContext = {
       hasVision,
       userQuery: userInput,
+      retrievalQuery,
       modelId,
       ...(isInlineEdit ? { extraConstraint: INLINE_EDIT_CONSTRAINT } : {}),
     };
@@ -2814,6 +2842,21 @@ export class DualMindChatPanel {
     // 用户可在 File → Preferences → Settings → DevSeeker → Max Turns 覆盖。
     const cfg = vscode.workspace.getConfiguration('devSeeker');
     const maxTurns = cfg.get<number>('maxTurns', 150);
+
+    // M1-A · 采样参数：不配置也默认生效（默认即编码代理推荐值 0.2 / 0.95 / 16384）。
+    // 此前不传 → 全部走服务端默认（DeepSeek 系 temperature=1.0），同一需求重跑结果漂移。
+    const agentSampling = resolveAgentSampling({
+      temperature: cfg.get<number>('agent.temperature'),
+      topP: cfg.get<number>('agent.topP'),
+      maxTokens: cfg.get<number>('agent.maxTokens'),
+    });
+    // M1-B · 推理强度：auto = 按任务复杂度（spec→high / plan→medium / vibe→low）
+    const agentReasoningEffort = cfg.get<'low' | 'medium' | 'high' | 'auto'>(
+      'agent.reasoningEffort',
+      'auto',
+    );
+    // M2 · 工具档位：core（默认，≈17 个）或 full（历史全量），便于 A/B 与一键回滚。
+    const toolsProfile = cfg.get<ToolsetProfile>('tools.profile', 'core');
 
     // 审计日志 sink（v1.8.0）
     const auditSink: import('../core/tools/approval-audit.js').ApprovalAuditSink | undefined =
@@ -2861,12 +2904,25 @@ export class DualMindChatPanel {
       approvalOverrides: overrides.length > 0 ? overrides : undefined,
       approvalPolicyTable:
         policyTable && Object.keys(policyTable).length > 0 ? policyTable : undefined,
-      // W15.4c · Inline Edit 时限制可用工具；否则走 mode 默认过滤
+      // W15.4c · Inline Edit 时限制可用工具；否则走 mode + 档位过滤
       toolFilter: isInlineEdit
         ? (tool) => INLINE_EDIT_ALLOWED_TOOLS.has(tool.name)
-        : (tool) => isToolAllowedInMode(tool, this.modeManager.getCurrent()),
+        : (tool) => isToolAllowedInMode(tool, this.modeManager.getCurrent(), toolsProfile),
       // W8 · Context Management：根据当前 provider 的 contextWindow 动态压缩
-      contextManager: new ContextManager({ contextWindow: provider.contextWindow }),
+      // M1-C · outputReserve 从 agent.maxTokens 推导；M5-A2 · 再按窗口夹取
+      // （否则 8K 窗口 + 16K maxTokens 会算出负预算，让压缩永不触发）
+      contextManager: new ContextManager({
+        contextWindow: provider.contextWindow,
+        // M1-C · outputReserve 从 agent.maxTokens 推导；M5-A2 · 再按窗口夹取
+        // （否则 8K 窗口 + 16K maxTokens 会算出负预算，让压缩永不触发）
+        outputReserve: resolveOutputReserve(agentSampling.maxTokens, provider.contextWindow),
+      }),
+      // M1-A · 采样参数（默认生效，不再是服务端默认 temperature=1.0）
+      sampling: agentSampling,
+      // M1-B · 推理强度（auto → 按任务复杂度解析）
+      reasoningEffort: agentReasoningEffort,
+      // M3-H · 同轮 Agent 并行上限（子代理可平行派发）
+      agentParallelLimit: cfg.get<number>('subagent.parallelLimit', 3),
       // CVW · 变更验证门：编辑后未验证不得收尾
       verification: {
         config: verificationConfig,
@@ -2883,7 +2939,7 @@ export class DualMindChatPanel {
       },
       // W15.5 · Auto-Thinking-Router：reasoning 模式下透传 deepseek-v4-pro 等 reasoningModel id
       ...(modelOverride ? { modelOverride } : {}),
-      onEvent: (event) => {
+      onEvent: this.installEventCoalescer((event) => {
         const t0 = performance.now();
         try {
           // L1/L2/L3 三级兜底：只有当所有级别都失败后才向 Webview 报错
@@ -2914,7 +2970,14 @@ export class DualMindChatPanel {
             }
             // 策略是 no_fallback 或没有下一级 Provider，转发错误事件
           }
+          // M3-J · 分段耗时：postMessage（webview 序列化 + 队列）历来是 hot spot，
+          // 单独计时才能区分“序列化慢”与“事件处理逻辑慢”。
+          const tPost = performance.now();
           this.post({ type: 'task_event', event });
+          const postMs = performance.now() - tPost;
+          if (postMs > 20) {
+            log.warn({ postMs, eventType: event.type }, 'Panel onEvent: postMessage slow');
+          }
           // W12.3 · PerfProbe 接入（测量首 token / 总时长 / cache 命中率）
           if (event.type === 'task_start') {
             perfProbe.markTaskSend(event.taskId);
@@ -3016,9 +3079,14 @@ export class DualMindChatPanel {
             log.warn({ dt, eventType: event.type }, 'Panel onEvent slow');
           }
         }
-      },
+      }),
     });
     this.taskLoop = loop;
+    // M5-O1 · 补记启动窗口期内已送达的检索提示（见 pendingCodeHintsHits 注释）
+    if (this.pendingCodeHintsHits > 0) {
+      loop.noteCodeHintsHit(this.pendingCodeHintsHits);
+      this.pendingCodeHintsHits = 0;
+    }
     log.info({ providerId: provider.id, reason: routeReason }, 'TaskLoop started');
 
     // P0-8 · 兑现启动窗口期内收到的 abort 预约。
@@ -3493,6 +3561,14 @@ export class DualMindChatPanel {
 
   // ─── W7e4 · Todo 管理 ───
 
+  /** M5-C1 · 安装（并替换）事件节流器：旧实例先 dispose，panel 销毁时由 dispose() 收尾 */
+  private installEventCoalescer(handler: Parameters<typeof coalesceTaskEvents>[0]) {
+    this.eventCoalescer?.dispose();
+    const coalescer = coalesceTaskEvents(handler);
+    this.eventCoalescer = coalescer;
+    return coalescer;
+  }
+
   /** 读取当前 todo 列表（从 workspaceState 反序列化） */
   private getTodos(): TodoItem[] {
     return this.context.workspaceState.get<TodoItem[]>(TODO_LIST_KEY, []);
@@ -3851,11 +3927,13 @@ export class DualMindChatPanel {
    * 此层次让 Prompt Cache 在 mode 不变时基本命中 L0+L1；rule 变动仅破坏 L2+。
    */
   private async buildSystemPrompt(
-    options: { hasVision?: boolean; userQuery?: string; modelId?: string } = {},
+    options: { hasVision?: boolean; userQuery?: string; retrievalQuery?: string; modelId?: string } = {},
   ): Promise<string> {
     const loader = this.getRuleLoader();
     const skillLoader = this.getSkillLoader();
     const memManager = this.getMemoryManager();
+    // M4-A1 · 检索查询：优先用“近轮融合”的检索查询，缺省退回当前轮原文（D4 修复）
+    const retrievalQuery = options.retrievalQuery ?? options.userQuery;
 
     // ── 规则：load + select（activeFile / recentFiles 驱动 glob 命中） ──
     let allRules: Rule[] = [];
@@ -3864,18 +3942,25 @@ export class DualMindChatPanel {
       try {
         await loader.load();
         allRules = loader.list();
+        const activeFile = vscode.window.activeTextEditor
+          ? vscode.workspace.asRelativePath(vscode.window.activeTextEditor.document.uri, false)
+          : undefined;
+        const recentFiles = vscode.workspace.textDocuments
+          .filter((d) => d.uri.scheme === 'file')
+          .slice(0, 20)
+          .map((d) => vscode.workspace.asRelativePath(d.uri, false));
         if (allRules.length > 0) {
-          const activeFile = vscode.window.activeTextEditor
-            ? vscode.workspace.asRelativePath(vscode.window.activeTextEditor.document.uri, false)
-            : undefined;
-          const recentFiles = vscode.workspace.textDocuments
-            .filter((d) => d.uri.scheme === 'file')
-            .slice(0, 20)
-            .map((d) => vscode.workspace.asRelativePath(d.uri, false));
           selectedRules = selectForPrompt(allRules, {
             ...(activeFile !== undefined ? { activeFile } : {}),
             recentFiles,
           });
+        }
+        // M4-A2 · monorepo 就近 AGENTS.md：活动文件的最近祖先 AGENTS.md 一并注入（根 AGENTS.md 已在 load() 中）
+        if (activeFile) {
+          const nestedAgents = await loader.getAgentsMdForFile(activeFile);
+          if (nestedAgents.length > 0) {
+            selectedRules = [...selectedRules, ...nestedAgents];
+          }
         }
       } catch (e) {
         log.warn({ err: String(e) }, 'buildSystemPrompt(rules) failed; continue');
@@ -4071,10 +4156,10 @@ export class DualMindChatPanel {
     // 普通命中 → prefetchBlock；T3 记忆树骨架 → memoryTreeBlock（互斥消费同一条目）
     let prefetchBlock: string | undefined;
     let memoryTreeBlock: string | undefined;
-    if (this.prefetchEngine && options.userQuery) {
-      const hit = this.prefetchEngine.consumeHit(options.userQuery);
+    if (this.prefetchEngine && retrievalQuery) {
+      const hit = this.prefetchEngine.consumeHit(retrievalQuery);
       if (hit) prefetchBlock = hit;
-      const treeHit = this.prefetchEngine.consumeTreeHit(options.userQuery);
+      const treeHit = this.prefetchEngine.consumeTreeHit(retrievalQuery);
       if (treeHit) memoryTreeBlock = treeHit;
     }
 
@@ -4085,11 +4170,11 @@ export class DualMindChatPanel {
     // 命中即跳过 —— 避免与 prefetch 产线重复注入）。
     // 注意不用 isFirstTurn（workspace tree 的发射标志）：单文件场景无 workspace
     // 文件夹时该标志恒 true，会导致每轮重复注入相同骨架；改由会话级内存标志控制
-    if (!memoryTreeBlock && options.userQuery) {
+    if (!memoryTreeBlock && retrievalQuery) {
       const debugMode = this.modeManager.getCurrent() === 'debug';
       if (debugMode || !this.memoryTreeEmittedThisSession) {
         try {
-          memoryTreeBlock = buildMemoryTreeBlock(snapshotMemories, options.userQuery, {
+          memoryTreeBlock = buildMemoryTreeBlock(snapshotMemories, retrievalQuery, {
             maxTitles: 6,
           });
         } catch {
@@ -4118,18 +4203,33 @@ export class DualMindChatPanel {
     }
 
     // T1 · 代码检索提示注入：userQuery 存在且融合搜索就绪 → 自动检索 top-6 并前置到
-    // system prompt（降低 agent 探索轮次）。1s 超时护栏：e5-small query 向量化有冷启动
+    // system prompt（降低 agent 探索轮次）。超时护栏：e5-small query 向量化有冷启动
     // 延迟，超时/未就绪/异常只跳过本轮注入，绝不拖慢主流程（与 debugContext 同款软失败）。
+    // M2：1s → 3s。实测 1s 在冷启动/大仓库下命中率过低（`fusion.search` 被跳过 → 模型盲搜），
+    // 3s 配合 `warmupFusionOnce()` 才能让提示真正送达；仍远低于一轮 LLM 调用耗时。
     let codeHintsBlock: string | undefined;
     let knowledgeHintsBlock: string | undefined;
-    if (options.userQuery && workspaceRoot2) {
+    // M5-U3 · 计划常驻：todos → `<task_plan>`（空计划零开销，不注入）
+    const taskPlanBlock = buildTaskPlanBlock(this.getTodos());
+    if (retrievalQuery && workspaceRoot2) {
       try {
         const fusion = this.fusionSearcher;
         if (fusion && fusion.getReadySourceCount() > 0) {
-          const fused = await withTimeout(fusion.search(options.userQuery, 6), 1000);
+          const fused = await withTimeout(fusion.search(retrievalQuery, 6), 3000);
           if (fused.hits.length > 0) {
             const filled = await this.fillHintTexts(fused.hits, workspaceRoot2);
-            codeHintsBlock = buildCodeHintsBlock(options.userQuery, filled);
+            codeHintsBlock = buildCodeHintsBlock(retrievalQuery, filled);
+            // M5-U2 · 检索二跳：命中即展开一跳邻域（调用者/被调者/上下游模块）。
+            // 只在本轮已就绪的图索引上做（不主动触发全库构建），异常一律降级为无扩展。
+            if (this.graphIndex && filled.length > 0) {
+              const seeds = filled.slice(0, 4).map((h) => ({ filePath: h.filePath, text: h.text }));
+              const exclude = new Set(filled.map((h) => `${h.filePath}:${h.startLine}`));
+              const related = formatExpansionBlock(expandHits(seeds, this.graphIndex, {}, exclude));
+              if (related) codeHintsBlock = `${codeHintsBlock}\n\n${related}`;
+            }
+            // M5-O1 · 观测：检索提示真实送达（>0 才说明预取链路健康）
+            if (this.taskLoop) this.taskLoop.noteCodeHintsHit();
+            else this.pendingCodeHintsHits++;
           }
         }
       } catch (e) {
@@ -4142,7 +4242,7 @@ export class DualMindChatPanel {
         if (debugMode || !this.knowledgeHintsEmittedThisSession) {
           const kIdx = await this.getKnowledgeIndex();
           if (kIdx && kIdx.size() > 0) {
-            const khits = await kIdx.search(options.userQuery, 3);
+            const khits = await kIdx.search(retrievalQuery, 3);
             if (khits.length > 0) {
               // BM25 索引自带原文 text，不读盘（text 为空条由块构建器过滤）
               const filled: HintHit[] = khits.map((h) => ({
@@ -4152,7 +4252,7 @@ export class DualMindChatPanel {
                 score: h.score,
                 text: h.text ?? '',
               }));
-              knowledgeHintsBlock = buildKnowledgeHintsBlock(options.userQuery, filled);
+              knowledgeHintsBlock = buildKnowledgeHintsBlock(retrievalQuery, filled);
             }
           }
           if (!debugMode) this.knowledgeHintsEmittedThisSession = true;
@@ -4166,6 +4266,23 @@ export class DualMindChatPanel {
       }
     }
 
+    // M2 · 工具契约清单：由真实 ToolRegistry schema 生成（单一事实源），
+    // 注入 L1（随 mode / 工具档位变化），不再与 L0 手写清单形成双份真相。
+    // 生成失败只影响提示质量，不阻断本轮。
+    let toolContracts: string | undefined;
+    try {
+      const contractsMode = this.modeManager.getCurrent();
+      const contractsProfile = vscode.workspace
+        .getConfiguration('devSeeker')
+        .get<ToolsetProfile>('tools.profile', 'core');
+      const schemas = this.toolRegistry.toToolSchemas((tool) =>
+        isToolAllowedInMode(tool, contractsMode, contractsProfile),
+      );
+      if (schemas.length > 0) toolContracts = buildToolContracts(schemas.map((s) => s.function));
+    } catch (e) {
+      log.warn({ err: String(e) }, 'buildSystemPrompt(toolContracts) failed; continue');
+    }
+
     const { full } = PromptBuilder.build({
       mode: this.modeManager.getCurrent(),
       skills,
@@ -4175,6 +4292,7 @@ export class DualMindChatPanel {
       taskContext,
       modelId: options.modelId,
       nickname: this.getNickname(),
+      ...(toolContracts ? { toolContracts } : {}),
       attachments: {
         // B-P3-1 · EnvironmentProbe → L3 注入 `<environment>` 块
         environment: buildEnvironmentBlock({
@@ -4187,6 +4305,8 @@ export class DualMindChatPanel {
         ...(options.hasVision
           ? { vlmOcrPolicy: buildVlmOcrBlock(true) }
           : {}),
+        // M5-U3 · 计划常驻：每轮由 todos 生成，让长任务不漂目标
+        ...(taskPlanBlock ? { taskPlan: taskPlanBlock } : {}),
         // B-P1-13 · M10.1 框架自动注入 4 块
         ...(frameworkContext && frameworkContext.length > 0
           ? { frameworkContext }
@@ -4268,7 +4388,49 @@ export class DualMindChatPanel {
     this.codebaseIndexPromise = this.initCodebaseIndex();
     this.codebaseIndex = await this.codebaseIndexPromise;
     this.codebaseIndexPromise = undefined;
+    // M2 · 索引就绪后异步预热一次检索栈（把 e5-small 冷启动挪离首轮实时请求）
+    this.warmupFusionOnce();
     return this.codebaseIndex;
+  }
+
+  /** M2 · fusion 检索预热只做一次（每个 panel 实例） */
+  private readonly fusionWarmupOnce = createOnce();
+  /** M4-B4 · 图索引激活期预热只做一次（每个 panel 实例） */
+  private readonly graphWarmupOnce = createOnce();
+
+  /**
+   * M2 · 检索预热。
+   *
+   * e5-small 的 query 向量编码首次调用需 5–10s，于是 `withTimeout(fusion.search(...), 1s)`
+   * 几乎总是超时并被静默跳过 → `<code_hints>` 长期缺失，模型只能盲搜。
+   * 索引就绪后立即预热一次，把冷启动成本挪到用户还在输入时（失败静默）。
+   */
+  private warmupFusionOnce(): void {
+    this.fusionWarmupOnce.run(() => {
+      void (async () => {
+        try {
+          const startedAt = Date.now();
+          await this.fusionSearcher?.search('warmup', 1);
+          log.debug({ elapsedMs: Date.now() - startedAt }, 'fusion warmup done');
+        } catch (e) {
+          log.debug({ err: String(e) }, 'fusion warmup failed (ignored)');
+        }
+      })();
+    });
+  }
+
+  /**
+   * M4-B4 · D8 · 激活期预热图索引：
+   * 此前只在 `send` 内 `void getGraphIndex()` 懒触发，且要求 `size()>0` 才注入 `<repo_map>`；
+   * 建图可达数十秒 → 首轮骨架常缺失。这里在面板激活后立即后台建图（不阻塞 UI），
+   * 把建图成本挪到用户还在输入时，使首轮 `<repo_map>` 更可能就绪；懒触发仍保留。
+   */
+  private warmupGraphOnce(): void {
+    this.graphWarmupOnce.run(() => {
+      void this.getGraphIndex().catch(() => {
+        // 预热失败静默：后续 send 仍会懒触发
+      });
+    });
   }
 
   /**
@@ -4447,9 +4609,8 @@ export class DualMindChatPanel {
       });
     }
     const config = vscode.workspace.getConfiguration('devSeeker');
-    const provider = (
-      config.get<string>('codebaseIndex.embedProvider', 'local-bert') || 'local-bert'
-    ).trim();
+    // M2 · 云端优先：显式配置了 embedApiKey 时直接走云端（e5-small 冷启动 5–10s 会拖垮首轮检索）
+    const provider = resolveEffectiveEmbedProvider(config).provider;
     // W13.4-C · BM25 provider 走 lexical 路径，完全绕过 embedder。
     if (provider === 'bm25') {
       const idx = await Bm25CodebaseIndex.create({
@@ -4500,9 +4661,7 @@ export class DualMindChatPanel {
     config: vscode.WorkspaceConfiguration,
   ): Promise<Embedder> {
     if (this._embedderCache) return this._embedderCache;
-    const provider = (
-      config.get<string>('codebaseIndex.embedProvider', 'local-bert') || 'local-bert'
-    ).trim();
+    const provider = resolveEffectiveEmbedProvider(config).provider;
     if (provider === 'local-bert') {
       // modelDir 传的是「父目录」，hfId 由 transformers.js 拼接。
       // 真实模型路径：<ext>/models/Xenova/multilingual-e5-small/
@@ -4535,9 +4694,7 @@ export class DualMindChatPanel {
     config: vscode.WorkspaceConfiguration,
   ): Embedder | undefined {
     if (this._embedderCache) return this._embedderCache;
-    const provider = (
-      config.get<string>('codebaseIndex.embedProvider', 'local-bert') || 'local-bert'
-    ).trim();
+    const provider = resolveEffectiveEmbedProvider(config).provider;
     if (provider !== 'dashscope' && provider !== 'ollama' && provider !== 'openai-compatible') return undefined;
     try {
       const embedder =
@@ -5027,6 +5184,15 @@ export class DualMindChatPanel {
     const contextWindow = (provider as any)?.contextWindow ?? undefined;
     // Vision SubAgent 专用：从 vllm track 获取视觉模型 provider
     const visionProvider = registry.getDefaultProvider('vllm');
+    // M3-H · 可写子代理：写动作必须走主会话同一审批门 + 同一 checkpoint 会话，
+    // 否则就是“静默写入”（用户无法审批/回滚），属安全回退。
+    const writeEnabled = vscode.workspace
+      .getConfiguration('devSeeker')
+      .get<boolean>('subagent.writeEnabled', true);
+    const auditSink: import('../core/tools/approval-audit.js').ApprovalAuditSink | undefined =
+      workspaceRoot ? new FileApprovalAuditSink(workspaceRoot) : undefined;
+    const checkpointCoordinator = this.getCheckpointCoordinator();
+    const sessionId = this.currentSession?.id;
     return {
       provider,
       toolRegistry: this.toolRegistry,
@@ -5035,6 +5201,12 @@ export class DualMindChatPanel {
       ...(visionProvider ? { visionProvider } : {}),
       // 子代理 prompt 人格化："of DevSeeker" → "of {nickname}"
       nickname: this.getNickname(),
+      approvalGate: this.approvalGate,
+      ...(auditSink ? { auditSink } : {}),
+      ...(checkpointCoordinator ? { checkpointCoordinator } : {}),
+      ...(sessionId ? { checkpointSessionId: sessionId } : {}),
+      checkpointMessages: () => this.taskLoop?.getHistorySnapshot() ?? [],
+      writeEnabled,
     };
   }
 
@@ -6010,6 +6182,11 @@ export class DualMindChatPanel {
   dispose(): void {
     DualMindChatPanel.current = undefined;
     this.taskLoop?.abort();
+    // M5-C1 · 释放事件节流器（flush 残留缓冲 + 清定时器）
+    try {
+      this.eventCoalescer?.dispose();
+    } catch { /* ignore */ }
+    this.eventCoalescer = null;
     // P0 · 记忆自动提炼：panel 关闭前对当前会话触发 onSessionEnd（异步，不阻塞 dispose）
     const memManager = this.memoryManager;
     const sessionMessages = this.currentSession?.messages;

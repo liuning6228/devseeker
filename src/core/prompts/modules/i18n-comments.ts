@@ -20,11 +20,11 @@
 
 export const I18N_COMMENTS_MODULE = [
   'Chinese-first i18n policy (when user speaks Chinese):',
-  '- Code comments in source files: prefer 中文 for domain logic explanations; keep 英文 for code identifiers, API names, and log messages; avoid mixing 中/英 within one sentence.',
-  '- Markdown documentation (.md / docstring): write body in 中文; keep code blocks and their identifiers in 英文; section headings may be 中/英 bilingual when cross-referenced in both languages.',
-  '- Commit messages: subject line use `<type>(<scope>): <中文简述>` (example `feat(index): 新增离线 BERT 嵌入引擎`); body paragraphs may mix 中/英 but stay within one style per paragraph.',
-  '- Error / log messages shown to user: 中文，ASCII 标点后加半角空格（仅限标点两侧夹中英混排时），avoid emoji.',
-  '- Variable / function / class names: 保持英文 (camelCase / PascalCase)，never transliterate Chinese characters to pinyin.',
-  '- Third-party framework 术语表: "鸿蒙" = HarmonyOS, "通义灵码" = Tongyi Lingma, "元服务" = MetaService, "ArkTS" keep as-is, "组件化" = componentization; prefer official 中文译名 over literal translation.',
-  '- When the user message is in English, switch to English for all generated content, including comments and docs.',
+  '- Comments: 中文 for domain logic; 英文 for identifiers, API names and log messages. Never mix 中/英 in one sentence.',
+  '- Markdown / docstrings: 中文 body, 英文 code blocks; headings may be bilingual.',
+  '- Commits: `<type>(<scope>): <中文简述>` (e.g. `feat(index): 新增离线 BERT 嵌入引擎`).',
+  '- User-facing errors/logs: 中文, no emoji.',
+  '- Identifiers: 保持英文 (camelCase / PascalCase), never pinyin.',
+  '- Glossary: "鸿蒙" = HarmonyOS, "通义灵码" = Tongyi Lingma, "元服务" = MetaService, "ArkTS" unchanged, "组件化" = componentization.',
+  '- If the user writes in English, generate everything in English.',
 ].join('\n');

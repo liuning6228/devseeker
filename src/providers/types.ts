@@ -78,6 +78,18 @@ export interface CreateMessageOptions {
   signal?: AbortSignal;
   /** 本次请求额外的模型覆盖（Debug 模式可传 deepseek-v4-pro） */
   modelOverride?: string;
+  /**
+   * M1-B · 思考模式覆盖。
+   * - `on`：强制注入 `thinking={type:'enabled'}`
+   * - `off`：不注入（并移除 Provider 默认注入的字段）
+   * - 不传：走 Provider 自身配置（`thinkingMode`）
+   */
+  thinking?: 'on' | 'off';
+  /**
+   * M1-B · 推理强度（`reasoning_effort`）。
+   * 不传则走 Provider 自身配置；服务端不支持时会被熔断自动省略。
+   */
+  reasoningEffort?: 'low' | 'medium' | 'high';
 }
 
 export interface ToolSchema {

@@ -78,6 +78,58 @@ const PLAN_EXTRA_ALLOW_TOOLS = new Set<string>([
 const MODE_META_TOOLS = new Set<string>(['switch_mode']);
 
 /**
+ * 工具档位（M2）。
+ *
+ * - `core`：只暴露高频且不可替代的工具（≈22 个），降低工具选择噪声；
+ *   实测 43 个工具常驻时，模型会反复在 `goto_definition` / `lsp` /
+ *   `find_references` 这些功能重叠的入口之间犹豫。
+ * - `full`：保持历史行为（全量暴露），用于 A/B 与一键回滚。
+ *
+ * 默认值由 `devSeeker.tools.profile` 控制（默认 `core`）。
+ * 注意：本函数的 `profile` 参数默认 `full`（保持向后兼容），
+ * 产品默认 `core` 由调用方（panel）传入。
+ */
+export type ToolsetProfile = 'core' | 'full';
+
+/**
+ * core 档位的工具白名单（单一事实源）。
+ *
+ * 选取标准：
+ * - 缺失就无法完成一次完整“读-改-验”闭环的工具；
+ * - 每个能力只留一个入口（聚合 `lsp` 取代 6 个独立 LSP 工具）。
+ */
+export const CORE_TOOLS: ReadonlySet<string> = new Set<string>([
+  // 文件读写与目录
+  'read_file',
+  'write_file',
+  'append_file',
+  'delete_file',
+  'search_replace',
+  'list_dir',
+  // 检索
+  'grep_code',
+  'search_codebase',
+  'lsp',
+  'fetch_rules',
+  // 联网（L0 web-research 模块会教模型用这三件，缺一件就会白丢一轮）
+  'search_web',
+  'fetch_content',
+  'read_url',
+  // 执行与诊断
+  'bash',
+  'get_terminal_output',
+  'get_problems',
+  'trace_error',
+  // 规划与委派
+  'todo_write',
+  'Agent',
+  'skill',
+  // 记忆
+  'update_memory',
+  'search_memory',
+]);
+
+/**
  * 判断一个工具在当前 mode 下是否可用。
  *
  * 规则：
@@ -94,6 +146,7 @@ const MODE_META_TOOLS = new Set<string>(['switch_mode']);
 export function isToolAllowedInMode(
   tool: Pick<ITool<unknown, ToolResult>, 'name' | 'safetyLevel' | 'interactive'>,
   mode: Mode,
+  profile: ToolsetProfile = 'full',
 ): boolean {
   // switch_mode 工具的特殊处理：仅 agent / debug 可见
   if (MODE_META_TOOLS.has(tool.name)) {
@@ -105,6 +158,12 @@ export function isToolAllowedInMode(
   // Ask 模式例外：该模式定位是轻量只读问答，用户已经直接提问，AI 应在回复里
   // 用自然语言澄清，而不是弹窗打断（原设计决策）。
   if (tool.interactive === true) return mode !== 'ask';
+
+  // M2 · 工具档位过滤：core 档位只暴露高频工具，降低选择噪声。
+  // 放在 mode 安全级判断之前：两者是“与”关系，先排除不在档位内的工具。
+  if (profile === 'core' && !CORE_TOOLS.has(tool.name) && !PLAN_EXTRA_ALLOW_TOOLS.has(tool.name)) {
+    return false;
+  }
 
   switch (mode) {
     case 'agent':

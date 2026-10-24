@@ -27,7 +27,7 @@
  */
 
 import type { SearchResult } from './codebase-index.js';
-import { extractKeywords } from './reranker.js';
+import { extractKeywords, keywordRerank } from './reranker.js';
 import { getLogger } from '../../infra/logger.js';
 
 const log = getLogger('index.fusion-searcher');
@@ -65,6 +65,11 @@ export interface FusionSearcherOptions {
   rrfK?: number;
   /** 每路搜索的候选数（比最终 topK 多一些以提高召回），默认 topK * 2 */
   perSourceMultiplier?: number;
+  /**
+   * M4-B1 · RRF 融合后是否再做一次本地关键词重排（默认 true）。
+   * 关闭时退回“纯 RRF 排名”（便于 A/B 与回滚）。
+   */
+  rerank?: boolean;
 }
 
 // ─────────── RRF 核心算法 ───────────
@@ -237,10 +242,12 @@ export class FusionSearcher {
   private readonly sources = new Map<string, SearchSource>();
   private readonly rrfK: number;
   private readonly perSourceMultiplier: number;
+  private readonly rerank: boolean;
 
   constructor(options: FusionSearcherOptions = {}) {
     this.rrfK = options.rrfK ?? 60;
     this.perSourceMultiplier = options.perSourceMultiplier ?? 2;
+    this.rerank = options.rerank ?? true;
   }
 
   /** 注册搜索源 */
@@ -314,8 +321,11 @@ export class FusionSearcher {
     // 5. RRF 融合
     const fused = reciprocalRankFusion(rrfInput, this.rrfK);
 
-    // 6. 截取 topK
-    const hits = fused.slice(0, topK);
+    // 6. 关键词重排 + 截取 topK（M4-B1 · D5：RRF 之后若不重排 → 注入顺序质量有限）
+    //    FusionHit 继承 SearchResult 自带 text，直接复用本地 keywordRerank（零网络/零依赖）。
+    const hits = this.rerank
+      ? keywordRerank(query, fused, { topK })
+      : fused.slice(0, topK);
 
     return {
       hits,

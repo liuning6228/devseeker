@@ -17,7 +17,8 @@
  */
 
 import type { ToolsetName } from './types.js';
-import { TOOLSETS, DELEGATE_BLOCKED_TOOLS } from './types.js';
+import { TOOLSETS, DELEGATE_BLOCKED_TOOLS, isWriterSubagentType } from './types.js';
+import { isEditTool } from '../tools/edit-tools.js';
 
 /** 通配符结果标记 */
 export const WILDCARD_ALL = ['*'] as const;
@@ -73,6 +74,28 @@ export function applyBlockedTools(allowed: Set<string>): Set<string> {
   const result = new Set<string>();
   for (const t of allowed) {
     if (!isDelegateBlocked(t)) result.add(t);
+  }
+  return result;
+}
+
+/**
+ * M3-H · 按**子代理类型**判定工具是否被拦。
+ *
+ * 默认行为与 `isDelegateBlocked` 完全一致（写工具全禁）；唯一例外：
+ * `Implement`（WRITER_SUBAGENT_TYPES）可取回编辑类工具，其余类型
+ * （含自定义 agent / preset / toolsets:['writer'] 的误用）仍被硬禁。
+ */
+export function isDelegateBlockedFor(subagentType: string, name: string): boolean {
+  if (!isDelegateBlocked(name)) return false;
+  if (isWriterSubagentType(subagentType) && isEditTool(name)) return false;
+  return true;
+}
+
+/** 按子代理类型对白名单应用硬禁（供 Agent 工具 / runner 统一使用） */
+export function applyBlockedToolsFor(subagentType: string, allowed: Set<string>): Set<string> {
+  const result = new Set<string>();
+  for (const t of allowed) {
+    if (!isDelegateBlockedFor(subagentType, t)) result.add(t);
   }
   return result;
 }

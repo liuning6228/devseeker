@@ -11,6 +11,7 @@
  */
 
 export { WEB_RESEARCH_PROMPT_MODULE } from './web-research.js';
+export { buildRetrievalQuery, type RetrievalQueryOptions } from './retrieval-query.js';
 export {
   DEFAULT_SYSTEM_PROMPT,
   buildL0Identity,
@@ -81,9 +82,11 @@ export {
 } from './token-budget.js';
 export {
   AGENT_IDENTITY_MODULE,
-  TOOL_CONTRACTS_MODULE,
+  TOOL_USE_STRATEGY_MODULE,
+  buildToolContracts,
   GENERAL_BEHAVIOR_MODULE,
   MEMORY_POLICY_MODULE,
+  type ToolContractInput,
 } from './modules/index.js';
 export {
   ReminderInjector,
@@ -94,6 +97,7 @@ export {
   RULE_SKILL_ALREADY_LOADED,
   RULE_PLAN_MODE_WRITE_BLOCK,
   RULE_IDENTITY_PROTECTION,
+  RULE_AMBIGUITY_CLARIFY,
   DEFAULT_MAX_REMINDERS_PER_TURN,
   DEFAULT_STALE_TODO_MS,
   DEFAULT_LARGE_FILE_LINES,

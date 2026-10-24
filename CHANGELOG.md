@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-10-24
+
+### Added
+
+- **M5 Harness 一致性与理解力优化**（方案：`docs/plans/m5-harness-comprehension.md`，进度：`ROADMAP.md` §十）：
+  - **M5-0 一致性**：`CORE_TOOLS` 补齐提示词提过的工具（`search_web` / `fetch_content` / `fetch_rules` / `trace_error` …，修复 core 档位把教学工具全过滤）；新增 `resolveOutputReserve()` 按上下文窗口夹取输出预留，`ContextManager.inputBudget` 加下限 1，上行 `max_tokens` 同口径夹取（小窗口下压缩恒不触发 → 修复）
+  - **M5-1 正确性**：失败子代理的 `editedFiles` 也回传并置位 `delegateUsed`（改动不再对验证门隐身）；`isThinkingRejection()` 只在错误指向参数时熔断 + `resetThinkingSupport()` 可复位；编辑工具新增 per-path 串行锁，`FileStateCache.owner` 跨 owner 写入报 `TOOL_PATCH_CONFLICT`
+  - **M5-2 理解力**：`extractKeywords` 改为 CJK bigram + 标识符拆分 + IDF 加权（中文查询 rerank 从“实际关闭”变为生效）；新增 `hit-expansion.ts` 检索二跳（callers/callees/上下游模块）；新增 `task-plan.ts` → L3 `<task_plan>` 计划常驻；`summarizeToolOutput` 结果语义压缩（失败块前置、grep 命中聚类）；同参失败重试机械防护（每指纹最多拦 1 次，命令类/编辑类放行）；子代理结果附 `[commands]` 与失败时的 `[edited files]`；收尾未完成 todo 附提示（不硬拦）
+  - **M5-3 观测**：`metrics.jsonl` 新增 `repeatBlocked` / `codeHintsHit` 两项（`devSeeker.showMetrics` 同屏展示，旧记录聚合向后兼容）；节流器每轮 `dispose`；parse-error 原文送达模型；清理死接线；并发上限统一为 `resolveGroupConcurrency()`
+- 新增白盒用例（`tests/core/`）：`prompt-tool-consistency` / `output-reserve` / `thinking-degrade` / `path-lock` / `delegate-visibility` / `hit-expansion` / `task-plan` / `output-limits` / `repeat-guard` / `run-metrics`，并扩充 `reranker`（中文 bigram、IDF）。
+
+### Changed
+
+- **M5-C6 恒真断言清理**：`prompt-modules-count.test.ts` 的 `new Set(L0_MODULES).size === 13` 恒为真（数组字面量自带 13 个元素），改为校验“每个模块都真实出现在最终 L0 中且只出现一次 + 任缺一块即不等价 + 两两互不为子串”
+- **M1-A 采样参数默认生效**：`TaskLoopConfig.sampling` 透传到 `createMessage`，默认 `temperature 0.2 / topP 0.95 / maxTokens 16384`（`src/core/task/agent-defaults.ts`），新增 `devSeeker.agent.temperature|topP|maxTokens`；此前三者全走服务端默认，同一需求两次运行结果不一致
+- **M1-B 思考档位可控**：`CreateMessageOptions` 新增 `thinking` / `reasoningEffort`，`OpenAICompatibleProvider` 注入 `thinking` / `reasoning_effort`（`DEFAULT_FORBIDDEN_KEYS` 改为"显式传入即放行"）；首错 400 自动熔断降级并 warn，避免每次请求重试；新增 `devSeeker.models.<track>.levelN.thinking|reasoningEffort`（`auto` 由任务复杂度决定）
+- **M1-C 上下文压缩分级**：阈值改为软 35% / 硬 55%，`charsPerToken` 按 CJK 占比动态估算（纯中 ≈2.0、纯英 ≈4.0），light 压缩按工具类型分级（read_file 12000 / bash 6000 / grep 4000 / 其他 8000）并保留头 70% + 尾 20% + **续读指引**；`MessageHistory` 去掉 `MAX_TURNS=20` 硬截断，改为旧轮次摘要替换
+- **M1-D 工具输出分级截断**：新增 `src/core/tools/output-limits.ts`（read_file / search_codebase 24KB、bash 16KB、grep_code 12KB…），在 `applyToolOutcome` 中验证信号采集之后、写入 history 之前兜底，截断文案带"如何获取剩余内容"
+- **M1-E 运行埋点**：新增 `src/core/metrics/agent-run-metrics.ts`，每次 `send` 记录 `turns / toolCalls / failures / timeouts / ttftMs / promptTokens / compressedRatio` 到 `.devseeker/logs/metrics.jsonl`，新增命令 `devSeeker.showMetrics`
+- **M2 提示词与工具收敛**：L0 新增 `search-discipline` / `evidence-rules` / `failure-policy` / `convergence` 四模块并合并冗余表述，`PROMPT_BUILDER_VERSION` 已 bump；工具契约改由 registry 生成并移入 L1（消除手写列表与真实 schema 的双份真相）；新增工具档位 `core|full`（`devSeeker.tools.profile`，默认 core）；自动检索提示超时 1s → 3s 并在 `activate()` 预热，云端 embedding 优先
+- **M3-H 子代理可写并行**：新增唯一可写内置子代理 `Implement`（`TOOLSETS.writer`、超时 600s），其每次写入走**主会话同一审批门 + 同一 checkpoint 会话**（`runner.ts` 透传 `approvalGate` / `auditSink` / `checkpointCoordinator`），`editedFiles` 回传主 loop 并入验证门；`DELEGATE_BLOCKED_TOOLS` 语义不变，新增 `isDelegateBlockedFor(type,name)` 按类型放行；同轮 `Agent` 并行上限 `devSeeker.subagent.parallelLimit`（默认 3），开关 `devSeeker.subagent.writeEnabled`（默认 true，置 false 一键退化为只读）
+- **M3-I 图索引修复**：`resolveCrossFileCalls` 旧版用 `graph_symbols.name = callee_name` 精确匹配导致 `resolved=0`；改为 callee 名归一（`Class.method` / `pkg.Func` / `self.foo` 回退末段）+ 同文件优先 + 全库唯一才解析 + 唯一性只统计非测试定义
+- **M3-J UI 事件节流**：新增 `src/webview/task-event-coalescer.ts`，`text_delta` / `reasoning_delta` / `tool_exec_output` 16ms 合并、`usage` / `context_stats` 200ms 节流，非缓冲事件先 flush 保证顺序；`onEvent` 补 `postMessage` 分段耗时告警
+- **M4-A 理解力短板（D1–D4）**：
+  - **A1 检索查询改写（D4）**：新增纯函数 `src/core/prompts/retrieval-query.ts`（`buildRetrievalQuery`），把最近 ≤3 条 user 文本（每条截断 ≤300 字符、去重）与当前输入拼接；`panel.ts` 以 `retrievalQuery` 驱动记忆树 / prefetch / `fusion.search` / 知识库 / `<code_hints>`，跟进轮（"继续"/"这个也改一下"）不再退化为噪声
+  - **A2 AGENTS.md 自动发现（D2，对齐 Qoder）**：`RuleSource` 增 `'agents'`，`SOURCE_RANK` 调整为 `nested 3 > workspace 2 > agents 1 > global 0`；`rules/loader.ts` 增读工作区根 `AGENTS.md` 与 `getAgentsMdForFile(relPath)`（monorepo 就近取最近）；`panel.ts buildSystemPrompt` 并入 `allRules` / `selectedRules`
+  - **A3 模糊度澄清闭环（D1）**：`reminder-injector.ts` 增 `ambiguityQuestions` 入参与 `RULE_AMBIGUITY_CLARIFY`（priority 75）；`loop.ts send()` 命中 `score>0.6` 时暂存 `pendingAmbiguityQuestions`，`injectRuntimeReminders()` 首轮注入后清空，检测结果真正进入上下文
+  - **A4 记忆工具名 + 档位对齐（D3）**：`modules/memory-guidance.ts` 与 `tools/memory.ts` 的 `memory_search` → `search_memory`、`memory` → `update_memory`，与 `memory-policy.ts` 及 `CORE_TOOLS` 一致，core 档位下引导不再指向被过滤的工具
+- **M4-B 质量与一致性（D5–D8）**：
+  - **B1 融合后 rerank（D5）**：`FusionSearcherOptions` 增 `rerank`（默认 `true`），RRF(k=60) 后经 `keywordRerank(query, fused, { topK })` 重排，`rerank:false` 可回退纯 RRF
+  - **B2 token 单账本（D6）**：新增无依赖 `src/core/context/token-estimate.ts`（CJK/2 + 其他/4），`manager.ts` re-export 保兼容且 `estimateTokens` 排除不上行的 `reasoningContent`；`loop.ts` 安全帽改 `estimateTokens(messages)`（CJK 口径），`providers/base.ts countTokens` 复用同一估算器
+  - **B3 parse-error → Unverified（D7）**：`VerificationState` 增 `'Unverified'`，`gate.ts` 增 `state==='Unverified'` → 放行 + `parse-error` 警示（置于 Passed/Exceeded 判定之前）；`loop.ts absorbTestOutput` 与 `runHardVerify` 的 parse-error 不再误判 `Passed`/`Exceeded`，并把原始输出尾部（≤1500 字符）经 `injectParseErrorContext` 注入供模型判断
+  - **B4 图索引激活期预热（D8）**：新增 `src/core/util/once.ts`（`createOnce` 幂等守卫）；`panel.ts createOrShow` 在 `initDb()` 后 `warmupGraphOnce()`，并使 `fusionWarmupOnce` 复用同一守卫，首轮 `<repo_map>` 更易就绪
+
+### Fixed
+
+- **后台命令残留孤儿进程（T1）**：Windows 上用包装 shell 执行命令，目标进程是**孙子进程**，`child.kill()` 只杀 shell。原实现在 `taskkill /F /T` 之后又排了一个 2s 的**裸 PID 重试**——那时 shell 已退出，该重试对已逃逸的子进程完全无效，反而可能因 PID 复用**误杀无关进程**。现新增 `src/core/tools/process-kill.ts` 统一整树终止，`terminal-pool.ts` 与 `vscode-terminal.ts` 共用；`TerminalPool` 构造时注册 `process.exit` 兜底（`dispose` 摘除），宿主异常退出也不再留孤儿；`vscode-terminal` 的 `timeoutMs` 分支此前只对 shell 发 SIGTERM（超时后命令仍在后台跑），同样改为整树终止
+- **测试侧不再制造孤儿**：`terminal-pool.test.ts` 新增「整树终止（心跳文件停止增长）」与「exit 兜底钩子注册/摘除」用例；原先的 kill 用例用**固定 sleep** 后终止，在慢机高并发下会正好落在包装 shell 创建子进程的窗口里（`taskkill /T` 的快照枚举与创建并发 → 子进程逃逸、锁住 cwd、临时目录无法清理），改为轮询到目标命令真正输出 `ready` 后再 kill
+- **M4-C 白盒测试与验证门禁**：新增 D1–D8 逐项白盒单测（`retrieval-query` / `rules-agents-md` / `token-estimate` / `once` / `memory-guidance` + 扩充 `reminder-injector` / `task-loop-reminder` / `fusion-searcher` / `context-manager` / `verification-gate`），`tsc` 0 错、`lint` 0 error、`vitest` 全绿（2873 passed / 8 skipped）
+- **测试临时目录不再堆积（T2）**：新增 `tests/helpers/tmp.ts`（`makeTempDir` / `makeTempDirSync`），在模块加载时注册 `afterAll`，于本测试文件结束时按 10 次 × 200ms 退避重试删除自己建的目录；`graph-index` / `graph-sync` / `sqlite-storage` / `sqlite-vector-store` / `skills-dedup` / `bash` 六处 `mkdtemp` 改用它（其中 `bash` 原先只有 3×500ms 重试，句柄滞后时删不掉）。此前每跑一次全量会在 temp 下新增约 90 个空壳目录（`graph-test-*` 38 / `sst-*` 28 / `svt-*` 19 / `skills-dedup-*` 4 / `dualmind-bash-*` 1），现连跑 3 轮全量为 0
+- `sqlite-db.ts` better-sqlite3 打开损坏库时 `pragma` 抛错后未关闭原生句柄，残留句柄锁住文件导致 quarantine `renameSync` 在 Windows 报 `EPERM/EBUSY`（损坏自愈失效）：catch 内先 `nativeDb.close()` 再降级 sql.js
+- `sqlite-vector-store.ts` `cosine_distance` 注册用模块级布尔标记，只有首个连接注册成功、后续连接静默回退 JS 全表扫描（损坏记录被跳过）：改为 `WeakSet` 按原生连接去重；`search()` 补零向量提前返回空（与 JS fallback 一致）
+- `memory/store.ts` `persist()` 原子 rename 在 Windows 目标被瞬时占用时报 `EPERM/EBUSY` 致"记忆持久化失败"：新增 `renameWithRetry`（有限退避重试）
+- `vitest.config.ts` 默认 `threads` 池下 better-sqlite3 原生模块在 worker_threads 退出时触发 `0xC0000005` 段错误：改用 `pool: 'forks'`（子进程隔离），全量用例稳定通过
+- `tests/core/bash.test.ts` 的 PS2 卡死拒绝用例是 POSIX-only 行为（`checkCommandParseComplete` 在 `win32` 按设计 fail-open）：加 `it.skipIf(process.platform === 'win32')` 平台跳过
+- `tests/core/get-terminal-output.test.ts` `wait_seconds` 高并发下 Windows `node` 冷启动超出 5s 造成假失败：`wait_seconds` 放宽到 12s、用例超时 25s
+- 子代理 `bash` 写守卫的错误文案不再暗示"所有子代理都只读"：明确编辑必须走编辑工具（写前快照与审批门在那里），bash 写权限恒不放宽，否则可绕过 `approvalGate` / checkpoint
+- 子代理结果正文补上 `[edited files: …]` 清单，主 Agent 不再只能靠 git diff 反推可写子代理改了什么
+
 ## [0.2.4] - 2026-08-05
 
 ### Fixed

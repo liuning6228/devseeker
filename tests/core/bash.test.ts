@@ -19,10 +19,11 @@
  * 注意：bash 工具跨平台，测试里用 node -e "..." 做可移植命令。
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { BashTool, type BashToolDeps } from '../../src/core/tools/bash.js';
 import { ErrorCodes } from '../../src/core/errors/index.js';
 import { initLogger } from '../../src/infra/logger.js';
+import { makeTempDir } from '../helpers/tmp.js';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -66,16 +67,9 @@ function createMockTerminalManager() {
 }
 
 beforeAll(async () => {
-  tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dualmind-bash-'));
-});
-
-afterAll(async () => {
-  // Windows shell 进程退出后文件句柄可能未立即释放，尝试删除但不阻塞
-  try {
-    await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
-  } catch {
-    // EBUSY 不影响测试结果（后续 runner 清理会回收）
-  }
+  // 清理交给 tests/helpers/tmp：它在文件结束时用更长的退避重试删除，
+  // 避免 shell 退出后句柄释放滞后导致临时目录残留。
+  tmpRoot = await makeTempDir('dualmind-bash-');
 });
 
 beforeEach(() => {
@@ -113,18 +107,23 @@ describe('BashTool', () => {
   });
 
   describe('parse-completeness pre-check (PS2 hang prevention)', () => {
-    it('rejects command with unclosed backtick (``` in double quotes)', async () => {
-      // 复现 2026-09-29 实证事故：双引号内 3 个反引号 → shell 卡在 PS2 续行等待 → 120s 超时
-      const r = await tool.execute(
-        { command: 'echo "=== 检查（每文件 ``` 数应为偶数）===" && echo done' },
-        ctx(),
-      );
-      expect(r.ok).toBe(false);
-      expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
-      expect(r.content).toContain('解析不完整');
-    });
+    // checkCommandParseComplete 仅在 POSIX 生效（bash.ts:494 win32 直接 fail-open），
+    // 这两条拒绝用例是 POSIX-only 行为，Windows 下按设计放行，故跳过。
+    it.skipIf(process.platform === 'win32')(
+      'rejects command with unclosed backtick (``` in double quotes)',
+      async () => {
+        // 复现 2026-09-29 实证事故：双引号内 3 个反引号 → shell 卡在 PS2 续行等待 → 120s 超时
+        const r = await tool.execute(
+          { command: 'echo "=== 检查（每文件 ``` 数应为偶数）===" && echo done' },
+          ctx(),
+        );
+        expect(r.ok).toBe(false);
+        expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
+        expect(r.content).toContain('解析不完整');
+      },
+    );
 
-    it('rejects command with unclosed single quote', async () => {
+    it.skipIf(process.platform === 'win32')('rejects command with unclosed single quote', async () => {
       const r = await tool.execute({ command: "echo 'abc" }, ctx());
       expect(r.ok).toBe(false);
       expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);

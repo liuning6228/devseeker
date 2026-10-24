@@ -17,6 +17,7 @@
 
 import type { ITool, ToolContext, ToolResult, DelegateCapabilityPolicy } from './types.js';
 import { refreshFileStateCacheAfterWrite, type FileStateCache } from './file-state-cache.js';
+import { acquirePathLock } from './path-lock.js';
 import { EDIT_TOOL_NAMES } from './edit-tools.js';
 import { toToolSchema } from './types.js';
 import type { ToolSchema } from '../../providers/types.js';
@@ -357,6 +358,14 @@ export class ToolRunner {
 
     const startedAt = Date.now();
     let result: ToolResult;
+    // M5-B3 · 编辑类工具按目标路径串行：`write_file` 是整文件覆盖，
+    // 并行写同一文件时后写者会静默吞掉前者的改动（双方都报成功）。
+    // 锁跨 TaskLoop 共享，因此并行可写子代理也在同一队列里。
+    const lockArgs = opts.args as Record<string, unknown> | undefined;
+    const lockTarget = EDIT_TOOL_NAMES.has(tool.name) && typeof lockArgs?.['file_path'] === 'string'
+      ? (lockArgs['file_path'] as string)
+      : undefined;
+    const releasePathLock = lockTarget ? await acquirePathLock(lockTarget) : undefined;
     // 如果审批选择了「终端运行」，注入 terminalMode='user_visible'
     const execArgs = redirectToUserTerminal && tool.name === 'bash'
       ? { ...(opts.args as Record<string, unknown>), terminalMode: 'user_visible' }
@@ -476,18 +485,24 @@ export class ToolRunner {
     // §8.11.2 补全 · 写类工具成功后刷新 FileStateCache（详见 refreshFileStateCacheAfterWrite 注释）：
     // 此前写路径从不更新缓存 → read_file 后同文件连续编辑的第二次必误报 PATCH.CONFLICT（自写当外写）。
     // 必须 await：串行执行的下一个写工具要在冲突检查前看到刷新后的 mtime。
-    if (result.ok && opts.fileStateCache && EDIT_TOOL_NAMES.has(tool.name)) {
-      const rawArgs = opts.args as Record<string, unknown> | undefined;
-      const fp = typeof rawArgs?.file_path === 'string' ? rawArgs.file_path : undefined;
-      if (fp) {
-        await refreshFileStateCacheAfterWrite(opts.fileStateCache, fp, {
-          ...(opts.workspaceRoot ? { workspaceRoot: opts.workspaceRoot } : {}),
-          ...(tool.name === 'delete_file' ? { removed: true } : {}),
-        });
+    try {
+      if (result.ok && opts.fileStateCache && EDIT_TOOL_NAMES.has(tool.name)) {
+        const rawArgs = opts.args as Record<string, unknown> | undefined;
+        const fp = typeof rawArgs?.file_path === 'string' ? rawArgs.file_path : undefined;
+        if (fp) {
+          await refreshFileStateCacheAfterWrite(opts.fileStateCache, fp, {
+            ...(opts.workspaceRoot ? { workspaceRoot: opts.workspaceRoot } : {}),
+            ...(tool.name === 'delete_file' ? { removed: true } : {}),
+            // M5-B3 · 记下“谁写的”：其他 owner（并行子代理）的陈旧写入必须能被判为冲突
+            owner: opts.taskId,
+          });
+        }
       }
-    }
 
-    return result;
+      return result;
+    } finally {
+      releasePathLock?.();
+    }
   }
 }
 

@@ -252,7 +252,8 @@ export class ReadFileTool implements ITool<ReadFileArgs, ToolResult> {
         content = await fs.readFile(realPath, { encoding: 'utf-8' });
         // §8.11.2 · 记录文件修改时间到缓存供冲突检测
         if (ctx.fileStateCache && stat) {
-          ctx.fileStateCache.record(realPath, stat.mtimeMs);
+          // M5-B3 · 记下读取者（taskId）：写入方据此判断“是不是别人读的旧版本”
+          ctx.fileStateCache.record(realPath, stat.mtimeMs, ctx.taskId);
         }
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;

@@ -11,16 +11,16 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'node:fs';
-import * as os from 'node:os';
 import { join } from 'node:path';
 import { SqliteVectorStore } from '../../src/core/index/sqlite-vector-store.js';
 import { openSqliteDatabase, InMemoryDb } from '../../src/core/storage/sqlite-db.js';
 import type { SqliteDatabaseLike } from '../../src/core/storage/sqlite-db.js';
 import type { VectorRecord } from '../../src/core/index/vector-store.js';
+import { makeTempDir } from '../helpers/tmp.js';
 
 async function openMemoryDb(): Promise<SqliteDatabaseLike> {
   // 使用临时目录 + openSqliteDatabase（会加载 sql.js WASM）
-  const tmpDir = await fs.mkdtemp(join(os.tmpdir(), 'svt-'));
+  const tmpDir = await makeTempDir('svt-');
   const dbPath = join(tmpDir, 'test.sqlite');
   try {
     return await openSqliteDatabase({ dbPath });
@@ -33,7 +33,7 @@ async function openMemoryDb(): Promise<SqliteDatabaseLike> {
 let tmpDirForDb: string | undefined;
 
 async function openTmpDb(): Promise<{ db: SqliteDatabaseLike; tmpDir: string }> {
-  tmpDirForDb = await fs.mkdtemp(join(os.tmpdir(), 'svt-'));
+  tmpDirForDb = await makeTempDir('svt-');
   const dbPath = join(tmpDirForDb, 'test.sqlite');
   try {
     const db = await openSqliteDatabase({ dbPath });
@@ -164,7 +164,7 @@ describe('SqliteVectorStore', () => {
     let tmpDir: string;
 
     beforeEach(async () => {
-      tmpDir = await fs.mkdtemp(join(os.tmpdir(), 'svm-'));
+      tmpDir = await makeTempDir('svm-');
     });
 
     afterEach(async () => {

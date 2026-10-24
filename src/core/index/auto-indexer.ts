@@ -165,9 +165,8 @@ export async function maybeAutoReindex(deps: AutoIndexerDeps): Promise<AutoIndex
   const buildEmbedder =
     deps.buildEmbedder ?? ((cfg) => defaultBuildEmbedder(cfg, context.extensionPath));
   const config = vscode.workspace.getConfiguration('devSeeker');
-  const provider = (
-    config.get<string>('codebaseIndex.embedProvider', 'local-bert') || 'local-bert'
-  ).trim();
+  // M2 · 云端优先：显式配置了 embedApiKey 时直接走云端（避免 e5-small 冷启动拖慢首次检索）
+  const provider = resolveEffectiveEmbedProvider(config).provider;
 
   // W13.4-C-2 · BM25 路径：完全绕过 embedder，直接分派到 Bm25CodebaseIndex。
   // 冷启动 <1s，零模型依赖；适合低配置机器 / CI / 隐私场景。
@@ -430,6 +429,53 @@ async function defaultExists(p: string): Promise<boolean> {
 }
 
 /**
+ * M2 · 云端 embedding 优先所需的默认模型与维度（DashScope text-embedding-v3）。
+ * 未显式配置 `codebaseIndex.embedModel` / `embedDimension` 时使用。
+ */
+export const CLOUD_EMBED_MODEL = 'text-embedding-v3';
+export const CLOUD_EMBED_DIMENSION = 1024;
+
+export interface EffectiveEmbedProvider {
+  /** 实际生效的 provider（local-bert / dashscope / openai-compatible / ollama / bm25） */
+  provider: string;
+  /**
+   * 是否由「用户填了 embedApiKey」而提升为云端。
+   *
+   * 必须始终是布尔值（不能 undefined）：调用方靠它区分“用户显式选了云端”
+   * 与“我们替他改成了云端”，日志/诊断面板需要这个区分。
+   */
+  promotedByApiKey: boolean;
+}
+
+/**
+ * M2 · 解析「实际生效的 embedding provider」，实现云端优先。
+ *
+ * 背景：默认 provider 是 local-bert（e5-small）。实测冷启动 5–10s，
+ * `fusion.search` 的 1s 超时因此几乎每次都静默放弃 → 检索提示长期缺失。
+ *
+ * 判定规则（单一事实源，panel 与 auto-indexer 共用）：
+ * - 显式选了非 local-bert 的 provider → 尊重用户选择；
+ * - provider 仍是默认 local-bert 且用户**显式填了** `codebaseIndex.embedApiKey`
+ *   → 说明他要云端向量，提升为 dashscope + text-embedding-v3（1024 维）；
+ * - 否则保持 local-bert（**不改变参数时的离线/零网络行为**）。
+ */
+export function resolveEffectiveEmbedProvider(
+  config: vscode.WorkspaceConfiguration,
+): EffectiveEmbedProvider {
+  const configured = (
+    config.get<string>('codebaseIndex.embedProvider', 'local-bert') || 'local-bert'
+  ).trim();
+  if (configured !== 'local-bert') {
+    return { provider: configured, promotedByApiKey: false };
+  }
+  const apiKey = (config.get<string>('codebaseIndex.embedApiKey', '') || '').trim();
+  if (apiKey) {
+    return { provider: 'dashscope', promotedByApiKey: true };
+  }
+  return { provider: 'local-bert', promotedByApiKey: false };
+}
+
+/**
  * 默认 embedder 构造：根据 `codebaseIndex.embedProvider` 分派。
  * v1.2.0：
  *   - local-bert（默认）：加载打进 VSIX 的 multilingual-e5-small 离线模型
@@ -437,14 +483,14 @@ async function defaultExists(p: string): Promise<boolean> {
  *   - ollama：本地 Ollama 服务（nomic-embed-text，768 维），未配置参数时使用引擎默认值
  * 任何异常都返回 undefined（静默跳过），**不抛错**。
  * 导出供单测直接验证分派逻辑。
+ *
+ * M2：实际 provider 经 `resolveEffectiveEmbedProvider` 解析（云端优先）。
  */
 export async function defaultBuildEmbedder(
   config: vscode.WorkspaceConfiguration,
   extensionPath: string,
 ): Promise<Embedder | undefined> {
-  const provider = (
-    config.get<string>('codebaseIndex.embedProvider', 'local-bert') || 'local-bert'
-  ).trim();
+  const provider = resolveEffectiveEmbedProvider(config).provider;
 
   if (provider === 'local-bert') {
     try {
@@ -496,7 +542,7 @@ export async function defaultBuildEmbedder(
   // T1/A · openai-compatible 分支默认 OpenAI 官方 3-small（dashscope 保留 text-embedding-v3）
   const model =
     config.get<string>('codebaseIndex.embedModel')?.trim() ||
-    (provider2 === 'openai-compatible' ? 'text-embedding-3-small' : 'text-embedding-v3');
+    (provider2 === 'openai-compatible' ? 'text-embedding-3-small' : CLOUD_EMBED_MODEL);
   const batchSize = config.get<number>('codebaseIndex.embedBatchSize', 10);
 
   try {
@@ -504,7 +550,8 @@ export async function defaultBuildEmbedder(
       apiKey,
       baseUrl: baseUrl || undefined,
       model,
-      dimension,
+      // dashscope 的 text-embedding-v3 固定 1024 维：未显式配置时用它（否则 3-small 的查表逻辑会误命中）
+      dimension: dimension ?? (provider2 === 'dashscope' ? CLOUD_EMBED_DIMENSION : undefined),
       batchSize,
     });
   } catch {

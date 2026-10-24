@@ -62,6 +62,9 @@ function buildProvider(
   const baseUrl = resolveBaseUrl(levelConfig);
   const model = resolveModel(levelConfig, track);
   const reasoningModel = resolveReasoningModel(levelConfig);
+  // M1-B · 思考档位（默认 auto / medium，用户可在设置页覆盖）
+  const thinkingMode = levelConfig.thinking ?? 'auto';
+  const reasoningEffort = levelConfig.reasoningEffort ?? 'medium';
 
   switch (providerType) {
     case 'deepseek':
@@ -70,6 +73,8 @@ function buildProvider(
         baseUrl: baseUrl !== PROVIDER_DEFAULTS.deepseek.baseUrl ? baseUrl : undefined,
         model: model !== PROVIDER_DEFAULTS.deepseek.model ? model : undefined,
         reasoningModel,
+        thinkingMode,
+        reasoningEffort,
       });
 
     case 'openai':
@@ -77,6 +82,8 @@ function buildProvider(
         apiKey: apiKey || 'placeholder',
         baseUrl: baseUrl !== PROVIDER_DEFAULTS.openai.baseUrl ? baseUrl : undefined,
         model: model !== PROVIDER_DEFAULTS.openai.model ? model : undefined,
+        thinkingMode,
+        reasoningEffort,
       });
 
     case 'qwen':
@@ -84,6 +91,8 @@ function buildProvider(
         apiKey: apiKey || 'placeholder',
         baseUrl: baseUrl !== PROVIDER_DEFAULTS.qwen.baseUrl ? baseUrl : undefined,
         model: model !== PROVIDER_DEFAULTS.qwen.model ? model : undefined,
+        thinkingMode,
+        reasoningEffort,
       });
 
     case 'qwen-code':
@@ -91,6 +100,8 @@ function buildProvider(
         apiKey: apiKey || 'placeholder',
         baseUrl,
         model,
+        thinkingMode,
+        reasoningEffort,
       });
 
     case 'anthropic':
@@ -105,6 +116,9 @@ function buildProvider(
         apiKey: apiKey || 'placeholder',
         baseUrl,
         model,
+        // M5-C3 · 思考档位对任意 OpenAI 兼容端点都该生效（旧代码六类分支静默丢弃）
+        thinkingMode,
+        reasoningEffort,
       });
 
     case 'ollama':
@@ -112,6 +126,8 @@ function buildProvider(
         apiKey: 'ollama-local',
         baseUrl,
         model,
+        thinkingMode,
+        reasoningEffort,
       });
 
     case 'minimax':
@@ -119,6 +135,8 @@ function buildProvider(
         apiKey: apiKey || 'placeholder',
         baseUrl,
         model,
+        thinkingMode,
+        reasoningEffort,
       });
 
     case 'kimi':
@@ -126,6 +144,8 @@ function buildProvider(
         apiKey: apiKey || 'placeholder',
         baseUrl,
         model,
+        thinkingMode,
+        reasoningEffort,
       });
 
     case 'custom-openai':
@@ -133,6 +153,8 @@ function buildProvider(
         apiKey: apiKey || 'placeholder',
         baseUrl,
         model,
+        thinkingMode,
+        reasoningEffort,
       });
 
     default:
@@ -144,6 +166,8 @@ function buildProvider(
           apiKey: apiKey || 'placeholder',
           baseUrl,
           model,
+          thinkingMode,
+          reasoningEffort,
         });
       }
       throw new AgentError({
@@ -219,6 +243,10 @@ export interface RawLevelSettings {
   baseUrl?: string;
   reasoningModel?: string;
   contextWindow?: number;
+  /** M1-B · 思考档位（auto/on/off） */
+  thinking?: string;
+  /** M1-B · 推理强度（low/medium/high） */
+  reasoningEffort?: string;
 }
 
 export class ProviderRegistry {
@@ -443,6 +471,8 @@ export class ProviderRegistry {
       baseUrl: str(`${prefix}.baseUrl`),
       reasoningModel: str(`${prefix}.reasoningModel`),
       contextWindow: num(`${prefix}.contextWindow`),
+      thinking: str(`${prefix}.thinking`),
+      reasoningEffort: str(`${prefix}.reasoningEffort`),
     };
   }
 
@@ -490,6 +520,12 @@ export class ProviderRegistry {
       baseUrl: inspectStr(`${prefix}.baseUrl`),
       reasoningModel: inspectStr(`${prefix}.reasoningModel`),
       contextWindow: inspectNum(`${prefix}.contextWindow`),
+      thinking: inspectStr(`${prefix}.thinking`) as 'auto' | 'on' | 'off' | undefined,
+      reasoningEffort: inspectStr(`${prefix}.reasoningEffort`) as
+        | 'low'
+        | 'medium'
+        | 'high'
+        | undefined,
     };
   }
 

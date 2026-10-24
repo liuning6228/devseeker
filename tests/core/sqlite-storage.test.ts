@@ -17,7 +17,6 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 
 import {
@@ -36,13 +35,14 @@ import { runLegacyMigrationIfNeeded } from '../../src/core/storage/migrator.js';
 import type { MementoLike, StoredSession } from '../../src/core/session/store.js';
 import type { Message } from '../../src/providers/types.js';
 import type { IUsageRecord } from '../../src/core/cost/types.js';
+import { makeTempDir } from '../helpers/tmp.js';
 
 // ─────────── helpers ───────────
 
 let _memDbCounter = 0;
 async function openMemoryDb(): Promise<SqliteDatabaseLike> {
   _memDbCounter++;
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sst-'));
+  const tmpDir = await makeTempDir('sst-');
   const dbPath = path.join(tmpDir, `test-${_memDbCounter}.sqlite`);
   try {
     return await openSqliteDatabase({ dbPath });
@@ -150,7 +150,7 @@ describe('sqlite-db · openSqliteDatabase + applyMigrations', () => {
   it('quarantines a corrupt db file and recreates a fresh usable one (malformed 自愈)', async () => {
     // 2026-09-29 实证：非原子写被中断 → "database disk image is malformed"，
     // 旧行为下此后每次操作都失败；现行为：隔离备份 + 重建空库
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sst-corrupt-'));
+    const tmpDir = await makeTempDir('sst-corrupt-');
     const dbPath = path.join(tmpDir, 'corrupt.sqlite');
     await fs.writeFile(dbPath, Buffer.from('this is definitely not a sqlite database file'));
 
@@ -365,7 +365,7 @@ describe('runLegacyMigrationIfNeeded', () => {
   let db: SqliteDatabaseLike;
 
   beforeEach(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sqlite-migrator-'));
+    tmpDir = await makeTempDir('sqlite-migrator-');
     db = await openMemoryDb();
   });
 

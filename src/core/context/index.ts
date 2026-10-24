@@ -11,9 +11,12 @@
 export {
   ContextManager,
   estimateTokens,
+  estimateTextTokens,
   groupTurns,
   decideCompression,
+  buildMechanicalSummary,
   type ContextManagerOptions,
   type CompressionLevel,
   type CompressResult,
+  type MessageTurn,
 } from './manager.js';

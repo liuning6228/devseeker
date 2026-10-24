@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -63,6 +63,11 @@
       {
         "command": "devSeeker.showLogs",
         "title": "Show Logs",
+        "category": "DevSeeker"
+      },
+      {
+        "command": "devSeeker.showMetrics",
+        "title": "Show Agent Metrics",
         "category": "DevSeeker"
       },
       {
@@ -701,6 +706,189 @@
           "minimum": 25,
           "maximum": 500,
           "description": "Agent 单次任务的最大循环轮次（防死循环上限）。长重构/跨多文件编辑场景建议 150–300；简单问答场景 25–50 即可。rc.4 从 25 提升默认值至 150。"
+        },
+        "devSeeker.agent.temperature": {
+          "type": "number",
+          "default": 0.2,
+          "minimum": 0,
+          "maximum": 2,
+          "description": "Agent 采样温度（默认 0.2）。编码代理场景需要高确定性：不设置时服务端默认多为 1.0，会导致同一需求重跑结果漂移、工具参数随机。调高可增加发散性。"
+        },
+        "devSeeker.agent.topP": {
+          "type": "number",
+          "default": 0.95,
+          "minimum": 0.01,
+          "maximum": 1,
+          "description": "Agent 采样 top_p（默认 0.95）。与 temperature 0.2 配合剪掉长尾低概率 token，同时保留代码词汇多样性。"
+        },
+        "devSeeker.agent.maxTokens": {
+          "type": "integer",
+          "default": 16384,
+          "minimum": 1024,
+          "maximum": 131072,
+          "description": "Agent 单次响应的最大输出 token 数（默认 16384）。不得低于上下文压缩的 outputReserve（16384），否则 write_file 一次写长文件会被 length 截断。"
+        },
+        "devSeeker.agent.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "low",
+            "medium",
+            "high"
+          ],
+          "enumDescriptions": [
+            "按任务复杂度自动分级（跨模块/新系统→high，多文件改造→medium，单文件小改→low）",
+            "最低推理强度，最快、省 token",
+            "中等推理强度",
+            "最高推理强度，慢但思考更充分"
+          ],
+          "default": "auto",
+          "description": "推理强度（reasoning_effort）。auto 时按任务复杂度自动分级；也可全局固定为 low/medium/high。端点不支持该参数时会自动熔断降级，不影响正常对话。"
+        },
+        "devSeeker.tools.profile": {
+          "type": "string",
+          "enum": [
+            "core",
+            "full"
+          ],
+          "enumDescriptions": [
+            "精简档位（推荐，约 17 个）：只暴露读-改-验闭环必需的工具，每个能力仅保留一个入口",
+            "全量档位：暴露全部工具（历史行为），用于 A/B 对比与一键回滚"
+          ],
+          "default": "core",
+          "description": "暴露给模型的工具档位（M2）。43 个工具常驻会让模型在 goto_definition / lsp / find_references 等功能重叠入口之间反复犹豫；core 只保留高频且不可替代的工具。切换后需新开一轮对话生效。"
+        },
+        "devSeeker.models.llm.level1.thinking": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "default": "auto",
+          "description": "LLM Level 1 思考档位：auto/on 启用思考（端点不支持时自动熔断降级），off 完全关闭。"
+        },
+        "devSeeker.models.llm.level1.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "medium",
+          "description": "LLM Level 1 推理强度（reasoning_effort）。"
+        },
+        "devSeeker.models.llm.level2.thinking": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "default": "auto",
+          "description": "LLM Level 2 思考档位。"
+        },
+        "devSeeker.models.llm.level2.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "medium",
+          "description": "LLM Level 2 推理强度。"
+        },
+        "devSeeker.models.llm.level3.thinking": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "default": "auto",
+          "description": "LLM Level 3 思考档位。"
+        },
+        "devSeeker.models.llm.level3.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "medium",
+          "description": "LLM Level 3 推理强度。"
+        },
+        "devSeeker.models.vllm.level1.thinking": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "default": "auto",
+          "description": "VLLM Level 1 思考档位。"
+        },
+        "devSeeker.models.vllm.level1.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "medium",
+          "description": "VLLM Level 1 推理强度。"
+        },
+        "devSeeker.models.vllm.level2.thinking": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "default": "auto",
+          "description": "VLLM Level 2 思考档位。"
+        },
+        "devSeeker.models.vllm.level2.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "medium",
+          "description": "VLLM Level 2 推理强度。"
+        },
+        "devSeeker.models.vllm.level3.thinking": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "default": "auto",
+          "description": "VLLM Level 3 思考档位。"
+        },
+        "devSeeker.models.vllm.level3.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "medium",
+          "description": "VLLM Level 3 推理强度。"
+        },
+        "devSeeker.subagent.writeEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "允许 Implement 子代理写工作区（M3）。开启后它的每次写入都走主会话同一审批门 + 同一 checkpoint 会话，可在 Changed Files / Checkpoints 面板审批与回滚；设为 false 则退化为只读，一键回退。"
+        },
+        "devSeeker.subagent.parallelLimit": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "同一轮对话中最多并行的子代理（Agent 调用）数量（M3）。调高加快多子系统调研，但会同步抬高 provider 并发配额压力。"
         },
         "devSeeker.verification.gate": {
           "type": "string",

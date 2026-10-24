@@ -11,7 +11,7 @@
  * 保证 LLM Provider 的 Prompt Cache 能在 L0/L1/L2 分段前缀命中：
  *
  *   L0 Identity & Protocol         ← 缓存起点（永不变）
- *   L1 Tools & Mode                ← 切换 Mode / 增删 skill 时变
+ *   L1 Tools & Mode                ← 切换 Mode / 工具档位 / 增删 skill 时变
  *   L2 Workspace Rules & Memory    ← 写 rule 文件 / 写 memory 时变
  *   L3 Session Attachments（预留）  ← 每轮可能变（当前为空）
  *
@@ -40,7 +40,7 @@ import type { MemoryRecord } from '../memory/types.js';
  *   2. 归档 PerfProbe / session 导出时随行，建立性能/行为数据与版本的映射
  *   3. B-P3-2：与 `dumpPromptSnapshot()` 结合输出结构化调试信息
  */
-export const PROMPT_BUILDER_VERSION = '2026-09-30';
+export const PROMPT_BUILDER_VERSION = '2026-10-24';
 
 export interface PromptBuildContext {
   mode: Mode;
@@ -72,6 +72,13 @@ export interface PromptBuildContext {
   modelId?: string;
   /** 用户自定义昵称（替代默认 "DevSeeker" 作为助手名称） */
   nickname?: string;
+  /**
+   * M2 · L1 工具契约清单（由 `buildToolContracts()` 从 ToolRegistry schema 生成）。
+   *
+   * 放在 L1 而非 L0：它随 mode / 工具档位（core|full）变化，
+   * 写进 L0 会在切换档位时整体击穿 Prompt Cache 前缀。不传时 L1 少一段（兼容旧调用）。
+   */
+  toolContracts?: string;
 }
 
 export interface LayeredPrompt {
@@ -106,7 +113,11 @@ export class PromptBuilder {
   static build(ctx: PromptBuildContext): LayeredPrompt {
     const { ctx: budgetedCtx, report } = applyTokenBudget(ctx, ctx.budget);
     const L0 = buildL0Identity(budgetedCtx.modelId, budgetedCtx.nickname);
-    const L1 = buildL1ToolsMode({ mode: budgetedCtx.mode, skills: budgetedCtx.skills });
+    const L1 = buildL1ToolsMode({
+      mode: budgetedCtx.mode,
+      skills: budgetedCtx.skills,
+      ...(budgetedCtx.toolContracts ? { toolContracts: budgetedCtx.toolContracts } : {}),
+    });
     const L2 = buildL2RulesMemory({
       selectedRules: budgetedCtx.selectedRules,
       allRules: budgetedCtx.allRules,

@@ -50,6 +50,23 @@ describe('extractKeywords', () => {
     expect(out).toContain('用户登录');
     expect(out).toContain('流程');
   });
+
+  it('M5-U1 · 长中文句不再整句当一个 token，而是 bigram 展开', () => {
+    // 11 字 > MAX_WHOLE_CJK_LEN(6)：整句永远匹配不上任何路径/正文，必须拆
+    const out = extractKeywords('用户登录鉴权流程实现');
+    expect(out).not.toContain('用户登录鉴权流程实现');
+    expect(out).toContain('用户');
+    expect(out).toContain('登录');
+    expect(out).toContain('鉴权');
+    expect(out).toContain('流程');
+    // 停用词“如何”仍被剔除，不污染关键词表
+    expect(extractKeywords('如何登录')).not.toContain('如何');
+  });
+
+  it('M5-U1 · 关键词总数有上限（长需求文档不会把重排成本推高）', () => {
+    const longChinese = '用户登录鉴权模块需要支持多租户隔离与配额限流以及审计日志'.repeat(3);
+    expect(extractKeywords(longChinese).length).toBeLessThanOrEqual(24);
+  });
 });
 
 describe('keywordRerank', () => {
@@ -121,5 +138,38 @@ describe('keywordRerank', () => {
     expect(out.length).toBe(2);
     expect(out[0].filePath).toBe('c');
     expect(out[1].filePath).toBe('b');
+  });
+
+  it('M5-U1 · 中文查询真正产生加成（修复前整句 token 恒不命中，boost 恒为 0）', () => {
+    // 查询整词“用户登录鉴权”在候选文本/路径里都不存在，只有 bigram 命中
+    const cands: Rankable[] = [
+      mk('src/ui/list.ts', '列表渲染，与鉴权无关', 0.5),
+      mk('src/auth/guard.ts', '鉴权前置：用户必须先登录', 0.5),
+    ];
+    const out = keywordRerank('用户登录鉴权', cands);
+    expect(out[0].filePath).toBe('src/auth/guard.ts');
+    // 修复前两者最终得分完全相同（boost=0）；现在必须有严格区分度
+    expect(out[0].score).toBeGreaterThan(out[1].score);
+  });
+
+  it('M5-U1 · 中文场景下 test 目录仍降权', () => {
+    const cands: Rankable[] = [
+      mk('tests/auth/login.test.ts', '登录 登录 登录', 0.5),
+      mk('src/auth/login.ts', '登录 登录', 0.5),
+    ];
+    const out = keywordRerank('用户登录', cands);
+    expect(out[0].filePath).toBe('src/auth/login.ts');
+  });
+
+  it('IDF · 普遍命中的词被降权，区分度高的词主导排序', () => {
+    // aaa 只出现在 A（df=1）→ 高权；bbb 两个候选都有（df=2）→ 低权。
+    // 不计 IDF 时两边命中数同为 3，最终得分会完全相等。
+    const cands: Rankable[] = [
+      mk('src/a.ts', 'aaa aaa bbb', 0.5),
+      mk('src/b.ts', 'bbb bbb bbb', 0.5),
+    ];
+    const out = keywordRerank('aaa bbb', cands);
+    expect(out[0].filePath).toBe('src/a.ts');
+    expect(out[0].score).toBeGreaterThan(out[1].score);
   });
 });

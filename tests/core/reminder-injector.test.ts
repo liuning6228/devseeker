@@ -19,16 +19,17 @@ import {
   RULE_SKILL_ALREADY_LOADED,
   RULE_PLAN_MODE_WRITE_BLOCK,
   RULE_IDENTITY_PROTECTION,
+  RULE_AMBIGUITY_CLARIFY,
   DEFAULT_MAX_REMINDERS_PER_TURN,
   type ReminderContext,
   type IReminderRule,
 } from '../../src/core/prompts/reminder-injector.js';
 
 describe('reminder-injector · 内置规则', () => {
-  it('规则集恰好 6 条且 id 唯一', () => {
-    expect(BUILTIN_REMINDER_RULES).toHaveLength(6);
+  it('规则集恰好 7 条且 id 唯一（含 M4-A3 新增 ambiguity_clarify）', () => {
+    expect(BUILTIN_REMINDER_RULES).toHaveLength(7);
     const ids = BUILTIN_REMINDER_RULES.map((r) => r.id);
-    expect(new Set(ids).size).toBe(6);
+    expect(new Set(ids).size).toBe(7);
   });
 
   it('language_consistency：偏好语言存在 → 触发；否则不触发', () => {
@@ -95,6 +96,18 @@ describe('reminder-injector · 内置规则', () => {
     );
     expect(RULE_IDENTITY_PROTECTION.build({ recentUserText: 'hello, help me fix a bug' })).toBeNull();
     expect(RULE_IDENTITY_PROTECTION.build({})).toBeNull();
+  });
+
+  it('ambiguity_clarify：有澄清问题 → 触发并列出；无则不触发（M4-A3）', () => {
+    const text = RULE_AMBIGUITY_CLARIFY.build({
+      ambiguityQuestions: ['Which file should I change?', 'Should I keep the old API?'],
+    });
+    expect(text).toMatch(/ambiguous/);
+    expect(text).toContain('1. Which file should I change?');
+    expect(text).toContain('2. Should I keep the old API?');
+    expect(RULE_AMBIGUITY_CLARIFY.build({})).toBeNull();
+    expect(RULE_AMBIGUITY_CLARIFY.build({ ambiguityQuestions: [] })).toBeNull();
+    expect(RULE_AMBIGUITY_CLARIFY.build({ ambiguityQuestions: ['  ', ''] })).toBeNull();
   });
 });
 

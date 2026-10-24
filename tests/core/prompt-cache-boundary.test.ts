@@ -13,7 +13,7 @@
  * 覆盖三组：
  *   1. L0 hash 对任意 ctx 恒等（identity 永不变）
  *   2. memory 变化只动 L2，不动 L0/L0L1
- *   3. mode 变化只动 L1（L0L1 哈希变），L0 不动
+ *   3. mode / skills / toolContracts 变化只动 L1（L0L1 哈希变），L0 不动
  */
 
 import { describe, it, expect } from 'vitest';
@@ -177,5 +177,38 @@ describe('PromptBuilder · L1 mode change keeps L0 stable, invalidates L0L1', ()
     const shuffled = PromptBuilder.build({ ...emptyCtx, skills: [s3, s1, s2] });
 
     expect(computeLayerCacheKeys(ordered).L0L1).toBe(computeLayerCacheKeys(shuffled).L0L1);
+  });
+});
+
+/**
+ * M2 · 工具契约必须停在 L1
+ *
+ * 工具档位（core|full）会改变 registry 过滤结果，进而改变契约清单。
+ * 若契约清单混入 L0，每次切换档位都会击穿整个 Prompt Cache 前缀 ——
+ * 这组断言就是把“契约在 L1”这条设计钉住，防止后续被“方便”地改回去。
+ */
+describe('PromptBuilder · tool contracts stay inside L1', () => {
+  it('core / full 两种契约清单：L0 不变，L0L1 变', () => {
+    const core = PromptBuilder.build({
+      ...emptyCtx,
+      toolContracts: '- `read_file(file_path)` — read a file',
+    });
+    const full = PromptBuilder.build({
+      ...emptyCtx,
+      toolContracts:
+        '- `read_file(file_path)` — read a file\n- `goto_definition(file_path, line, character)` — LSP jump',
+    });
+    const kc = computeLayerCacheKeys(core);
+    const kf = computeLayerCacheKeys(full);
+
+    expect(kc.L0).toBe(kf.L0);
+    expect(kc.L0L1).not.toBe(kf.L0L1);
+    expect(core.full).toContain('read_file');
+    expect(full.full).toContain('goto_definition');
+  });
+
+  it('不传 toolContracts 时 L1 不出现契约段（向后兼容旧调用）', () => {
+    const without = PromptBuilder.build({ ...emptyCtx, mode: 'agent' });
+    expect(without.full).not.toContain('goto_definition(file_path, line, character)');
   });
 });

@@ -16,14 +16,18 @@
  * - 单例在 `extension.ts` 创建，跨工具调用共享
  * - 每个 session 保留最新 `MAX_BUFFER_BYTES` 的 ring buffer
  * - 自动回收：session 结束后保留结果至 `TTL_MS`，期间仍可 `get`；之后自动 sweep
- * - 不重新发明生命周期：直接用 `child_process.spawn`，取消走 SIGTERM → 2s → SIGKILL 兜底
+ * - 不重新发明生命周期：直接用 `child_process.spawn`，
+ *   取消在 POSIX 走 SIGTERM → 2s → SIGKILL，在 Windows 走 `taskkill /F /T` 整树终止
+ *   （包装 shell 方案下目标命令是孙子进程，只能整树打）；
+ * - 构造时挂 `process.exit` 钩子做最后一道防线，dispose 时摘除。
  */
 
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { platform } from 'node:os';
 import { getLogger } from '../../infra/logger.js';
 import { classifyCommand, type CommandSafety } from './safety-classifier.js';
+import { killProcessTreeWindows } from './process-kill.js';
 
 const log = getLogger('terminal.pool');
 
@@ -100,9 +104,22 @@ export class TerminalPool implements ITerminalPool {
   private sweepTimer: NodeJS.Timeout | undefined;
   private disposed = false;
 
+  /** 宿主进程 exit 钩子（构造时注册，dispose 时摘除） */
+  private readonly onHostExit = (): void => {
+    try {
+      this.killAll();
+    } catch {
+      /* ignore：exit 阶段不能再抛错 */
+    }
+  };
+
   constructor() {
     this.sweepTimer = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
+    // 宿主进程退出前的最后一道防线：`exit` 回调里只能跑同步代码，
+    // 而整树终止（taskkill / spawnSync）正好是同步的，
+    // 因此即使上层忘了 dispose，也不会把后台命令留成孤儿进程。
+    process.on('exit', this.onHostExit);
   }
 
   spawn(opts: SpawnOptions): Promise<TerminalSnapshot> {
@@ -273,6 +290,7 @@ export class TerminalPool implements ITerminalPool {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    process.removeListener('exit', this.onHostExit);
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
@@ -336,37 +354,30 @@ export class TerminalPool implements ITerminalPool {
     if (session.status === 'running') {
       session.status = 'killed';
     }
-    const isWindows = platform() === 'win32';
-    // Windows：PowerShell 包装 + node 子进程构成进程树，直接 child.kill 只杀 PS；
-    // 用 taskkill /F /T 按 PID 杀整树，最可靠。
-    if (isWindows && child.pid !== undefined) {
-      try {
-        spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
-          windowsHide: true,
-        });
-      } catch {
+    if (platform() === 'win32') {
+      // PowerShell 包装 + 目标命令构成进程树，child.kill 只杀包装 shell；
+      // 必须 taskkill /F /T 杀整树。一次即终态：不再排「裸 PID 延时重试」——
+      // 那时包装 shell 已退出，重试对逃逸的孙子进程无效，还可能因 PID 复用误杀无关进程。
+      if (child.pid !== undefined) {
+        killProcessTreeWindows(child.pid);
+      } else {
         try {
           child.kill();
         } catch {
           /* ignore */
         }
       }
-    } else {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        /* ignore */
-      }
+      return;
+    }
+    // POSIX：SIGTERM → 2s → SIGKILL（走 ChildProcess 句柄，不存在 PID 复用风险）
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      /* ignore */
     }
     session.killTimer = setTimeout(() => {
       try {
-        if (isWindows && child.pid !== undefined) {
-          spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
-            windowsHide: true,
-          });
-        } else {
-          child.kill('SIGKILL');
-        }
+        child.kill('SIGKILL');
       } catch {
         /* ignore */
       }

@@ -15,15 +15,14 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { promises as fs } from 'node:fs';
-import * as os from 'node:os';
 import { join } from 'node:path';
 import { openSqliteDatabase, InMemoryDb } from '../../src/core/storage/sqlite-db.js';
 import type { SqliteDatabaseLike } from '../../src/core/storage/sqlite-db.js';
-import { GraphIndex, type FileExtractionResult } from '../../src/core/index/graph-index.js';
+import { GraphIndex, normalizeCalleeCandidates, type FileExtractionResult } from '../../src/core/index/graph-index.js';
+import { makeTempDir } from '../helpers/tmp.js';
 
 async function openTestDb(): Promise<SqliteDatabaseLike> {
-  const tmpDir = await fs.mkdtemp(join(os.tmpdir(), 'graph-test-'));
+  const tmpDir = await makeTempDir('graph-test-');
   const dbPath = join(tmpDir, 'test.sqlite');
   try {
     return await openSqliteDatabase({ dbPath });
@@ -457,6 +456,48 @@ describe('GraphIndex getHotSymbols（Repo Map 热度聚合）', () => {
     expect(graph.getHotSymbols(10).map((h) => h.name)).not.toContain('coreFn');
   });
 
+  it('限定名归一：obj.method / self.foo / pkg.Func 能解析到声明名（M3-I）', () => {
+    skipIfInMemory();
+    graph.updateFile(makeResult({
+      filePath: 'py/worker.py',
+      symbols: [
+        { name: 'run', kind: 'function', startLine: 1, endLine: 5, calls: [] },
+      ],
+    }));
+    graph.updateFile(makeResult({
+      filePath: 'py/main.py',
+      symbols: [
+        { name: 'boot', kind: 'function', startLine: 1, endLine: 9, calls: [{ calleeName: 'self.run', callLine: 3 }] },
+      ],
+    }));
+    graph.resolveCrossFileCalls();
+
+    const callees = graph.findCallees('boot', 'py/main.py');
+    expect(callees.map((c) => c.name)).toContain('run');
+  });
+
+  it('同文件优先：跨模块同名方法各自连到本文件的定义（M3-I）', () => {
+    skipIfInMemory();
+    graph.updateFile(makeResult({
+      filePath: 'src/a.ts',
+      symbols: [
+        { name: 'save', kind: 'method', startLine: 1, endLine: 5, calls: [] },
+        { name: 'callA', kind: 'function', startLine: 7, endLine: 12, calls: [{ calleeName: 'save', callLine: 9 }] },
+      ],
+    }));
+    graph.updateFile(makeResult({
+      filePath: 'src/b.ts',
+      symbols: [
+        { name: 'save', kind: 'method', startLine: 1, endLine: 5, calls: [] },
+      ],
+    }));
+    graph.resolveCrossFileCalls();
+
+    const callees = graph.findCallees('callA', 'src/a.ts');
+    expect(callees).toHaveLength(1);
+    expect(callees[0]!.filePath).toBe('src/a.ts');
+  });
+
   it('测试文件中的同名定义不参与唯一性判定也不占榜', () => {
     skipIfInMemory();
     graph.updateFile(makeResult({
@@ -479,6 +520,23 @@ describe('GraphIndex getHotSymbols（Repo Map 热度聚合）', () => {
     expect(rows).toHaveLength(1); // 只保留 src 定义行
     expect(rows[0]!.filePath).toBe('src/a.ts');
     expect(rows[0]!.heat).toBe(1);
+  });
+});
+
+describe('normalizeCalleeCandidates', () => {
+  it('普通标识符保持单个候选', () => {
+    expect(normalizeCalleeCandidates('run')).toEqual(['run']);
+  });
+
+  it('点号/双冒号/井号限定名回退到末段', () => {
+    expect(normalizeCalleeCandidates('self.foo')).toEqual(['self.foo', 'foo']);
+    expect(normalizeCalleeCandidates('pkg.Func')).toContain('Func');
+    expect(normalizeCalleeCandidates('Type::method')).toContain('method');
+    expect(normalizeCalleeCandidates('a.b#c')).toContain('c');
+  });
+
+  it('空串不产生候选', () => {
+    expect(normalizeCalleeCandidates('   ')).toEqual([]);
   });
 });
 

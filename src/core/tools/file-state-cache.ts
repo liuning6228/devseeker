@@ -26,6 +26,10 @@ export interface FileStateCacheEntry {
   filePath: string;
   /** read_file 成功时的 fs.stat.mtimeMs */
   recordedMtimeMs: number;
+  /** M5-B3 · 读取者 owner（通常为 taskId；并行子代理各有不同 taskId） */
+  owner?: string;
+  /** M5-B3 · 最近写入者 owner；undefined = 读取后尚未被本进程写过 */
+  writtenBy?: string;
   /** 记录时间（Date.now()），用于过期判断 */
   recordedAt: number;
 }
@@ -40,11 +44,29 @@ export class FileStateCache {
   }
 
   /** read_file 成功后调用 */
-  record(filePath: string, mtimeMs: number): void {
+  record(filePath: string, mtimeMs: number, owner?: string): void {
     this.store.set(filePath, {
       filePath,
       recordedMtimeMs: mtimeMs,
       recordedAt: Date.now(),
+      ...(owner ? { owner } : {}),
+    });
+  }
+
+  /**
+   * M5-B3 · 写入成功后刷新：保留读取者 owner，并记下写入者。
+   *
+   * 这样“别人刚写过”对另一个 owner 可见 —— 即使 mtime 已被刷新到最新，
+   * 另一个基于旧内容的 `write_file` 也会被判冲突，而不是静默覆盖。
+   */
+  markWritten(filePath: string, mtimeMs: number, writer: string): void {
+    const prev = this.store.get(filePath);
+    this.store.set(filePath, {
+      filePath,
+      recordedMtimeMs: mtimeMs,
+      recordedAt: Date.now(),
+      ...(prev?.owner ? { owner: prev.owner } : {}),
+      writtenBy: writer,
     });
   }
 
@@ -91,7 +113,7 @@ export class FileStateCache {
 export async function refreshFileStateCacheAfterWrite(
   cache: FileStateCache,
   filePath: string,
-  opts?: { workspaceRoot?: string; removed?: boolean },
+  opts?: { workspaceRoot?: string; removed?: boolean; owner?: string },
 ): Promise<void> {
   const abs = isAbsolute(filePath)
     ? filePath
@@ -109,7 +131,9 @@ export async function refreshFileStateCacheAfterWrite(
   }
   try {
     const st = await fs.stat(real);
-    cache.record(real, st.mtimeMs);
+    // M5-B3 · 带 owner 时用 markWritten，保留“谁写的”信息
+    if (opts?.owner) cache.markWritten(real, st.mtimeMs, opts.owner);
+    else cache.record(real, st.mtimeMs);
   } catch {
     // 文件不在（如被并发删除）→ 移除缓存，避免后续误判
     cache.invalidate(real);

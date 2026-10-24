@@ -23,8 +23,9 @@
  *
  * ```
  * NotEdited ──编辑成功──▶ Edited ──收尾拦截──▶ Verifying ──┬─▶ Passed ──再次编辑──▶ Edited
- *                                                        └─▶ Failed ──修复──▶ Verifying
- *                                                                  └─超预算─▶ Exceeded
+ *                                                        ├─▶ Failed ──修复──▶ Verifying
+ *                                                        │            └─超预算─▶ Exceeded
+ *                                                        └─parse-error─▶ Unverified（放行+警示）
  * ```
  */
 export type VerificationState =
@@ -39,7 +40,9 @@ export type VerificationState =
   /** 验证失败 —— 进入修复循环 */
   | 'Failed'
   /** 修复预算超限 —— 放行但强制标注"验证未通过" */
-  | 'Exceeded';
+  | 'Exceeded'
+  /** M4-B3 · 测试已执行但输出无法解析 —— 结论不确定，放行但标注"未验证"（不得误判 Passed） */
+  | 'Unverified';
 
 /** 验证门档位 */
 export type VerificationGateMode = 'off' | 'soft' | 'hard';
@@ -195,7 +198,8 @@ export function isVerificationState(v: unknown): v is VerificationState {
     v === 'Verifying' ||
     v === 'Passed' ||
     v === 'Failed' ||
-    v === 'Exceeded'
+    v === 'Exceeded' ||
+    v === 'Unverified'
   );
 }
 

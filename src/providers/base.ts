@@ -21,6 +21,7 @@ import type {
   ProviderError,
 } from './types.js';
 import { AgentError, ErrorCodes } from '../core/errors/index.js';
+import { estimateTextTokens } from '../core/context/token-estimate.js';
 
 export interface IProvider {
   id: ProviderId;
@@ -91,23 +92,24 @@ export abstract class BaseProvider implements IProvider {
   abstract probe(): Promise<ProbeResult>;
 
   /**
-   * 默认：按字符数/4 估算 Token。
+   * 默认：CJK 感知的字符估算（中文约 2 字符/token、英文约 4 字符/token）。
+   * M4-B2 · D6：与 ContextManager / TaskLoop 安全帽共用同一估算器，消除双账本。
    * 子类可覆盖为 tiktoken / gpt-tokenizer 更精确实现。
    */
   async countTokens(messages: Message[]): Promise<number> {
     let total = 0;
     for (const msg of messages) {
       if (typeof msg.content === 'string') {
-        total += Math.ceil(msg.content.length / 4);
+        total += estimateTextTokens(msg.content);
       } else if (Array.isArray(msg.content)) {
         for (const part of msg.content) {
-          if (part.type === 'text') total += Math.ceil(part.text.length / 4);
+          if (part.type === 'text') total += estimateTextTokens(part.text);
           else if (part.type === 'image_url') total += 1024; // 图像粗估
         }
       }
       if (msg.toolCalls) {
         for (const tc of msg.toolCalls) {
-          total += Math.ceil((tc.argsRaw?.length ?? 0) / 4) + 10;
+          total += estimateTextTokens(tc.argsRaw ?? '') + 10;
         }
       }
       total += 4; // role + 分隔开销

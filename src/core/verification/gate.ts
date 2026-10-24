@@ -62,6 +62,13 @@ export function decideGate(input: GateInput): GateDecision {
   if (input.editedFileCount === 0 || state === 'NotEdited') {
     return { action: 'allow', reason: 'no-edits' };
   }
+  if (state === 'Unverified') {
+    return {
+      action: 'allow',
+      reason: 'parse-error',
+      warning: buildUnverifiedWarning('parse-error'),
+    };
+  }
   if (state === 'Passed') {
     return { action: 'allow', reason: 'already-verified' };
   }

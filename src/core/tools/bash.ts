@@ -202,17 +202,19 @@ export class BashTool implements ITool<BashArgs, ToolResult> {
         `命令被安全策略拒绝：${reason}`,
       );
     }
-    // 2b. 子代理只读守卫（自动拒绝，**不弹审批**）
-    //   设计：子代理自动执行、不需用户看着；但绝不能修改工作区。
+    // 2b. 子代理 bash 写守卫（自动拒绝，**不弹审批**）
+    //   设计：子代理的编辑动作必须走编辑工具（写前快照 + 审批门都在那里），
+    //   bash 一律不放宽写权限，否则可绕过 approvalGate / checkpoint。
     //   命中写类命令 → 立即拒绝并引导改用只读方式；测试/构建/读取类自动放行。
     if (ctx.delegate && !ctx.delegate.allowBashWrite) {
       const mutation = findWorkspaceMutationReason(command);
       if (mutation) {
         return fail(
           ErrorCodes.SUBAGENT_TOOL_NOT_ALLOWED,
-          `子代理（${ctx.delegate.role}）是只读角色，拒绝执行会修改工作区的命令：${mutation}。`
+          `子代理（${ctx.delegate.role}）在 bash 中是只读角色，拒绝执行会修改工作区的命令：${mutation}。`
           + '请改用只读方式（读取 / 运行测试 / 构建 / git status|diff|log）获取信息；'
-          + '需要改动的代码请写进你的最终报告，由主 Agent 执行。',
+          + '需要改动代码请用编辑工具（search_replace / write_file / append_file / delete_file）落地，'
+          + '每个写入都会经过主会话审批门与 checkpoint；无写权限时把改动写进最终报告，由主 Agent 执行。',
         );
       }
     }

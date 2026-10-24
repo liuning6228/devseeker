@@ -11,8 +11,9 @@
  * - 扫描多层 rules 目录（DESIGN §M13.3）：
  *     global     = `~/.devseeker/rules/`（跨项目默认）
  *     workspace  = `<workspaceRoot>/.devseeker/rules/`（项目级）
+ *     agents     = `AGENTS.md`（项目根 + 就近祖先目录，对齐 Qoder 自动识别）
  *     nested     = `<subdir>/.devseeker/rules/`（MVP 保留字段，暂未扫描）
- * - 就近覆盖：同名规则按 `nested > workspace > global` 选胜者
+ * - 就近覆盖：同名规则按 `nested > workspace > agents > global` 选胜者
  * - 每个规则打上 `source` 标签，便于 UI / 调试展示
  * - 排序：按 `priority` 降序，同 priority 按 name 升序
  * - 损坏文件降级：解析失败写 `errors`，不抛出，其余规则照常加载
@@ -45,12 +46,16 @@ export interface RuleLoaderOptions {
   globalRulesDir?: string;
 }
 
-/** 来源优先级：nested > workspace > global。数值越大越优先。 */
+/** 来源优先级：nested > workspace > agents > global。数值越大越优先。 */
 const SOURCE_RANK: Record<RuleSource, number> = {
-  nested: 2,
-  workspace: 1,
+  nested: 3,
+  workspace: 2,
+  agents: 1,
   global: 0,
 };
+
+/** M4-A2 · 项目指令文件名（对齐 Qoder：复制到项目目录即自动识别）。 */
+export const AGENTS_MD_FILENAME = 'AGENTS.md';
 
 export class RuleLoader {
   private rules: Rule[] = [];
@@ -90,6 +95,17 @@ export class RuleLoader {
     if (workspaceDir) {
       await this.loadFromDir(workspaceDir, 'workspace', byName);
     }
+    // M4-A2 · AGENTS.md 自动发现（对齐 Qoder：放项目根即自动识别为规则）。
+    // 源优先级 agents < workspace：`.devseeker/rules/` 同名规则覆盖 AGENTS.md。
+    if (this.opts.workspaceRoot) {
+      const rootAgents = await this.readAgentsRule(
+        path.join(this.opts.workspaceRoot, AGENTS_MD_FILENAME),
+        AGENTS_MD_FILENAME,
+      );
+      if (rootAgents && !byName.has(rootAgents.name)) {
+        byName.set(rootAgents.name, rootAgents);
+      }
+    }
     // nested：MVP 保留，等未来启用子目录扫描时在此处追加
 
     this.rules = Array.from(byName.values()).sort(compareRule);
@@ -99,6 +115,47 @@ export class RuleLoader {
 
   list(): Rule[] {
     return this.rules.slice();
+  }
+
+  /**
+   * M4-A2 · 活动文件的就近 `AGENTS.md`：沿父目录链向上取最近的 AGENTS.md。
+   * 根 AGENTS.md 已在 load() 中加载；本方法只处理“更近的祖先目录”。
+   * @param relFile 活动文件相对工作区路径（POSIX 优先）
+   * @returns 命中的嵌套 AGENTS.md 规则（0 或 1 条）
+   */
+  async getAgentsMdForFile(relFile: string): Promise<Rule[]> {
+    if (!this.opts.workspaceRoot || !relFile) return [];
+    const root = this.opts.workspaceRoot;
+    const parts = toPosixPath(relFile).split('/').filter(Boolean);
+    parts.pop(); // 丢弃文件名
+    for (let i = parts.length; i >= 1; i--) {
+      const dirParts = parts.slice(0, i);
+      const relLabel = `${dirParts.join('/')}/${AGENTS_MD_FILENAME}`;
+      const rule = await this.readAgentsRule(path.join(root, ...dirParts, AGENTS_MD_FILENAME), relLabel);
+      if (rule) return [rule];
+    }
+    return [];
+  }
+
+  /** 读取并归一化一个 AGENTS.md 为 always_on 规则；不存在/解析失败返回 null。 */
+  private async readAgentsRule(absFilePath: string, relLabel: string): Promise<Rule | null> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(absFilePath, 'utf8');
+    } catch {
+      return null;
+    }
+    const { rule, error } = parseRuleFile(absFilePath, raw, 'agents');
+    if (error || !rule) {
+      this.errors.push({ file: absFilePath, message: error ?? 'unknown parse error' });
+      return null;
+    }
+    return {
+      ...rule,
+      name: `agents-md:${relLabel}`,
+      kind: 'always_on',
+      source: 'agents',
+    };
   }
 
   getErrors(): LoadResult['errors'] {

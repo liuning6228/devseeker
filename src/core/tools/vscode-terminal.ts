@@ -24,12 +24,13 @@
  */
 
 import * as vscode from 'vscode';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { platform } from 'node:os';
 import { getLogger } from '../../infra/logger.js';
 import { classifyCommand, type CommandSafety } from './safety-classifier.js';
+import { killProcessTreeWindows } from './process-kill.js';
 import type { ITerminalPool, TerminalSnapshot, TerminalStatus, SpawnOptions } from './terminal-pool.js';
 
 const log = getLogger('terminal.vscode');
@@ -1506,8 +1507,14 @@ export class VscodeTerminalManager implements ITerminalPool {
       const timer = opts.timeoutMs
         ? setTimeout(() => {
             timedOut = true;
-            try { child.kill('SIGTERM'); } catch { /* ignore */ }
-            setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 2000).unref();
+            // Windows：目标命令是包装 shell 的孙子进程，SIGTERM/SIGKILL 只能杀 shell，
+            // 必须整树终止（taskkill /F /T），否则超时后命令仍在后台跑。
+            if (platform() === 'win32' && child.pid !== undefined) {
+              killProcessTreeWindows(child.pid);
+            } else {
+              try { child.kill('SIGTERM'); } catch { /* ignore */ }
+              setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 2000).unref();
+            }
           }, opts.timeoutMs)
         : undefined;
 
@@ -1546,26 +1553,18 @@ export class VscodeTerminalManager implements ITerminalPool {
     // 如果有 child_process 降级进程，kill 它
     if (session.childProcess) {
       const child = session.childProcess;
-      const isWindows = platform() === 'win32';
-      if (isWindows && child.pid !== undefined) {
-        try {
-          spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true });
-        } catch {
-          try { child.kill(); } catch { /* ignore */ }
-        }
+      if (platform() === 'win32' && child.pid !== undefined) {
+        // Windows：与 TerminalPool 一致，包装 shell 下目标命令是孙子进程，必须整树终止。
+        // 不再排「裸 PID 延时重试」：那时 shell 已退出，重试对逃逸子进程无效，
+        // 反而可能因 PID 复用误杀无关进程。
+        killProcessTreeWindows(child.pid);
       } else {
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        session.killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }, 2000);
+        session.killTimer.unref?.();
       }
-      session.killTimer = setTimeout(() => {
-        try {
-          if (isWindows && child.pid !== undefined) {
-            spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true });
-          } else {
-            child.kill('SIGKILL');
-          }
-        } catch { /* ignore */ }
-      }, 2000);
-      session.killTimer.unref?.();
     }
 
     // 如果有 TerminalProcess，continue 它

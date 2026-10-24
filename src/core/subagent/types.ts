@@ -21,8 +21,13 @@
 import type { Message } from '../../providers/types.js';
 import { EDIT_TOOL_NAMES } from '../tools/edit-tools.js';
 
-/** 内置子代理 type（常量与类型窄化） */
-export type BuiltinSubagentType = 'Browser' | 'Research' | 'Guide' | 'Verify' | 'Vision' | 'RequirementAnalyzer' | 'Debug';
+/**
+ * 内置子代理 type（常量与类型窄化）。
+ *
+ * M3-H · `Implement` 是唯一的**可写**内置类型：它的写动作必须走主会话同一
+ * approvalGate + checkpoint 会话（见 runner），其余类型保持只读不变量。
+ */
+export type BuiltinSubagentType = 'Browser' | 'Research' | 'Guide' | 'Verify' | 'Vision' | 'RequirementAnalyzer' | 'Debug' | 'Implement';
 
 /**
  * 子代理类型放宽为字符串：
@@ -39,7 +44,24 @@ export const ALL_BUILTIN_SUBAGENT_TYPES: readonly BuiltinSubagentType[] = [
   'Vision',
   'RequirementAnalyzer',
   'Debug',
+  'Implement',
 ] as const;
+
+/**
+ * 允许调用编辑类工具的子代理类型（大小写不敏感）。
+ *
+ * M3-H：`Implement` 可在审批门 + checkpoint 会话内写工作区；其余类型
+ * （含自定义 agent / preset / toolsets）仍被 DELEGATE_BLOCKED_TOOLS 硬禁。
+ * 这是「可写」能力的唯一开关，缺省不开放。
+ */
+export const WRITER_SUBAGENT_TYPES: readonly string[] = ['Implement'];
+
+/** 该子代理类型是否被允许写工作区（大小写不敏感） */
+export function isWriterSubagentType(type: string): boolean {
+  if (typeof type !== 'string') return false;
+  const norm = type.trim().toLowerCase();
+  return WRITER_SUBAGENT_TYPES.some((t) => t.toLowerCase() === norm);
+}
 
 /** @deprecated 兼容旧名；语义等同 ALL_BUILTIN_SUBAGENT_TYPES */
 export const ALL_SUBAGENT_TYPES = ALL_BUILTIN_SUBAGENT_TYPES;
@@ -70,11 +92,18 @@ export interface SubagentResult {
   /**
    * CVW · 子代理在自己 loop 内编辑成功的文件（绝对路径）。
    *
-   * 设计上子代理为**只读**（写工具被 DELEGATE_BLOCKED_TOOLS 硬禁），
-   * 本字段正常恒为空。保留作为纵深防御：万一未来出现绕过（自定义 agent /
-   * 新增工具未入库），主 loop 仍能把这批写动作并入验证门，不被绕过。
+   * M3-H 起 `Implement` 子代理可写，本字段承载它的编辑清单，由主 loop 的
+   * `trackVerificationSignals` 直接并入 editedFiles（优于 git 差集兜底）。
+   * 其余类型仍为只读，正常情况下为空。
    */
   editedFiles?: readonly string[];
+  /**
+   * M5-U6 · 子代理执行过的 bash 命令（去重、取尾部 ≤8 条）。
+   *
+   * 母代理据此知道“验证/构建已经跑过什么”，避免重复执行同一条命令，
+   * 也能在子代理失败时知道它停在哪一步。
+   */
+  commandsRun?: readonly string[];
 }
 
 export interface SubagentRunStats {
@@ -128,6 +157,7 @@ export type ToolsetName =
   | 'memory'
   | 'review'
   | 'debug'
+  | 'writer'
   | 'all';
 
 /**
@@ -163,6 +193,14 @@ export const TOOLSETS: Record<ToolsetName, readonly string[]> = {
     'find_references', 'call_hierarchy', 'bash', 'get_terminal_output',
     'get_problems', 'lsp', 'search_codebase', 'grep_code',
   ],
+  // M3-H · 唯一含写工具的 toolset：只对 WRITER_SUBAGENT_TYPES（Implement）生效，
+  // 其余类型在 runner / toolset-resolver 侧仍被 DELEGATE_BLOCKED_TOOLS 拦掉。
+  // bash 的写能力另由 delegate.allowBashWrite 控制（保持 false，不放宽沙箱）。
+  writer: [
+    'read_file', 'list_dir', 'grep_code', 'search_codebase', 'lsp', 'get_problems',
+    'search_replace', 'write_file', 'append_file', 'delete_file',
+    'bash', 'get_terminal_output',
+  ],
   all: ['*'],
 };
 
@@ -181,6 +219,9 @@ export const TOOLSETS: Record<ToolsetName, readonly string[]> = {
  *
  * 注：这里全部小写，实际匹配在 toolset-resolver / runner 里做大小写归一，
  *     因此真实工具名 `Agent`（首字母大写）也能被拦住。
+ *
+ * M3-H：本名单仍是**默认全禁**；唯一例外由 `isDelegateBlockedFor(type, name)`
+ *      按子代理类型放行——`Implement` 可取回编辑类工具，其余类型行为不变。
  */
 export const DELEGATE_BLOCKED_TOOLS: readonly string[] = [
   ...EDIT_TOOL_NAMES,

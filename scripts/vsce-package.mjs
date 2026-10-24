@@ -7,9 +7,12 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { existsSync, rmSync, statSync, readFileSync, writeFileSync, mkdirSync, cpSync, renameSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const require_ = createRequire(import.meta.url);
 
 const __filename = fileURLToPath(import.meta.url);
 const ROOT = dirname(dirname(__filename));
@@ -82,6 +85,28 @@ function restoreFiles() {
   }
   
   rmSync(STAGING, { recursive: true, force: true });
+}
+
+/**
+ * 把目录追加进已生成的 vsix（zip）。
+ *
+ * 原实现直接 spawn `zip -rq`——那是 macOS/Linux 才有的命令，Windows 上
+ * spawnSync 静默失败（status=null），产出“看似成功但缺 node_modules/models”
+ * 的废包。这里优先用 adm-zip 直接改写 zip，不可用时再回退外部 zip。
+ */
+function appendToZip(zipPath, entries) {
+  try {
+    const AdmZip = require_('adm-zip');
+    const zip = new AdmZip(zipPath);
+    for (const { dir, prefix } of entries) {
+      if (existsSync(dir)) zip.addLocalFolder(dir, prefix);
+    }
+    zip.writeZip(zipPath);
+    return true;
+  } catch (e) {
+    console.warn(`[vsce] adm-zip 追加失败，回退外部 zip：${e.message}`);
+    return false;
+  }
 }
 
 function patchSharp() {
@@ -238,8 +263,17 @@ function main() {
       renameSync(join(workDir, 'node_modules'), join(extDir, 'node_modules'));
       renameSync(join(workDir, 'models'), join(extDir, 'models'));
       
-      spawnSync('zip', ['-rq', vsixPath, 'extension/node_modules/', 'extension/models/'], { cwd: workDir, stdio: 'inherit' });
-      
+      const appended = appendToZip(vsixPath, [
+        { dir: join(extDir, 'node_modules'), prefix: 'extension/node_modules' },
+        { dir: join(extDir, 'models'), prefix: 'extension/models' },
+      ]);
+      if (!appended) {
+        spawnSync('zip', ['-rq', vsixPath, 'extension/node_modules/', 'extension/models/'], {
+          cwd: workDir,
+          stdio: 'inherit',
+        });
+      }
+
       const sizeMB = (statSync(vsixPath).size / (1024 * 1024)).toFixed(1);
       console.log(`✓ ${vsixName} (${sizeMB} MB)`);
       generated.push(vsixName);

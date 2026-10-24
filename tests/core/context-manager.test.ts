@@ -53,6 +53,16 @@ describe('estimateTokens', () => {
     const tokens = estimateTokens(msgs);
     expect(tokens).toBeGreaterThan(5);
   });
+
+  it('excludes reasoningContent（D6：思维链不上行，不应计入压缩判定）', () => {
+    const withReasoning: Message[] = [
+      { role: 'assistant', content: 'visible answer', reasoningContent: 'x'.repeat(50_000) },
+    ];
+    const withoutReasoning: Message[] = [
+      { role: 'assistant', content: 'visible answer' },
+    ];
+    expect(estimateTokens(withReasoning)).toBe(estimateTokens(withoutReasoning));
+  });
 });
 
 // ─── groupTurns ───

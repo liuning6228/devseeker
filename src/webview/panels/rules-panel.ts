@@ -53,7 +53,7 @@ export interface RulesPanelInput {
     alwaysOn: number;
     glob: number;
     modelDecision: number;
-    bySource: { global: number; workspace: number; nested: number };
+    bySource: { global: number; workspace: number; nested: number; agents: number };
   };
   generatedAt: string;
 }
@@ -88,7 +88,7 @@ function summariseRule(r: Rule): RulesPanelRule {
 }
 
 function countRules(rules: readonly Rule[]): RulesPanelInput['counts'] {
-  const bySource = { global: 0, workspace: 0, nested: 0 };
+  const bySource = { global: 0, workspace: 0, nested: 0, agents: 0 };
   let alwaysOn = 0;
   let glob = 0;
   let modelDecision = 0;
@@ -168,6 +168,7 @@ function renderBody(input: RulesPanelInput): string {
     <span class="pill">model_decision ${counts.modelDecision}</span>
     <span class="pill">global ${counts.bySource.global}</span>
     <span class="pill">workspace ${counts.bySource.workspace}</span>
+    ${counts.bySource.agents > 0 ? `<span class="pill">agents ${counts.bySource.agents}</span>` : ''}
     ${counts.bySource.nested > 0 ? `<span class="pill">nested ${counts.bySource.nested}</span>` : ''}
   </div>
 </div>

@@ -25,6 +25,7 @@ import {
   maybeAutoReindex,
   anyMarkerExists,
   defaultBuildEmbedder,
+  resolveEffectiveEmbedProvider,
   AUTO_INDEX_MARKER_KEY,
   AUTO_INDEX_RERUN_MS,
   type AutoIndexerDeps,
@@ -575,5 +576,67 @@ describe('defaultBuildEmbedder · provider 分派', () => {
     expect(embedder).toBeInstanceOf(DashScopeEmbedder);
     expect(embedder?.dimension).toBe(1024);
     expect(embedder?.modelId).toBe('text-embedding-v3');
+  });
+});
+
+// M2 · 云端 embedding 优先：显式填了 embedApiKey 就把默认 local-bert 提升为云端
+describe('resolveEffectiveEmbedProvider · 云端优先', () => {
+  let origGetConfiguration: typeof vscode.workspace.getConfiguration;
+
+  beforeEach(() => {
+    origGetConfiguration = vscode.workspace.getConfiguration;
+  });
+
+  afterEach(() => {
+    (vscode.workspace as { getConfiguration: unknown }).getConfiguration =
+      origGetConfiguration;
+  });
+
+  const mockConfig = (values: Record<string, unknown>): void => {
+    (vscode.workspace as { getConfiguration: unknown }).getConfiguration = () => ({
+      get: <T>(k: string, def?: T): T | undefined =>
+        (k in values ? values[k] : def) as T | undefined,
+    });
+  };
+
+  it('默认（无 embedApiKey）保持 local-bert，不联网', () => {
+    mockConfig({});
+    const r = resolveEffectiveEmbedProvider(vscode.workspace.getConfiguration('devSeeker'));
+    expect(r.provider).toBe('local-bert');
+    expect(r.promotedByApiKey).toBe(false);
+  });
+
+  it('显式 embedApiKey → 提升为 dashscope（text-embedding-v3 / 1024 维）', async () => {
+    mockConfig({ 'codebaseIndex.embedApiKey': 'sk-cloud' });
+    const r = resolveEffectiveEmbedProvider(vscode.workspace.getConfiguration('devSeeker'));
+    expect(r.provider).toBe('dashscope');
+    expect(r.promotedByApiKey).toBe(true);
+
+    const embedder = await defaultBuildEmbedder(
+      vscode.workspace.getConfiguration('devSeeker'),
+      '/x',
+    );
+    expect(embedder).toBeInstanceOf(DashScopeEmbedder);
+    expect(embedder?.modelId).toBe('text-embedding-v3');
+    expect(embedder?.dimension).toBe(1024);
+  });
+
+  it('显式选了其他 provider → 尊重用户选择，不被提升', () => {
+    mockConfig({ 'codebaseIndex.embedProvider': 'bm25', 'codebaseIndex.embedApiKey': 'sk-cloud' });
+    expect(
+      resolveEffectiveEmbedProvider(vscode.workspace.getConfiguration('devSeeker')).provider,
+    ).toBe('bm25');
+
+    mockConfig({ 'codebaseIndex.embedProvider': 'ollama', 'codebaseIndex.embedApiKey': 'sk-cloud' });
+    const r = resolveEffectiveEmbedProvider(vscode.workspace.getConfiguration('devSeeker'));
+    expect(r.provider).toBe('ollama');
+    expect(r.promotedByApiKey).toBe(false);
+  });
+
+  it('qwenVl.apiKey 不触发提升（只认独立的 embedApiKey，避免意外联网）', () => {
+    mockConfig({ 'qwenVl.apiKey': 'sk-vl' });
+    const r = resolveEffectiveEmbedProvider(vscode.workspace.getConfiguration('devSeeker'));
+    expect(r.provider).toBe('local-bert');
+    expect(r.promotedByApiKey).toBe(false);
   });
 });

@@ -19,8 +19,6 @@ import type { Message, ToolCall } from '../../providers/types.js';
 
 export class MessageHistory {
   private readonly messages: Message[] = [];
-  /** P0-7 · 最大保留轮次（user→assistant→tool 为一轮），超过则丢弃最旧轮次 */
-  private static readonly MAX_TURNS = 20;
 
   constructor(systemPrompt?: string) {
     if (systemPrompt) {
@@ -28,17 +26,43 @@ export class MessageHistory {
     }
   }
 
-  /** P0-7 · 丢弃最旧轮次，保留 system + 最近 MAX_TURNS 轮 */
-  private trimOldTurns(): void {
+  /**
+   * M1-C · 当前 user 轮次数（不含 system）。
+   * 用于判断是否值得把早前轮次替换为摘要。
+   */
+  turnCount(): number {
+    let n = 0;
+    for (const m of this.messages) if (m.role === 'user') n++;
+    return n;
+  }
+
+  /**
+   * M1-C · 把最旧的轮次整体替换为一条摘要消息（取代旧 MAX_TURNS=20 硬截断）。
+   *
+   * 旧行为：第 21 轮到来时直接把第 1 轮 splice 掉，模型完全不知道早期做过什么，
+   * 长任务会反复重读同一批文件。
+   * 新行为：保留最近 keepTurns 轮，把更早的轮次折叠成一条「已摘要」提示，
+   * 模型至少知道“早前发生了什么”。
+   *
+   * @returns 实际丢弃（被折叠）的轮次数；0 表示未发生替换。
+   */
+  replaceOldestTurnsWithSummary(summary: string, keepTurns = 4): number {
     const sysEnd = this.messages[0]?.role === 'system' ? 1 : 0;
-    // 按 user 消息切分轮次
     const userIndices: number[] = [];
     for (let i = sysEnd; i < this.messages.length; i++) {
       if (this.messages[i].role === 'user') userIndices.push(i);
     }
-    if (userIndices.length <= MessageHistory.MAX_TURNS) return;
-    const keepFrom = userIndices[userIndices.length - MessageHistory.MAX_TURNS];
-    this.messages.splice(sysEnd, keepFrom - sysEnd);
+    const keep = Math.max(1, keepTurns);
+    if (userIndices.length <= keep) return 0;
+    const cutIdx = userIndices[userIndices.length - keep];
+    const droppedTurns = userIndices.length - keep;
+    const summaryMsg: Message = {
+      role: 'user',
+      content: `[早前轮次已摘要] 以下为 ${droppedTurns} 个较早轮次的摘要，原始细节已被压缩；如需重看某处文件，请重新用 read_file 按行范围读取。\n\n${summary}`,
+      _compacted: true,
+    };
+    this.messages.splice(sysEnd, cutIdx - sysEnd, summaryMsg);
+    return droppedTurns;
   }
 
   addSystem(content: string): void {
@@ -84,7 +108,6 @@ export class MessageHistory {
       }
       this.messages.push({ role: 'user', content: parts });
     }
-    this.trimOldTurns();
   }
 
   addAssistant(options: { content: string; toolCalls?: ToolCall[]; reasoningContent?: string }): void {
@@ -94,7 +117,6 @@ export class MessageHistory {
       ...(options.toolCalls && options.toolCalls.length > 0 ? { toolCalls: options.toolCalls } : {}),
       ...(options.reasoningContent ? { reasoningContent: options.reasoningContent } : {}),
     });
-    this.trimOldTurns();
   }
 
   addToolResult(toolCallId: string, content: string, name?: string): void {

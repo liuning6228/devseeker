@@ -29,13 +29,24 @@ import type { IProvider } from '../../providers/base.js';
 import type { StreamEvent, ToolCall, Message } from '../../providers/types.js';
 import { ToolRegistry, ToolRunner, type ToolApprovalGate } from '../tools/registry.js';
 import { isEvidenceTool } from '../tools/debug-mode-gate.js';
+import { summarizeToolOutput } from '../tools/output-limits.js';
+import {
+  fingerprintToolCall,
+  shouldBlockRepeat,
+  applyRepeatBlock,
+  buildRepeatBlockMessage,
+  type RepeatRecord,
+} from './repeat-guard.js';
 import { EDIT_TOOL_NAMES } from '../tools/edit-tools.js';
 import type { ApprovalAuditSink } from '../tools/approval-audit.js';
 import type { ITool, ToolResult, DelegateCapabilityPolicy } from '../tools/types.js';
 import { MessageHistory } from './history.js';
+import { resolveAgentSampling, pickSampling, type AgentSampling } from './agent-defaults.js';
+import { AgentRunMetricsAccumulator, appendRunMetrics } from '../metrics/agent-run-metrics.js';
+import { evaluateTaskComplexity } from './task-complexity.js';
 import type { TaskEvent } from './events.js';
 import { AgentError, ErrorCodes, toAgentError } from '../errors/index.js';
-import { ContextManager } from '../context/index.js';
+import { ContextManager, groupTurns, buildMechanicalSummary, estimateTokens } from '../context/index.js';
 import {
   HealingTracker,
   tryHeal as tryHealTool,
@@ -146,6 +157,29 @@ export function truncateArgsRawForHistory(argsRaw: string, toolName: string): st
 }
 
 /**
+ * M1-B · 解析本次任务生效的 `reasoning_effort`。
+ *
+ * `auto` 时按任务复杂度分级（同一需求重跑时行为一致，不会因模型即兴发挥而漂移）：
+ * - spec（跨模块/新系统） → high
+ * - plan（多文件改造） → medium
+ * - vibe（单文件小改/bug fix） → low
+ *
+ * `undefined` 表示不注入（完全交给服务端默认）。
+ */
+export function resolveReasoningEffort(
+  configured: 'low' | 'medium' | 'high' | 'auto' | undefined,
+  userInput: string,
+): 'low' | 'medium' | 'high' | undefined {
+  if (!configured) return undefined;
+  if (configured !== 'auto') return configured;
+  if (!userInput.trim()) return 'medium';
+  const level = evaluateTaskComplexity(userInput).level;
+  if (level === 'spec') return 'high';
+  if (level === 'plan') return 'medium';
+  return 'low';
+}
+
+/**
  * 默认最大轮次 —— 防死循环（DESIGN §error-model TASK_LOOP_INFINITE）
  *
  * rc.4 调整为 150：
@@ -157,6 +191,29 @@ export function truncateArgsRawForHistory(argsRaw: string, toolName: string): st
  */
 const DEFAULT_MAX_TURNS = 150;
 
+/** M5-C5 · 含 Agent 的并行组硬上限（与 package.json `subagent.parallelLimit` 的 max 对齐） */
+export const MAX_AGENT_PARALLEL_HARD_CAP = 8;
+
+/**
+ * M5-C5 · 计算一个并行组的实际并发度。
+ *
+ * 旧实现把 `MAX_PARALLEL_TOOLS=4` 写死在 runConcurrent 调用处，`subagent.parallelLimit`
+ * 设 5–8 时完全不生效（配置项形同虚设）。现在：普通组保持 4；含 Agent 的组
+ * 取 `max(4, min(parallelLimit, 8))`，让配置真正控制子代理并发。
+ */
+export function resolveGroupConcurrency(
+  calls: readonly { name: string }[],
+  agentParallelLimit: number,
+  baseLimit = 4,
+): number {
+  if (!calls.some((c) => c.name === 'Agent')) return baseLimit;
+  const configured =
+    Number.isFinite(agentParallelLimit) && agentParallelLimit > 0
+      ? Math.floor(agentParallelLimit)
+      : 3;
+  return Math.max(baseLimit, Math.min(configured, MAX_AGENT_PARALLEL_HARD_CAP));
+}
+
 /** 工具过滤器（Mode 白名单专用）。返回 true 表示该工具在当前上下文可用。 */
 export type TaskLoopToolFilter = (
   tool: Pick<ITool<unknown, ToolResult>, 'name' | 'safetyLevel'>,
@@ -166,8 +223,8 @@ export type TaskLoopToolFilter = (
 interface ToolOutcome {
   call: ToolCall;
   args: Record<string, unknown>;
-  /** 失败阶段：空参数 / Mode 过滤 / JSON 解析失败 / 已执行 */
-  phase: 'empty-args' | 'filtered' | 'parse-error' | 'executed';
+  /** 失败阶段：空参数 / Mode 过滤 / JSON 解析失败 / 重复调用拦截 / 已执行 */
+  phase: 'empty-args' | 'filtered' | 'parse-error' | 'repeat-blocked' | 'executed';
   ok: boolean;
   content: string;
   errorCode?: string;
@@ -254,6 +311,24 @@ export interface TaskLoopConfig {
    * panel 在构造时传入 getTodos()；子代理 loop 不传。
    */
   initialTodos?: TodoItem[];
+  /**
+   * M1-A · 采样参数（temperature / topP / maxTokens）。
+   * 不传则走 `agent-defaults.ts` 的编码代理推荐值（0.2 / 0.95 / 16384）。
+   * 之前不传时全部走服务端默认（DeepSeek 系 temperature=1.0），导致重跑结果漂移。
+   */
+  sampling?: Partial<AgentSampling>;
+  /** M1-B · 思考档位覆盖（不传则走 Provider 自身配置） */
+  thinking?: 'on' | 'off';
+  /**
+   * M1-B · 推理强度。传 `auto` 时按 `evaluateTaskComplexity` 判定：
+   * spec→high / plan→medium / vibe→low。
+   */
+  reasoningEffort?: 'low' | 'medium' | 'high' | 'auto';
+  /**
+   * M3-H · 同轮最多并行的 `Agent` 调用数，默认 3（`devSeeker.subagent.parallelLimit`）。
+   * 只读子代理本就可并行；加限额避免一次派十个子代理把 provider 配额与上下文同时打满。
+   */
+  agentParallelLimit?: number;
 }
 
 /**
@@ -284,6 +359,14 @@ export class TaskLoop {
   private readonly contextManager?: ContextManager;
   /** W15.5 · 本 Loop 所有轮次透传到 provider.createMessage 的 modelOverride */
   private readonly modelOverride?: string;
+  /** M1-A · 采样参数（已归一化；未配置则为编码代理推荐值） */
+  private readonly sampling: AgentSampling;
+  /** M1-B · 思考档位覆盖（undefined = 走 Provider 配置） */
+  private readonly thinkingOverride?: 'on' | 'off';
+  /** M1-B · 每任务生效的推理强度（send() 开始时按任务复杂度解析） */
+  private effectiveReasoningEffort: 'low' | 'medium' | 'high' | undefined;
+  /** M1-B · 用户配置的推理强度（含 auto） */
+  private readonly reasoningEffortSetting?: 'low' | 'medium' | 'high' | 'auto';
   /** §8.15.1 · 编辑上下文检索 */
   private readonly codebaseIndex?: TaskLoopConfig['codebaseIndex'];
 
@@ -339,8 +422,39 @@ export class TaskLoop {
   private gatePromptCount = 0;
   private fixRounds = 0;
   private hardVerifyAttempted = false;
+  /** M5-C2 · parse-error 升级只做一次（避免与收尾门互相甩锅形成死循环） */
+  private parseErrorEscalated = false;
+
   /** 未验证/解析失败等需向用户明示的警示语 */
   private gateWarning: string | undefined;
+  /** M5-U5 · 工具调用记账（fingerprint → 次数/上次结果），用于拦截同参重试 */
+  private toolCallLedger = new Map<string, RepeatRecord>();
+  /** M5-U5 / M5-O1 · 被拦截的重复调用次数（观测埋点） */
+  private repeatBlockedCount = 0;
+
+  /** M5-U5 · 记账一条工具执行结果（仅真实执行过的调用） */
+  private recordToolCallOutcome(o: ToolOutcome): void {
+    if (o.phase !== 'executed') return;
+    const fp = fingerprintToolCall(o.call.name, o.args);
+    const prev = this.toolCallLedger.get(fp);
+    this.toolCallLedger.set(fp, { count: (prev?.count ?? 0) + 1, lastOk: o.ok, ...(prev?.blocked ? { blocked: prev.blocked } : {}) });
+  }
+
+  /** M5-O1 · 本任务的重复调用拦截次数（供上层写 metrics） */
+  getRepeatBlockedCount(): number {
+    return this.repeatBlockedCount;
+  }
+
+  /**
+   * M5-O1 · 上层（Panel）告知「代码检索提示已成功注入一轮」。
+   *
+   * 检索提示由 Panel 在构建 system prompt 时生成，TaskLoop 看不到；
+   * 没有这个计数就无法回答「预取提示到底有没有生效」。
+   */
+  noteCodeHintsHit(times = 1): void {
+    this.metrics.recordCodeHintsHit(times);
+  }
+
   /** 本任务是否派过子代理（子代理可绕过 editedFiles 跟踪，需 git 兜底） */
   private delegateUsed = false;
   /** send() 起点的 git 脏文件快照（用于排除任务前已有改动） */
@@ -359,14 +473,23 @@ export class TaskLoop {
   private readonly reminderFingerprints = new Map<string, string>();
   /** M3.8 · 最近一条用户输入（identity_protection 等规则的匹配上下文） */
   private lastUserInput = '';
+  /** M4-A3 · 首轮 F1 模糊度检测产出、待注入上下文的澄清问题（注入一次后清空） */
+  private pendingAmbiguityQuestions: string[] = [];
   /** P0-1 · 同轮并行执行的最大工具数（read_only/network 级并发上限） */
   private static readonly MAX_PARALLEL_TOOLS = 4;
+  /** M3-H · 同轮 Agent 并行默认上限（可由 TaskLoopConfig.agentParallelLimit 覆盖） */
+  private static readonly DEFAULT_AGENT_PARALLEL_LIMIT = 3;
+  /** M3-H · 同轮 Agent 并行上限生效值 */
+  private readonly agentParallelLimit: number;
   private static readonly MAX_DEGRADE = 2;
   private static readonly DEGRADE_THRESHOLD = 3;
   private static readonly REASONING_MODEL = 'deepseek-v4-pro';
   /** 需要路由降级的编辑工具集合（复用全局单一事实源） */
   private static readonly EDIT_TOOLS = EDIT_TOOL_NAMES;
 
+
+  /** M1-E · 本次运行的指标累加器（收尾写 .devseeker/logs/metrics.jsonl） */
+  private readonly metrics = new AgentRunMetricsAccumulator();
 
   constructor(cfg: TaskLoopConfig) {
     this.taskId = randomUUID();
@@ -392,6 +515,17 @@ export class TaskLoop {
     this.delegate = cfg.delegate;
     this.contextManager = cfg.contextManager;
     this.modelOverride = cfg.modelOverride;
+    // M1-A · 采样参数：未配置时使用编码代理推荐值（0.2 / 0.95 / 16384）
+    this.sampling = resolveAgentSampling(cfg.sampling);
+    // M1-B · 思考档位
+    this.thinkingOverride = cfg.thinking;
+    this.reasoningEffortSetting = cfg.reasoningEffort;
+    this.effectiveReasoningEffort = undefined;
+    // M3-H · 同轮 Agent 并行上限（非法值/未传 → 默认 3）
+    this.agentParallelLimit =
+      typeof cfg.agentParallelLimit === 'number' && cfg.agentParallelLimit > 0
+        ? Math.floor(cfg.agentParallelLimit)
+        : TaskLoop.DEFAULT_AGENT_PARALLEL_LIMIT;
     this.codebaseIndex = cfg.codebaseIndex;
     this.verificationConfig = cfg.verification?.config;
     this.graphIndex = cfg.verification?.graphIndex;
@@ -527,6 +661,14 @@ export class TaskLoop {
 
     // M3.8 · 运行时提醒状态：新任务重置（提醒计时从任务开始，节流指纹清空）
     this.lastUserInput = userInput;
+    // M1-B · 按本任务实际输入解析推理强度（auto 时按复杂度分级）
+    this.effectiveReasoningEffort = resolveReasoningEffort(this.reasoningEffortSetting, userInput);
+    if (this.effectiveReasoningEffort) {
+      log.info(
+        { taskId: this.taskId, configured: this.reasoningEffortSetting, effective: this.effectiveReasoningEffort },
+        'M1-B reasoning_effort resolved',
+      );
+    }
     this.todosLastUpdatedAt = Date.now();
     this.reminderFingerprints.clear();
 
@@ -556,6 +698,8 @@ export class TaskLoop {
           signals: ambiguity.signals.map(s => ({ type: s.type, severity: s.severity, question: s.question })),
           message: userInput,
         });
+        // M4-A3 · D1 闭环：把澄清问题注入下一轮上下文（此前仅 emit 事件、无消费者 → 孤岛）
+        this.pendingAmbiguityQuestions = ambiguity.signals.map((s) => s.question);
       } else {
         log.debug({ score: ambiguity.score }, '[F1] 模糊度检测通过');
       }
@@ -629,6 +773,14 @@ export class TaskLoop {
       this.abortController = null;
     }
 
+    // M1-E · 写一条运行指标（异步、失败不影响主流程）
+    if (this.workspaceRoot) {
+      void appendRunMetrics(
+        this.workspaceRoot,
+        this.metrics.snapshot(this.taskId, taskOk, taskErrorCode),
+      );
+    }
+
     return { ok: taskOk, errorCode: taskErrorCode, errorMessage: taskErrorMessage };
   }
 
@@ -674,7 +826,7 @@ export class TaskLoop {
     this.emit({
       type: 'text_delta',
       taskId: this.taskId,
-      text: `\n\n📥 [后台子代理回报已注入上下文（${notes.length} 条）]\n`,
+      text: `\n\n📥 [上下文便签已注入（${notes.length} 条）]\n`,
     });
   }
 
@@ -698,7 +850,10 @@ export class TaskLoop {
       recentUserText: this.lastUserInput,
       pendingTodoCount,
       todosLastUpdatedAgoMs: Date.now() - this.todosLastUpdatedAt,
+      // M4-A3 · F1 澄清提醒：仅首轮有效，注入后即清空
+      ambiguityQuestions: this.pendingAmbiguityQuestions,
     });
+    this.pendingAmbiguityQuestions = [];
     if (hits.length === 0) return;
     const fingerprint = (id: string, text: string): string =>
       id === RULE_STALE_TODO.id ? `${text}@${this.todosLastUpdatedAt}` : text;
@@ -733,6 +888,8 @@ export class TaskLoop {
         return { toolCalls: totalToolCalls, finalAssistantText: lastAssistantText, ok: false, errorCode: ErrorCodes.TASK_LOOP_ABORTED, errorMessage: '用户已中止任务' };
       }
       this.emit({ type: 'turn_start', taskId: this.taskId, turn });
+      // M1-E · 轮次埋点（turns = 实际 LLM 调用次数）
+      this.metrics.recordTurn(this.history.size());
 
       // 后台子代理回报等外部便签：在下一轮开始前注入 history（进入 LLM 上下文）
       this.drainContextNotes();
@@ -853,9 +1010,16 @@ export class TaskLoop {
       // W8 · Context Management：压缩历史消息 + 发射 context_stats（W8.3）
       const rawMessages = this.history.snapshot();
       let messages = rawMessages;
+      let compressedLevel: 'none' | 'light' | 'medium' | 'heavy' = 'none';
       if (this.contextManager) {
         const compressed = this.contextManager.compress(rawMessages);
         messages = compressed.messages;
+        compressedLevel = compressed.level;
+        // M1-E · 压缩埋点（比值 = 原始 token / 输入预算）
+        this.metrics.recordCompression(
+          compressed.originalTokens / Math.max(1, this.contextManager.inputBudget),
+          compressed.level,
+        );
         this.emit({
           type: 'context_stats',
           taskId: this.taskId,
@@ -890,6 +1054,26 @@ export class TaskLoop {
           }
         }
       }
+      // M1-C · heavy 时把旧轮次永久折叠为摘要。
+      // 取代旧 history 的 MAX_TURNS=20 硬截断：硬截断会让模型完全丢失早期上下文，
+      // 只能反复重读同一批文件，反而把轮次和 token 都花得更多。
+      if (compressedLevel === 'heavy') {
+        const protectedTurns = this.contextManager?.['opts']?.protectedTurns ?? 2;
+        const keepTurns = Math.max(2, protectedTurns + 2);
+        const turns = groupTurns(rawMessages);
+        const dropCount = turns.length - keepTurns;
+        if (dropCount > 0) {
+          const summary = buildMechanicalSummary(rawMessages, turns, dropCount);
+          const dropped = this.history.replaceOldestTurnsWithSummary(summary, keepTurns);
+          if (dropped > 0) {
+            log.info(
+              { taskId: this.taskId, dropped, keepTurns },
+              'M1-C history turns folded into summary',
+            );
+          }
+        }
+      }
+
       // §8.12.1 · 动态 prompt 修正：重复错误模式 → 将 <heuristic> 约束追加到 system prompt
       // 每条 pattern 限注入 1 次
       if (this.promptModifier.hasConstraints()) {
@@ -907,13 +1091,13 @@ export class TaskLoop {
         }
       }
       // ── Safety cap: 90% context window overflow prevention ──
-      // 在调用 provider.createMessage 前粗估消息 token 数。
+      // 在调用 provider.createMessage 前估算消息 token 数。
       // 若已超过 contextWindow 的 90%，直接返回 error 而不是等 API 报 400。
-      // DeepSeek context_window=1M, 90%=900K, 按 /4 估≈3.6M 字符。
-      // 这是粗估（不精确所以留 10% 余量），防止 334 万 token 级别的灾难性溢出。
+      // M4-B2 · D6：改用 CJK 感知的统一估算器（中文约 2 字符/token、英文约 4），
+      // 避免中文场景被 length/4 低估约 2× 导致 90% 护栏不触发。
       const ctxWindow = this.provider.contextWindow || 1_048_576;
       if (messages.length > 0) {
-        const estimatedTokens = await this.provider.countTokens(messages).catch(() => 0);
+        const estimatedTokens = estimateTokens(messages);
         const safetyThreshold = Math.floor(ctxWindow * 0.9);
         if (estimatedTokens > safetyThreshold) {
           const overflowMsg =
@@ -935,11 +1119,19 @@ export class TaskLoop {
       }
 
       const effectiveOverride = getEffectiveModelOverride(this.modelOverride, this.isDegraded);
+      const requestStartedAt = Date.now();
       const stream: AsyncIterable<StreamEvent> = this.provider.createMessage({
         messages,
         tools: toolSchemas && toolSchemas.length > 0 ? toolSchemas : undefined,
         signal,
         ...(effectiveOverride ? { modelOverride: effectiveOverride } : {}),
+        // M1-A · 采样参数（之前全走服务端默认，同一需求重跑结果不稳定）
+        ...pickSampling(this.sampling),
+        // M1-B · 思考档位
+        ...(this.thinkingOverride ? { thinking: this.thinkingOverride } : {}),
+        ...(this.effectiveReasoningEffort
+          ? { reasoningEffort: this.effectiveReasoningEffort }
+          : {}),
       });
 
       let lastEventTime = Date.now();
@@ -954,6 +1146,8 @@ export class TaskLoop {
 
         switch (ev.type) {
           case 'text_delta':
+            // M1-E · TTFT（任务级取首次增量）
+            this.metrics.recordTtft(Date.now() - requestStartedAt);
             assistantText += ev.text;
             // P0-7 · 防止 assistantText 无限增长导致内存爆炸
             if (assistantText.length > 200_000) {
@@ -963,6 +1157,8 @@ export class TaskLoop {
             break;
 
           case 'reasoning_delta':
+            // M1-E · 思考流也算首 token（否则开了 thinking 的任务 TTFT 会记录为空）
+            this.metrics.recordTtft(Date.now() - requestStartedAt);
             reasoningText += ev.text;
             // P0-7 · 防止 reasoningText 无限增长
             if (reasoningText.length > 100_000) {
@@ -1021,6 +1217,11 @@ export class TaskLoop {
           }
 
           case 'usage':
+            this.metrics.recordUsage(
+              ev.promptTokens,
+              ev.completionTokens,
+              ev.cachedTokens ?? 0,
+            );
             this.emit({
               type: 'usage',
               taskId: this.taskId,
@@ -1098,9 +1299,14 @@ export class TaskLoop {
         // 门已注入验证指令 → 交还模型继续执行，不结束任务
         return { kind: 'continue', assistantText, toolCallCount: 0 };
       }
-      return { kind: 'completed', assistantText, toolCallCount: 0 };
+      // M5-U7 · 步骤级完成判据：计划里仍有未完成项时明示（不阻断收尾，但不让“未完成”伪装成“完成”）
+      const pendingNotice = this.buildPendingTodoNotice();
+      return {
+        kind: 'completed',
+        assistantText: pendingNotice ? `${assistantText}\n\n${pendingNotice}` : assistantText,
+        toolCallCount: 0,
+      };
     }
-
     // §8.15.1 · 编辑上下文注入：检测本轮是否包含编辑工具，若是则从 CodebaseIndex
     // 检索目标文件的符号信息和相邻导出，追加到 system prompt 末尾。
     // 将上下文写入 history 的首条 system 消息，供后续 LLM 轮次看见。
@@ -1119,21 +1325,29 @@ export class TaskLoop {
     const execGroups: ToolExecGroup[] = [];
     let parallelBuffer: ToolCall[] = [];
     let serialMode = false;
+    /** 本并行组内已排入的 Agent 数（M3-H · 同轮 Agent 并发限额） */
+    let parallelAgents = 0;
+    const flushParallel = (): void => {
+      if (parallelBuffer.length === 0) return;
+      execGroups.push({ kind: 'parallel', calls: parallelBuffer });
+      parallelBuffer = [];
+      parallelAgents = 0;
+    };
     for (const call of rawCalls) {
-      if (!serialMode && this.isParallelCapable(call.name)) {
-        parallelBuffer.push(call);
-      } else {
-        if (parallelBuffer.length > 0) {
-          execGroups.push({ kind: 'parallel', calls: parallelBuffer });
-          parallelBuffer = [];
-        }
+      if (serialMode || !this.isParallelCapable(call.name)) {
+        flushParallel();
         serialMode = true;
         execGroups.push({ kind: 'serial', calls: [call] });
+        continue;
       }
+      // M3-H · Agent 达同轮上限 → 先结算当前组，本调用另起一组（仍并行，只是分批）
+      if (call.name === 'Agent' && parallelAgents >= this.agentParallelLimit) {
+        flushParallel();
+      }
+      parallelBuffer.push(call);
+      if (call.name === 'Agent') parallelAgents++;
     }
-    if (parallelBuffer.length > 0) {
-      execGroups.push({ kind: 'parallel', calls: parallelBuffer });
-    }
+    flushParallel();
 
     for (const group of execGroups) {
       if (signal.aborted) return 'aborted';
@@ -1148,7 +1362,8 @@ export class TaskLoop {
       // history 写入顺序必须与 tool_calls 声明顺序一致，否则 LLM 读到错位上下文
       const results = await runConcurrent<ToolOutcome>(
         group.calls.map((call) => ({ id: call.id, run: () => this.runOneToolCall(call, signal) })),
-        TaskLoop.MAX_PARALLEL_TOOLS,
+        // M5-C5 · 含 Agent 的组按配置的 parallelLimit 升并发（旧实现固定 4，配置 5–8 永远不生效）
+        resolveGroupConcurrency(group.calls, this.agentParallelLimit, TaskLoop.MAX_PARALLEL_TOOLS),
       );
       const byId = new Map<string, ToolOutcome>();
       for (const r of results) {
@@ -1208,8 +1423,12 @@ export class TaskLoop {
   /**
    * P0-1 · 该工具是否可并行执行：仅 read_only / network 级（无副作用）。
    * 未注册工具返回 false 走串行，保持原有错误路径。
+   *
+   * M3-H · `Agent` 显式放行：同轮多子代理并行是本项核心收益，
+   * 并发上限由 `agentParallelLimit`（默认 3）控制，不走 safetyLevel 推断。
    */
   private isParallelCapable(name: string): boolean {
+    if (name === 'Agent') return true;
     const tool = this.toolRegistry.get(name);
     if (!tool) return false;
     return tool.safetyLevel === 'read_only' || tool.safetyLevel === 'network';
@@ -1278,6 +1497,24 @@ export class TaskLoop {
         content: `Error: 工具 ${call.name} 的 arguments 不是合法 JSON：${parsed.error}`,
         errorCode: ErrorCodes.TOOL_ARGS_INVALID_JSON,
         parseError: parsed.error,
+      };
+    }
+
+    // M5-U5 · 重复调用机械防护：只拦「只读发现类工具 + 上次失败 + 参数完全相同」。
+    // 命令类（bash）不拦：失败→改代码→重跑同一条测试是正确行为。
+    const callFingerprint = fingerprintToolCall(call.name, args);
+    const previousCall = this.toolCallLedger.get(callFingerprint);
+    if (shouldBlockRepeat(call.name, previousCall)) {
+      this.repeatBlockedCount++;
+      this.metrics.recordRepeatBlocked();
+      this.toolCallLedger.set(callFingerprint, applyRepeatBlock(previousCall));
+      return {
+        call,
+        args,
+        phase: 'repeat-blocked',
+        ok: false,
+        content: buildRepeatBlockMessage(call.name, previousCall?.count ?? 1),
+        errorCode: ErrorCodes.TOOL_EXEC_UNSAFE_BLOCKED,
       };
     }
 
@@ -1413,6 +1650,13 @@ export class TaskLoop {
   private applyToolOutcome(o: ToolOutcome): void {
     let finalContent = o.content;
 
+    // M1-E · 工具结果埋点（parse-error 与执行失败分别计数）
+    if (o.phase === 'parse-error') {
+      this.metrics.recordArgsInvalid();
+    } else if (o.phase === 'executed') {
+      this.metrics.recordToolOutcome(o.ok, o.errorCode);
+    }
+
     if (o.phase === 'parse-error') {
       // 工具侧自愈场景 1：arguments JSON 解析失败
       const healed =
@@ -1482,7 +1726,11 @@ export class TaskLoop {
       this.trackVerificationSignals(o);
     }
 
-    this.history.addToolResult(o.call.id, finalContent, o.call.name);
+    // M1-D · 写回历史前按工具类型分级截断（解析/预览仍用原文）
+    // M5-U4 · 升级为语义压缩：bash/终端保留失败行，grep 附上按文件聚类
+    this.history.addToolResult(o.call.id, summarizeToolOutput(o.call.name, finalContent), o.call.name);
+    // M5-U5 · 记账：供下一轮判定“同参重试”
+    this.recordToolCallOutcome(o);
 
     // tool_exec_end 的 contentPreview：
     // - 失败时传 finalContent（含可能的 healing hint 或原始错误文本），
@@ -1572,10 +1820,14 @@ export class TaskLoop {
 
     if (!this.verificationConfig || this.verificationConfig.gate === 'off') return;
 
-    if (o.ok && o.call.name === 'Agent') {
+    if (o.call.name === 'Agent') {
+      // M5-B1 · 只要子代理**执行过**就置位：失败/中断的可写子代理可能已经落了盘，
+      // 旧实现只在 `ok` 时置位，主 loop 会认为“没改过”而直接放行收尾（验证门盲区）。
+      // 只读子代理也不会误报：git 兜底基于任务开始时的基线做差集。
       this.delegateUsed = true;
       this.delegateEditsAbsorbed = false;
-      // 子代理结构化回传的编辑清单（优于 git 差集：不依赖 git 仓库、无误报）
+      // 子代理结构化回传的编辑清单（优于 git 差集：不依赖 git 仓库、无误报）；
+      // 失败时由 runner 把已落盘的改动挂到 error 上转回来（M5-B2）。
       const reported = o.display?.['editedFiles'];
       if (Array.isArray(reported)) {
         for (const f of reported) {
@@ -1607,6 +1859,19 @@ export class TaskLoop {
     }
   }
 
+  private buildPendingTodoNotice(): string | undefined {
+    const todos = this.todoSnapshot;
+    if (!todos || todos.length === 0) return undefined;
+    const open = todos.filter((t) => t.status !== 'COMPLETE' && t.status !== 'CANCELLED');
+    if (open.length === 0) return undefined;
+    const list = open.slice(0, 8).map((t) => `- ${t.content}`).join('\n');
+    return [
+      `> ⚠️ 计划中仍有 ${open.length} 项未完成（框架根据 todo_write 状态检测，不是用户新增要求）：`,
+      list,
+      '> 若已交付请说明原因；否则请继续完成后重新汇报。',
+    ].join('\n');
+  }
+
   /** 解析测试输出并流转状态（解析失败不阻塞，只加警示） */
   private absorbTestOutput(rawContent: string): void {
     const summary = parseTestOutput(rawContent, this.testPlan?.framework);
@@ -1618,13 +1883,32 @@ export class TaskLoop {
       this.verificationState = 'Failed';
       this.fixRounds++;
     } else {
-      // parse-error：模型确实跑了命令，不再反复拦截，改为放行 + 标注
-      this.verificationState = 'Passed';
+      // parse-error：模型确实跑了命令，但输出无法解析 → 结论不确定。
+      // M4-B3 · D7：不得判 'Passed'（把“不知道”当“通过”），改判 'Unverified'
+      // 放行 + 警示，并把原始输出尾部注入上下文让模型自行判断。
+      this.verificationState = 'Unverified';
       this.gateWarning = buildUnverifiedWarning('parse-error');
+      this.injectParseErrorContext(rawContent);
     }
     log.info(
       { state: this.verificationState, status: summary.status, passed: summary.passed, failed: summary.failed },
       '[Verification] test output absorbed',
+    );
+  }
+
+  /**
+   * M4-B3 · D7：测试命令已执行但输出无法解析（parse-error）时，把原始输出尾部
+   * （≤1500 字符）作为上下文便签注入下一轮 history，让模型据此自行判断真实结果，
+   * 而不是由框架硬判「通过」。
+   */
+  private injectParseErrorContext(rawContent: string): void {
+    const tail = rawContent.length > 1500 ? rawContent.slice(-1500) : rawContent;
+    if (!tail.trim()) return;
+    this.injectContextNote(
+      '[Verification] 测试命令已执行，但框架无法解析其输出（parse-error），验证结论不确定。\n' +
+        '以下是原始输出尾部，请据此自行判断测试是否真正通过；若未通过，请继续修复并重跑：\n```\n' +
+        tail +
+        '\n```',
     );
   }
 
@@ -1697,6 +1981,14 @@ export class TaskLoop {
     );
 
     if (decision.action === 'allow') {
+      // M5-C2 · parse-error 的原始输出尾部还没送达就收尾 = 结论“不确定”被当成“完了”。
+      // 这里强制再走一轮（只升级一次）：先把便签落进 history，再让模型自己判断。
+      if (decision.reason === 'parse-error' && !this.parseErrorEscalated && this.pendingContextNotes.length > 0) {
+        this.parseErrorEscalated = true;
+        this.drainContextNotes();
+        this.gatePromptCount++;
+        return 'gated';
+      }
       const warning = decision.warning ?? this.gateWarning;
       if (warning) {
         this.emit({ type: 'text_delta', taskId: this.taskId, text: `\n\n${warning}\n` });
@@ -1832,7 +2124,9 @@ export class TaskLoop {
     if (summary.status === 'parse-error') {
       // 子代理跑完了但结论不明（报告格式不符/仅部分验证）→ 不再二次拦截，
       // 放行并向用户明示未获验证，把判断权交回人。
-      this.verificationState = 'Exceeded';
+      // M4-B3 · D7：与 soft 路径对齐，改判 'Unverified'
+      //（此前 'Exceeded' 语义误导为“预算超限”）。
+      this.verificationState = 'Unverified';
       const warning = buildUnverifiedWarning('parse-error');
       this.emit({ type: 'text_delta', taskId: this.taskId, text: `\n\n${warning}\n` });
       this.gateWarning = undefined;

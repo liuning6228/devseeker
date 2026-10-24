@@ -29,8 +29,8 @@ import {
 } from '../../src/core/subagent/index.js';
 
 describe('SubagentDefinition', () => {
-  it('exposes all seven subagent types', () => {
-    expect(ALL_SUBAGENT_TYPES).toEqual(['Browser', 'Research', 'Guide', 'Verify', 'Vision', 'RequirementAnalyzer', 'Debug']);
+  it('exposes all eight subagent types', () => {
+    expect(ALL_SUBAGENT_TYPES).toEqual(['Browser', 'Research', 'Guide', 'Verify', 'Vision', 'RequirementAnalyzer', 'Debug', 'Implement']);
   });
 
   it('Browser def: only web tools, no codebase / read_file', () => {
@@ -114,9 +114,13 @@ describe('SubagentDefinition', () => {
     expect(tools.has('delete_file')).toBe(false);
   });
 
-  it('只读不变量：所有内置 def 均不含写工具 / 派生工具（设计目标：只读调研验证）', () => {
+  it('只读不变量：除 Implement 外，内置 def 均不含写工具 / 派生工具（设计目标：只读调研验证）', () => {
     const WRITE_TOOLS = ['search_replace', 'write_file', 'append_file', 'delete_file'];
-    for (const type of ALL_SUBAGENT_TYPES) {
+    // M3-H · Implement 是唯一的可写内置类型（写动作走主会话同一审批门 + checkpoint），
+    // 它的写工具白名单在 subagent-writer.test.ts 中单独钉住。
+    const READONLY_TYPES = ALL_SUBAGENT_TYPES.filter((t) => t !== 'Implement');
+    expect(READONLY_TYPES.length).toBe(ALL_SUBAGENT_TYPES.length - 1);
+    for (const type of READONLY_TYPES) {
       const def = getSubagentDefinition(type);
       expect(def, `missing def: ${type}`).toBeDefined();
       for (const w of WRITE_TOOLS) {
@@ -124,6 +128,16 @@ describe('SubagentDefinition', () => {
       }
       expect(def!.allowedTools.has('Agent'), `${type} must not have Agent`).toBe(false);
     }
+  });
+
+  it('Implement 是唯一可写类型（写工具白名单 + 无派生/交互工具）', () => {
+    const def = getSubagentDefinition('Implement')!;
+    expect(def).toBeDefined();
+    expect(def.allowedTools.has('search_replace')).toBe(true);
+    expect(def.allowedTools.has('write_file')).toBe(true);
+    expect(def.allowedTools.has('Agent')).toBe(false);
+    expect(def.allowedTools.has('ask_user_question')).toBe(false);
+    expect(def.timeoutMs).toBe(600_000);
   });
 
   it('systemPrompt contains key clauses', () => {

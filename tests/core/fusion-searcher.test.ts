@@ -309,3 +309,27 @@ describe('FusionSearcher', () => {
     expect(result.sourceCounts['bm25']).toBe(1);
   });
 });
+
+// ─────────── M4-B1 · 融合后 rerank（D5） ───────────
+
+describe('FusionSearcher · rerank after RRF', () => {
+  // RRF 序：A 因原始 score 更高排前；B 的路径/正文高度命中查询关键词。
+  function buildSearcher(rerank: boolean): FusionSearcher {
+    const searcher = new FusionSearcher({ rerank });
+    searcher.registerSource(makeSource('codebase', [
+      hit('src/a.ts', 1, 0.5, 'nothing relevant here'),
+      hit('src/fusion-searcher.ts', 20, 0.45, 'fusion searcher rerank logic implementation'),
+    ]));
+    return searcher;
+  }
+
+  it('rerank:true（默认）→ 关键词相关项被提到最前', async () => {
+    const { hits } = await buildSearcher(true).search('fusion searcher rerank', 10);
+    expect(hits[0]?.filePath).toBe('src/fusion-searcher.ts');
+  });
+
+  it('rerank:false → 保持纯 RRF 排名', async () => {
+    const { hits } = await buildSearcher(false).search('fusion searcher rerank', 10);
+    expect(hits[0]?.filePath).toBe('src/a.ts');
+  });
+});

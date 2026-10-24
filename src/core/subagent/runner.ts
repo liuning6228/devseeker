@@ -31,6 +31,11 @@
 
 import type { IProvider } from '../../providers/base.js';
 import { TaskLoop, type TaskLoopToolFilter } from '../task/loop.js';
+import type { ToolApprovalGate } from '../tools/registry.js';
+import type { ApprovalAuditSink } from '../tools/approval-audit.js';
+import type { CheckpointCoordinator } from '../checkpoints/coordinator.js';
+import { TRACKED_WRITE_TOOLS } from '../checkpoints/coordinator.js';
+import { isEditTool } from '../tools/edit-tools.js';
 import type { TaskEvent } from '../task/events.js';
 import { ToolRegistry } from '../tools/registry.js';
 import { AgentError, ErrorCodes, toAgentError } from '../errors/index.js';
@@ -49,7 +54,8 @@ import { getLogger } from '../../infra/logger.js';
 import { applyNicknameToSubagentPrompt } from '../../infra/nickname.js';
 import { FORK_BOILERPLATE_TAG, buildForkSystemPrompt, isInsideFork } from './fork-agent.js';
 import { canSpawn, normalizeIsolation, type IsolationConfig } from './delegation-config.js';
-import { resolveToolsets, applyBlockedTools, isDelegateBlocked } from './toolset-resolver.js';
+import { resolveToolsets, applyBlockedTools, isDelegateBlockedFor } from './toolset-resolver.js';
+import { isWriterSubagentType } from './types.js';
 import type { Message } from '../../providers/types.js';
 
 const log = getLogger('subagent.runner');
@@ -98,6 +104,30 @@ export interface SubagentRunnerDeps {
    * 替换为 "of {nickname}"（人格一致性）。未传时读全局昵称单例。
    */
   nickname?: string;
+
+  // ─── M3-H · 可写子代理（Implement）的安全接线 ───
+
+  /**
+   * 主会话同一个审批门。**仅注入给可写类型**（Implement）：写动作在用户
+   * 点确认前不落地；只读子代理仍自动执行，不会因为多弹审批而退化。
+   */
+  approvalGate?: ToolApprovalGate;
+  /** 主会话同一个审批审计 sink（与审批门成对注入） */
+  auditSink?: ApprovalAuditSink;
+  /**
+   * 主会话同一个 CheckpointCoordinator。子代理不建自己的会话：写前快照落在
+   * `checkpointSessionId` 上，用户可在 Checkpoints 面板逐 step 回滚。
+   */
+  checkpointCoordinator?: CheckpointCoordinator;
+  /** 子代理写动作归属的会话 id（主会话 id） */
+  checkpointSessionId?: string;
+  /** 写前快照需要的消息基线（取主会话历史快照；缺省为空数组） */
+  checkpointMessages?: () => readonly Message[];
+  /**
+   * `devSeeker.subagent.writeEnabled`（默认 true）。
+   * false → 即使 subagent_type=Implement 也退化为只读（一键回退开关）。
+   */
+  writeEnabled?: boolean;
 }
 
 export interface RunSubagentOptions {
@@ -191,14 +221,25 @@ export async function runSubagent(
 
   // ── 构建 toolFilter ──
   // 硬不变量（所有路径统一）：无论 def 白名单来自内置 def / 自定义 agent / preset /
-  // toolsets，`isDelegateBlocked` 一律先过一遍 —— 子代理只做只读调研与验证，
-  // 拿不到写工具（EDIT_TOOL_NAMES）、派生工具与主会话状态工具。
-  // 此前的实现只在 `'*'` 通配分支叠加 blocked 过滤，导致内置 def（如 Debug 的
-  // search_replace）/ 自定义 agent 声明的写工具能绕过白名单直达子代理。
+  // toolsets，`isDelegateBlockedFor(type, name)` 一律先过一遍 —— 除 Implement 外，
+  // 子代理只做只读调研与验证，拿不到写工具（EDIT_TOOL_NAMES）、派生工具与主会话状态工具。
   // 白名单含 `'*'` 时表示“除 blocked 外的全量工具”（toolsets:['all'] / preset:'general'）。
+  //
+  // M3-H：可写能力 = 类型在 WRITER_SUBAGENT_TYPES 且 `subagent.writeEnabled !== false`。
+  // 两个条件任一不满足 → 写工具仍被拦（自定义 agent / toolsets:['writer'] 误用也不会生效）。
+  const writeCapable = isWriterSubagentType(def.type) && deps.writeEnabled !== false;
   const allowsWildcard = def.allowedTools.has('*');
-  const toolFilter: TaskLoopToolFilter = (tool) =>
-    !isDelegateBlocked(tool.name) && (allowsWildcard || def.allowedTools.has(tool.name));
+  const toolFilter: TaskLoopToolFilter = (tool) => {
+    if (isDelegateBlockedFor(def.type, tool.name)) return false;
+    if (!writeCapable && isEditTool(tool.name)) return false;
+    return allowsWildcard || def.allowedTools.has(tool.name);
+  };
+  if (isWriterSubagentType(def.type) && !writeCapable) {
+    log.info(
+      { subagentType: def.type },
+      'subagent is a writer type but subagent.writeEnabled=false → running read-only',
+    );
+  }
 
   // ── Fork 上下文构建 ──
   const isFork = opts.mode === 'fork';
@@ -241,6 +282,29 @@ export async function runSubagent(
   // SSE 断裂重试 + summary 取法优化
   let lastError: AgentError | null = null;
 
+  /**
+   * M3-H · 可写子代理的写前快照（与主会话同一条 checkpoint 会话）。
+   * 失败完全吐掉：checkpoint 不可用不能阻塞代码修改。
+   */
+  const snapshotSubagentWrite = (toolName: string, toolArgs: unknown): void => {
+    const coordinator = deps.checkpointCoordinator;
+    if (!coordinator || !TRACKED_WRITE_TOOLS.has(toolName)) return;
+    // turn 级聚合（同步、内部 fire-and-forget 读文件）
+    coordinator.onToolExec(toolName, toolArgs);
+    const sessionId = deps.checkpointSessionId;
+    if (!sessionId) return;
+    // step 粒度：逐 step 可 revert
+    const messages = [...(deps.checkpointMessages?.() ?? [])].filter((m) => m.role !== 'system');
+    void coordinator
+      .createStepCheckpoint({ sessionId, messages, toolName, toolArgs })
+      .catch((e: unknown) => {
+        log.warn({ err: String(e), tool: toolName }, 'subagent step checkpoint failed (ignored)');
+      });
+  };
+
+  // M5-U6 · 子代理跑过的命令（≤8 条，去重后取尾部）：回传给母代理，避免重复验证/重复排查
+  const commandsRun: string[] = [];
+
   for (let attempt = 0; attempt <= MAX_STREAM_BROKEN_RETRIES; attempt++) {
     let lastAssistantText = '';
     // 保留最后一个非空轮次的文本：若模型最后一轮只发工具调用/只出推理，
@@ -259,6 +323,16 @@ export async function runSubagent(
         toolCallCount++;
       } else if (ev.type === 'task_end') {
         endReason = ev;
+      } else if (ev.type === 'tool_exec_start' && writeCapable) {
+        // M3-H · 子代理写动作落到主会话同一 checkpoint 会话：
+        // turn 级聚合（onToolExec，同步、fire-and-forget 读快照）
+        // + step 粒度（createStepCheckpoint，供逐 step revert）。
+        snapshotSubagentWrite(ev.name, ev.args);
+      }
+      if (ev.type === 'tool_exec_start' && ev.name === 'bash') {
+        const rawArgs = ev.args as Record<string, unknown> | undefined;
+        const cmd = typeof rawArgs?.['command'] === 'string' ? (rawArgs['command'] as string) : '';
+        if (cmd && !commandsRun.includes(cmd)) commandsRun.push(cmd.slice(0, 200));
       }
       opts.onEvent?.(ev);
     };
@@ -303,7 +377,13 @@ export async function runSubagent(
       maxTurns: def.maxTurns,
       onEvent: collect,
       toolFilter,
-      // 子代理能力策略：自动执行、**不弹审批**；但工具层硬约束"不改工作区 + 不越出角色范围"
+      // M3-H · 写类子代理必须走主会话同一审批门 + 审计 sink（否则就是静默写入）。
+      // 只读子代理不注入：它们保持自动执行，行为与旧版完全一致。
+      ...(writeCapable && deps.approvalGate ? { approvalGate: deps.approvalGate } : {}),
+      ...(writeCapable && deps.auditSink ? { auditSink: deps.auditSink } : {}),
+      // 子代理能力策略：工具层硬约束"不越出角色范围"。只读类型的写动作在 toolFilter 与
+      // 工具层被拦掉（自动执行、不弹审批）；Implement 的编辑工具已放行，落地前必经 approvalGate，
+      // bash 仍保持只读（allowBashWrite=false），写代码只能走编辑工具。
       delegate: {
         role: def.type,
         allowBashWrite: false,
@@ -369,6 +449,7 @@ export async function runSubagent(
           stats,
           partial: true,
           ...(editedFiles.length > 0 ? { editedFiles } : {}),
+          ...(commandsRun.length > 0 ? { commandsRun: commandsRun.slice(-8) } : {}),
         };
       }
 
@@ -386,6 +467,7 @@ export async function runSubagent(
           summary: degraded,
           stats,
           ...(editedFiles.length > 0 ? { editedFiles } : {}),
+          ...(commandsRun.length > 0 ? { commandsRun: commandsRun.slice(-8) } : {}),
         };
       }
 
@@ -396,12 +478,19 @@ export async function runSubagent(
         summary,
         stats,
         ...(editedFiles.length > 0 ? { editedFiles } : {}),
+        ...(commandsRun.length > 0 ? { commandsRun: commandsRun.slice(-8) } : {}),
       };
     } catch (e) {
       clearTimeout(timer);
       if (opts.signal) opts.signal.removeEventListener('abort', parentAbort);
 
       const err = toAgentError(e, ErrorCodes.SUBAGENT_FAILED);
+      // M5-B2 · 失败也必须回传已落盘的改动：旧实现在此直接抛错，
+      // 主 loop 只知道“子代理失败”，不知道它已经改了文件 → 验证门盲区。
+      const salvage = loop.getEditedFiles();
+      const failure = err as AgentError & { editedFiles?: readonly string[]; commandsRun?: readonly string[] };
+      if (salvage.length > 0) failure.editedFiles = salvage;
+      if (commandsRun.length > 0) failure.commandsRun = commandsRun.slice(-8);
       lastError = err;
 
       // 只有瞬态错误才重试

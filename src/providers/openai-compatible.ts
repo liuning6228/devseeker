@@ -47,8 +47,18 @@ const DEFAULT_REASONING_TIMEOUT_MS = 600_000;
 
 /**
  * 供应商粒度的 K3 默认黑名单（可覆盖）：这些参数 OpenAI 不接受或某些厂商 400。
+ *
+ * M1-B 调整：`reasoning_effort` 已移出默认黑名单——它现在是**显式传入即放行**的
+ * 受控参数（由 `thinkingMode` / `reasoningEffort` 配置决定是否写入 body），
+ * 若仍列在黑名单里，思考档位对 qwen 类 OpenAI 兼容 Provider 永远无效。
+ * 真正需要拦的只剩 `seed_mode`（非标参数，任何厂商都可能 400）。
  */
-const DEFAULT_FORBIDDEN_KEYS = new Set(['reasoning_effort', 'seed_mode']);
+const DEFAULT_FORBIDDEN_KEYS = new Set(['seed_mode']);
+
+/** M1-B · 思考模式 */
+export type ThinkingMode = 'auto' | 'on' | 'off';
+/** M1-B · 推理强度 */
+export type ReasoningEffort = 'low' | 'medium' | 'high';
 
 export interface OpenAICompatibleConfig {
   apiKey: string;
@@ -59,6 +69,14 @@ export interface OpenAICompatibleConfig {
   reasoningTimeoutMs?: number;
   /** W15.2 · reasoning 缓存 TTL（毫秒）。默认 5 分钟。 */
   reasoningCacheTtlMs?: number;
+  /**
+   * M1-B · 思考模式（默认 `auto`）。
+   * - `auto` / `on`：注入 `thinking={type:'enabled'}`（auto 服务端不支持时靠 400 熔断自动降级）
+   * - `off`：不注入，且不会覆盖子类已有行为
+   */
+  thinkingMode?: ThinkingMode;
+  /** M1-B · 推理强度（默认 `medium`）；传 `undefined` 则不注入 `reasoning_effort` */
+  reasoningEffort?: ReasoningEffort;
 }
 
 /**
@@ -85,6 +103,15 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
   protected readonly reasoningTimeoutMs: number;
   /** W15.2 · reasoning 结果缓存 */
   protected readonly reasoningCache: ReasoningCache;
+  /** M1-B · 思考模式（auto/on/off） */
+  protected readonly thinkingMode: ThinkingMode;
+  /** M1-B · 推理强度（undefined = 不注入） */
+  protected readonly reasoningEffort?: ReasoningEffort;
+  /**
+   * M1-B · 兼容熔断：首次因 thinking / reasoning_effort 收到 400 后置位，
+   * 后续请求自动省略这两个字段（否则每个请求都要先撞一次 400 再重试）。
+   */
+  protected thinkingUnsupported = false;
 
   constructor(cfg: OpenAICompatibleConfig) {
     super();
@@ -102,6 +129,13 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
     this.timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.reasoningTimeoutMs = cfg.reasoningTimeoutMs ?? DEFAULT_REASONING_TIMEOUT_MS;
     this.reasoningCache = new ReasoningCache({ ttlMs: cfg.reasoningCacheTtlMs });
+    this.thinkingMode = cfg.thinkingMode ?? 'auto';
+    this.reasoningEffort = cfg.reasoningEffort;
+  }
+
+  /** M1-B · 是否已因 400 熔断（供日志/诊断读取） */
+  isThinkingUnsupported(): boolean {
+    return this.thinkingUnsupported;
   }
 
   /** 真实使用的 baseUrl（延迟 fallback 到子类 defaultBaseUrl） */
@@ -171,13 +205,15 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
     const timeoutMs = this.isReasoningModel(model) ? this.reasoningTimeoutMs : this.timeoutMs;
 
     const sanitized = sanitizeMessages(options.messages);
-    const body = this.buildRequestBody(sanitized, options, model);
+    let body = this.buildRequestBody(sanitized, options, model);
 
     // W15.2 · reasoning cache：仅对推理模型启用
     const cacheKey = this.isReasoningModel(model) ? this.reasoningCache.computeKey(sanitized) : undefined;
 
     let attempt = 0;
     let lastError: AgentError | null = null;
+    /** M1-B · thinking 熔断后的重试只允许一次 */
+    let thinkingDegradeRetried = false;
 
     while (true) {
       if (options.signal?.aborted) {
@@ -201,6 +237,14 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
       } catch (e) {
         const err = toAgentError(e, ErrorCodes.PROVIDER_STREAM_BROKEN);
         lastError = err;
+
+        // M1-B · 400 熔断：端点不支持 thinking / reasoning_effort → 去掉这两项重建 body 重试一次
+        if (!thinkingDegradeRetried && this.tryDegradeThinkingOnBadRequest(body, err)) {
+          thinkingDegradeRetried = true;
+          body = this.buildRequestBody(sanitized, options, model);
+          log.info({ providerId: this.id }, 'retrying request without thinking params');
+          continue;
+        }
 
         if (!err.retryable || !shouldRetry(err.code, attempt)) break;
         const retryAfterMs =
@@ -601,18 +645,94 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
       body.tools = options.tools;
       if (options.toolChoice) body.tool_choice = options.toolChoice;
     }
-    if (options.maxTokens != null) body.max_tokens = options.maxTokens;
+    if (options.maxTokens != null) {
+      // M5-A2 · 上行输出上限不能超过窗口的一半：服务端对 max_tokens > 窗口的请求直接 400，
+      // 而旧实现把配置值原样上行（配置区间上限 131072 与模型窗口无关）。
+      body.max_tokens = Math.max(1, Math.min(options.maxTokens, Math.floor(this.contextWindow * 0.5)));
+    }
     if (options.temperature != null) body.temperature = options.temperature;
     if (options.topP != null) body.top_p = options.topP;
 
     // 子类可注入 Provider 特定参数（如 DeepSeek 的 thinking / reasoning_effort）
     this.enrichRequestBody(body, model, options);
+    // M1-B · 思考档位（在子类钩子之后，保证 auto/on/off + effort 对任意子类生效；
+    // 子类已写入同名字段时以子类为准，不覆盖）
+    this.applyThinkingParams(body, options);
 
     const forbidden = this.forbiddenKeys();
     for (const k of Object.keys(body)) {
       if (forbidden.has(k)) delete body[k];
     }
     return body;
+  }
+
+  /**
+   * M1-B · 注入思考相关参数。
+   *
+   * - `thinkingMode=off` → 不注入（子类已注入的也删除）
+   * - `thinkingMode=auto|on` → `thinking={type:'enabled'}`
+   * - `reasoningEffort` 配置存在 → `reasoning_effort`
+   * - 熔断后（`thinkingUnsupported`）→ 全部跳过
+   *
+   * 单次调用可用 `options.thinking` / `options.reasoningEffort` 覆盖。
+   */
+  protected applyThinkingParams(body: Record<string, unknown>, options: CreateMessageOptions): void {
+    if (this.thinkingUnsupported) {
+      delete body.thinking;
+      delete body.reasoning_effort;
+      return;
+    }
+    const mode = options.thinking ?? this.thinkingMode;
+    if (mode === 'off') {
+      delete body.thinking;
+    } else if (body.thinking == null) {
+      body.thinking = { type: 'enabled' };
+    }
+    const effort = options.reasoningEffort ?? this.reasoningEffort;
+    if (effort && body.reasoning_effort == null) {
+      body.reasoning_effort = effort;
+    }
+  }
+
+  /**
+   * M5-B2 · 判定 400 是不是「端点不认思考参数」。
+   *
+   * 旧实现只要 400 且请求体含思考字段就永久熔断，把「max_tokens 超窗口」「上下文超长」
+   * 这类真因也误判成「不支持思考」，于是思考能力被永久关掉。
+   * 现在要求错误信息**同时**满足：
+   * - 提到 thinking / reasoning（说明相关）；
+   * - 提到不识别/不支持/无效/未知字段这类语义（说明是参数被拒）；
+   * - 且不是上下文长度类错误。
+   */
+  protected tryDegradeThinkingOnBadRequest(
+    body: Record<string, unknown>,
+    err: AgentError,
+  ): boolean {
+    if (this.thinkingUnsupported) return false;
+    if (err.code !== ErrorCodes.PROVIDER_BAD_REQUEST) return false;
+    if (!('thinking' in body) && !('reasoning_effort' in body)) return false;
+    if (!isThinkingRejection(err.message)) {
+      log.info(
+        { providerId: this.id, err: err.message.slice(0, 300) },
+        '400 is not a thinking-parameter rejection — keeping thinking enabled',
+      );
+      return false;
+    }
+    this.thinkingUnsupported = true;
+    log.warn(
+      { providerId: this.id, err: err.message.slice(0, 300) },
+      'thinking/reasoning_effort rejected by endpoint (400) — disabling for this provider instance',
+    );
+    return true;
+  }
+
+  /**
+   * M5-B2 · 复位思考熔断。
+   *
+   * 熔断是进程内的粘性状态，换模型/换端点/改配置后必须能复活，否则用户永远看不到思考输出。
+   */
+  resetThinkingSupport(): void {
+    this.thinkingUnsupported = false;
   }
 
   /**
@@ -732,6 +852,27 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 }
 
 // ─────────── 公共 helpers ───────────
+
+/** 上下文长度类错误的特征（这类 400 与「端点不认思考参数」无关） */
+const CONTEXT_LENGTH_HINT = /context|length|token(s)?\s*(limit|exceed)|too many tokens|maximum context|超出|超长/i;
+/** 参数被拒的特征（服务端不认识 / 不支持 / 字段非法） */
+const UNSUPPORTED_HINT =
+  /unsupported|not support(ed)?|unrecognize[ds]?|unknown|invalid|unexpected|extra (field|key)|not permitted|不支持|无法识别|未知|无效|非法|多余/i;
+/** 思考参数的特征 */
+const THINKING_HINT = /thinking|reasoning(_effort|_content)?/i;
+
+/**
+ * M5-B2 · 判断 400 错误信息是否表示「服务端不认思考参数」。
+ *
+ * 只有在「提到思考参数」且「明确说该参数不被支持/不认识/非法」时返回 true；
+ * 上下文超长、max_tokens 过大等真因必须返回 false —— 否则思考会被永久熔断。
+ * 纯函数，供白盒用例直接锁定。
+ */
+export function isThinkingRejection(message: string): boolean {
+  if (!message) return false;
+  if (CONTEXT_LENGTH_HINT.test(message) && !UNSUPPORTED_HINT.test(message)) return false;
+  return THINKING_HINT.test(message) && UNSUPPORTED_HINT.test(message);
+}
 
 /**
  * K2: assistant.content == null → ""

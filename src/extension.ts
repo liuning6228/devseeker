@@ -19,6 +19,7 @@
 import * as vscode from 'vscode';
 import { join } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { initLogger, getLogger, closeLogger, type LogLevel } from './infra/logger.js';
 import { migrateDeepSeekModelNames } from './providers/model-config.js';
 import {
@@ -35,6 +36,11 @@ import { openContextPanel } from './webview/panels/context-panel.js';
 import { openCostPanel } from './webview/panels/cost-panel.js';
 import { openRulesPanel } from './webview/panels/rules-panel.js';
 import { openLogsPanel } from './webview/panels/logs-panel.js';
+import {
+  METRICS_RELATIVE_PATH,
+  summarizeRunMetrics,
+  type AgentRunMetrics,
+} from './core/metrics/agent-run-metrics.js';
 import { openCheckpointsPanel, refreshCheckpointsPanel } from './webview/panels/checkpoints-panel.js';
 import { openHooksPanel } from './webview/panels/hooks-panel.js';
 import { openGitPanel } from './webview/panels/git-panel.js';
@@ -219,6 +225,73 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         log.warn({ code: err.code, msg: err.message }, 'showLogs failed');
         vscode.window.showWarningMessage(`日志面板打开失败：${err.toUserMessage()}`);
       }
+    }),
+  );
+
+  // M1-E · 注册命令：展示 Agent 运行指标（读 .devseeker/logs/metrics.jsonl 聚合成表）
+  context.subscriptions.push(
+    vscode.commands.registerCommand('devSeeker.showMetrics', async () => {
+      log.info('command: showMetrics');
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) {
+        vscode.window.showWarningMessage('DevSeeker：请先打开一个工作区。');
+        return;
+      }
+      const filePath = join(folder.uri.fsPath, METRICS_RELATIVE_PATH);
+      let raw = '';
+      try {
+        raw = await readFile(filePath, 'utf8');
+      } catch {
+        vscode.window.showInformationMessage(
+          `DevSeeker：还没有运行指标。跑一次任务后会写入 ${METRICS_RELATIVE_PATH}。`,
+        );
+        return;
+      }
+      const records: AgentRunMetrics[] = [];
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          records.push(JSON.parse(trimmed) as AgentRunMetrics);
+        } catch {
+          // 容忍手工编辑/截断的行
+        }
+      }
+      if (records.length === 0) {
+        vscode.window.showInformationMessage('DevSeeker：metrics.jsonl 中没有可解析的记录。');
+        return;
+      }
+      const s = summarizeRunMetrics(records);
+      const lines = [
+        'DevSeeker Agent Metrics',
+        `文件：${filePath}`,
+        '',
+        `运行次数      : ${s.runs}（成功 ${s.okRuns}）`,
+        `平均轮次/请求 : ${s.avgTurns}`,
+        `平均工具调用  : ${s.avgToolCalls}`,
+        `工具失败率    : ${(s.toolFailureRate * 100).toFixed(1)}%`,
+        `TTFT 均值     : ${s.avgTtftMs ?? '-'} ms`,
+        `平均 prompt   : ${s.avgPromptTokens.toLocaleString()} tokens`,
+        `缓存命中率    : ${(s.cacheHitRate * 100).toFixed(1)}%`,
+        `平均耗时      : ${(s.avgDurationMs / 1000).toFixed(1)} s`,
+        `历史峰值      : ${s.maxHistoryPeak} 条消息`,
+        // M5-O1 · 模型“原地打转”与“预取是否生效”的两个直接指标
+        `重复调用被拦  : ${s.totalRepeatBlocked} 次`,
+        `检索提示送达  : ${s.totalCodeHintsHit} 次`,
+        '',
+        '最近 10 次：',
+        ...records.slice(-10).map(
+          (r) =>
+            `  ${r.ts}  turns=${r.turns} tools=${r.toolCalls} fail=${r.toolFailures} ` +
+            `repeat=${r.repeatBlocked ?? 0} hints=${r.codeHintsHit ?? 0} ` +
+            `ttft=${r.ttftMs ?? '-'}ms prompt=${r.promptTokens} ` +
+            `${r.ok ? 'ok' : `error(${r.errorCode ?? '?'})`}`,
+        ),
+      ];
+      const channel = vscode.window.createOutputChannel('DevSeeker Metrics');
+      channel.clear();
+      channel.appendLine(lines.join('\n'));
+      channel.show(true);
     }),
   );
 

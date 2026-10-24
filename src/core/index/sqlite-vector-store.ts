@@ -24,12 +24,15 @@ import { AgentError, ErrorCodes } from '../errors/index.js';
 import { getLogger } from '../../infra/logger.js';
 
 // 在 C 层注册 cosine_distance SQL 函数（better-sqlite3 专属）
-let _cosineRegistered = false;
+// 注册是「每个连接」级别的（db.function 只对当前原生连接生效），
+// 不能用一个模块级布尔标记——否则只有首个连接拿到函数，后续新建/重连的库
+// 会静默回退到 JS 全表扫描。故用 WeakSet 按底层原生连接去重。
+const _cosineRegistered = new WeakSet<object>();
 function ensureCosineFunction(db: SqliteDatabaseLike): void {
-  if (_cosineRegistered) return;
   // 通过 duck typing 获取 better-sqlite3 底层的 Database（非 bsqlite3Db 包装层）
   const raw = (db as unknown as { db?: BSqliteDb }).db;
   if (!raw || typeof (raw as unknown as { function?: unknown }).function !== 'function') return;
+  if (_cosineRegistered.has(raw)) return;
   raw.function('cosine_distance', (vecBlob: unknown, queryBlob: unknown, dim: unknown) => {
     if (!Buffer.isBuffer(vecBlob) || !Buffer.isBuffer(queryBlob) || typeof dim !== 'number') return 0;
     // T3 · 维度防护：记录/查询任一侧长度与声明维度不符（损坏/陈旧记录）→ 返回 0 不参与召回，
@@ -47,7 +50,7 @@ function ensureCosineFunction(db: SqliteDatabaseLike): void {
     const denom = Math.sqrt(aNorm) * Math.sqrt(bNorm);
     return denom === 0 ? 0 : dot / denom;
   });
-  _cosineRegistered = true;
+  _cosineRegistered.add(raw);
 }
 
 const log = getLogger('sqlite-vector-store');
@@ -288,6 +291,9 @@ export class SqliteVectorStore {
       });
     }
     if (topK <= 0) return [];
+    // 零向量无方向、与任何记录都不相似：直接返回空（与 JS fallback 保持一致）。
+    // 若不提前拦截，C 层 cosine_distance 对 denom=0 一律返回 0，会退化为返回前 topK 条噪声。
+    if (l2norm(queryVector) === 0) return [];
 
     // 优先使用 C 层 cosine_distance 函数（better-sqlite3 专属，按页扫描不反序列化到 JS）
     if (this._trySqlSearch(queryVector, topK)) {

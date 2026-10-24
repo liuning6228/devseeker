@@ -19,11 +19,12 @@ export type RuleKind = 'always_on' | 'glob' | 'model_decision';
  * 规则来源（DESIGN §M13.3）。
  * - `global`：`~/.devseeker/rules/`（跨项目默认规则）
  * - `workspace`：`<workspaceRoot>/.devseeker/rules/`（项目级）
+ * - `agents`：`AGENTS.md`（项目根 + 就近祖先目录，对齐 Qoder 自动识别）
  * - `nested`：子目录（如 monorepo 的 package）自带的 `.devseeker/rules/`（MVP 保留字段，暂未扫描）
  *
- * 同名规则按 `nested > workspace > global` 就近覆盖。
+ * 同名规则按 `nested > workspace > agents > global` 就近覆盖。
  */
-export type RuleSource = 'global' | 'workspace' | 'nested';
+export type RuleSource = 'global' | 'workspace' | 'agents' | 'nested';
 
 export interface RuleFrontmatter {
   /** 可选：唯一名。缺省从文件名派生（去扩展名） */

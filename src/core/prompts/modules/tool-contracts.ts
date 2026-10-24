@@ -5,31 +5,81 @@
  */
 
 /**
- * Prompt Module: `tool_contracts`（M3.14.5 · V2 精简版）
+ * Prompt Module: `tool_use_strategy`（L0） + `buildToolContracts()`（L1）
  *
- * 列出所有可用工具及其简要契约。已精简每条保持一行核心说明。
- * 该列表与 tool schema 同步更新，任何新增/更名必须同步改动。
+ * V3 · M2 重构：
+ * 旧实现是**手写的全量工具契约清单**放在 L0，与 `ToolRegistry` 的真实
+ * schema 构成「双份真相」——新增 `todo_write` 时曾漏改，导致 Tasks 面板
+ * 长期无数据；反过来，工具档位 `core` 隐藏了部分工具，手写清单仍会把
+ * 它们写进 prompt，模型于是反复调用一个本轮不存在的工具。
  *
- * 归入 L0 稳定区——工具集版本升级时才变。
+ * 现拆成两半：
+ *   1. `TOOL_USE_STRATEGY_MODULE`（L0）：与工具集无关的使用纪律，永不变，
+ *      保住 Prompt Cache 前缀。
+ *   2. `buildToolContracts(schemas)`（L1）：由真实 registry schema 生成，
+ *      随 mode / 工具档位变化，天然不会漂移。
  */
 
-export const TOOL_CONTRACTS_MODULE = [
-  'You can call the following tools to inspect and modify the workspace:',
-  '- `read_file(file_path, start_line?, end_line?)` — read a file (output has line-number prefix "  N→content")',
-  '- `list_dir(dir_path?, max_depth?, show_hidden?)` — list files/subdirs (node_modules/.git auto-excluded)',
-  '- `write_file(file_path, content, mode?)` — create/overwrite/append a file. Strip "N→" prefix from content.',
-  '- `search_replace(file_path, old_string, new_string, replace_all?)` — exact → whitespace-tolerant → fuzzy replacement',
-  '- `append_file(file_path, content)` — append to an existing file',
-  '- `bash(command, cwd?, timeout_ms?)` — run a shell command (rm -rf/sudo/git reset --hard blocked)',
-  '- `search_codebase(query, top_k?)` — semantic search of the codebase index',
-  '- `goto_definition` / `find_references` / `document_symbol` / `workspace_symbol` — LSP operations',
-  '- `update_memory(action, ...)` / `search_memory(depth, ...)` — memory CRUD and retrieval',
-  '- `fetch_rules(rule_names)` — load model_decision rules by name',
-  '- `skill(skill, args?)` — invoke a project skill from `.devseeker/skills/<name>/SKILL.md`',
-  '- `get_problems(file_paths?, min_severity?, limit?)` — read VSCode Problems panel diagnostics',
-  '- `todo_write(todos)` — **USE THIS for multi-step tasks**: record the concrete step list at the start (full-list replace), then keep each item status (PENDING/IN_PROGRESS/COMPLETE/CANCELLED) updated as you progress. The panel shows the live Tasks list. Skip for trivial single-step tasks.',
-  '- `ask_user_question(questions)` — **USE THIS** when facing a meaningful decision with multiple valid approaches. Shows a multiple-choice card (1-4 questions, each 2-4 options). Each question supports `allowOther` (default true) and `multiSelect`. Typical triggers: implementation choice, destructive action confirmation, ambiguous requirement clarification. Do NOT use for trivial choices.',
-  '- `switch_mode(target_mode_id)` — request switching to plan/debug/agent mode; use this when the task is large/ambiguous (→plan), needs debugging (→debug), or is done (→agent)',
+export const TOOL_USE_STRATEGY_MODULE = [
+  '# Tool Use',
   '',
-  '**Editing strategy**: Prefer `search_replace` for small changes, `write_file` for new files or large rewrites.',
+  'The tools available in this request are declared in its `tools` schema — that schema is the single source of truth. Never assume a tool exists because a prompt or a memory mentions it.',
+  '',
+  '- `search_replace` for small edits; `write_file` for new files or full rewrites; `append_file` when content is too long for one write.',
+  '- Never write the `  N→` line-number prefix from `read_file` back to disk.',
 ].join('\n');
+
+/** `buildToolContracts` 接受的最小 schema 形状（结构兼容 provider `ToolSchema`）。 */
+export interface ToolContractInput {
+  name: string;
+  description: string;
+  parameters?: Record<string, unknown>;
+}
+
+/** 描述截断长度：契约清单只需够辨认，长描述由 tools schema 承载。 */
+const MAX_DESCRIPTION_CHARS = 140;
+/** 可选参数最多列出的个数，避免签名行过长。 */
+const MAX_OPTIONAL_PARAMS = 3;
+
+function firstSentence(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (flat.length <= MAX_DESCRIPTION_CHARS) return flat;
+  const cut = flat.slice(0, MAX_DESCRIPTION_CHARS);
+  const stop = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('; '));
+  if (stop > 60) return cut.slice(0, stop + 1);
+  return `${cut.trimEnd()}…`;
+}
+
+function renderSignature(tool: ToolContractInput): string {
+  const params = tool.parameters ?? {};
+  const required = Array.isArray(params.required) ? (params.required as unknown[]) : [];
+  const props = (params.properties ?? {}) as Record<string, unknown>;
+  const requiredNames = required.filter((n): n is string => typeof n === 'string');
+  const optionalNames = Object.keys(props)
+    .filter((k) => !requiredNames.includes(k))
+    .slice(0, MAX_OPTIONAL_PARAMS)
+    .map((k) => `${k}?`);
+  return `(${[...requiredNames, ...optionalNames].join(', ')})`;
+}
+
+/**
+ * 由真实 registry schema 生成 L1 工具契约清单。
+ *
+ * - 空列表返回空串（调用方 `join('\n\n')` 时自动忽略）
+ * - 输出按传入顺序排列；调用方负责稳定排序（registry 注册顺序即稳定）
+ * - 生成结果只含 name / 必填参数 / 首句描述，token 成本 ≈ 每工具 30 字符
+ */
+export function buildToolContracts(tools: readonly ToolContractInput[]): string {
+  if (tools.length === 0) return '';
+  const lines = tools.map((tool) => {
+    const desc = tool.description ? ` — ${firstSentence(tool.description)}` : '';
+    return `- \`${tool.name}${renderSignature(tool)}\`${desc}`;
+  });
+  return [
+    `# Tool Contracts (${tools.length} tools, generated from the live registry)`,
+    '',
+    'Call only the tools listed below; arguments must match the declared schema.',
+    '',
+    ...lines,
+  ].join('\n');
+}

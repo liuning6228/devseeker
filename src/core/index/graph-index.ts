@@ -134,6 +134,56 @@ export interface CallChainNode {
   callees: CallChainNode[];
 }
 
+/**
+ * M3-I · 把一个 callee 名展开为候选符号名（从最具体到最宽泛）。
+ *
+ * 提取器对不同语言的返回值形态不一致：
+ * - TS/JS：`extractMemberName` 已取末段（`a.b()` → `b`）
+ * - Python `attribute`：`obj.method`
+ * - Go `selector_expression`：`pkg.Func`
+ * - Rust `field_expression`：`self.foo`
+ * 而 `graph_symbols.name` 只存声明名（`method` / `Func` / `foo`），
+ * “名字不匹配”就是旧版 `resolved=0` 的根因。
+ */
+export function normalizeCalleeCandidates(raw: string): string[] {
+  const out: string[] = [];
+  const push = (s: string): void => {
+    const t = s.trim();
+    if (t.length > 0 && !out.includes(t)) out.push(t);
+  };
+  push(raw);
+  const lastDot = raw.lastIndexOf('.');
+  if (lastDot >= 0) push(raw.slice(lastDot + 1));
+  const lastColon = raw.lastIndexOf('::');
+  if (lastColon >= 0) push(raw.slice(lastColon + 2));
+  const lastHash = raw.lastIndexOf('#');
+  if (lastHash >= 0) push(raw.slice(lastHash + 1));
+  return out;
+}
+
+/** 单条未解析调用（含调用者所在文件，用于“同文件优先”） */
+interface UnresolvedCallRow {
+  rowid: number;
+  callee_name: string;
+  caller_file: string | null;
+}
+
+// 测试路径过滤谓词（GLOB 大小写敏感，与仓库小写约定一致）：
+// tests/ · test/ · 任意层级的 tests|test|__tests__ 目录 · *.test.* · *.spec.*
+// 注：GLOB 中 _ 不是通配符（与 LIKE 的区别），无需转义。
+function notTestFilePredicate(col: string): string {
+  return [
+    `${col} NOT GLOB 'tests/*'`,
+    `${col} NOT GLOB 'test/*'`,
+    `${col} NOT GLOB '*/tests/*'`,
+    `${col} NOT GLOB '*/test/*'`,
+    `${col} NOT GLOB '__tests__/*'`,
+    `${col} NOT GLOB '*/__tests__/*'`,
+    `${col} NOT GLOB '*.test.*'`,
+    `${col} NOT GLOB '*.spec.*'`,
+  ].join(' AND ');
+}
+
 /** 图索引配置 */
 export interface GraphIndexOptions {
   /** 最大符号数 */
@@ -332,35 +382,100 @@ export class GraphIndex {
   /**
    * 跨文件解析：尝试将 callee_name 解析为 callee_id
    *
-   * 在所有文件中查找同名符号，建立跨文件调用关系。
-   * 应在所有文件 updateFile 完成后调用一次。
+   * 解析策略（M3-I 重写，修正旧版 `unresolved=92, resolved=0`）：
+   * 1. 名字归一化：按点/`::`/`#` 拆分，从最具体候选逐级回退；
+   * 2. **同文件优先**：先在调用者自身文件里找，命中即连（跨模块同名方法不互污染）；
+   * 3. 全库唯一才解析：`name` 命中 ≥ 2 个不同符号时视为歧义，保持 NULL——
+   *    旧版 `LIMIT 1` 会把所有 `parse()` 之类调用全都连到同一个符号，
+   *    使 `<repo_map>` 热度榜失真；宁缺勿错。
+   *
+   * 应在所有文件 updateFile 完成后调用一次（graph-sync 已保证）。
    */
   resolveCrossFileCalls(): void {
-    // 查找所有 callee_id 为 NULL 的调用
+    // 带出 caller 所在文件：同文件优先 + 未归属调用（caller_id=0）也能降级到全库解析
     const unresolved = this.db.prepare(
-      'SELECT rowid, callee_name FROM graph_calls WHERE callee_id IS NULL',
-    ).all() as Array<{ rowid: number; callee_name: string }>;
+      `SELECT c.rowid AS rowid, c.callee_name AS callee_name, s.file_path AS caller_file
+         FROM graph_calls c
+         LEFT JOIN graph_symbols s ON s.id = c.caller_id
+        WHERE c.callee_id IS NULL`,
+    ).all() as UnresolvedCallRow[];
 
     if (unresolved.length === 0) return;
 
+    const selSameFile = this.db.prepare(
+      'SELECT id FROM graph_symbols WHERE name = ? AND file_path = ? LIMIT 2',
+    );
+    const selGlobalNonTest = this.db.prepare(
+      `SELECT id FROM graph_symbols WHERE name = ? AND ${notTestFilePredicate('file_path')} LIMIT 2`,
+    );
+    const selGlobalAny = this.db.prepare(
+      'SELECT id FROM graph_symbols WHERE name = ? LIMIT 2',
+    );
     const updateCall = this.db.prepare(
       'UPDATE graph_calls SET callee_id = ? WHERE rowid = ?',
     );
 
-    let resolved = 0;
-    for (const { rowid, callee_name } of unresolved) {
-      // 在所有文件中查找同名符号
-      const sym = this.db.prepare(
-        'SELECT id FROM graph_symbols WHERE name = ? LIMIT 1',
-      ).get(callee_name) as { id: number } | undefined;
+    // 候选名 → 符号 id（null = 歧义或不存在）。缓存避免上万条调用重复打 SQL。
+    const sameFileCache = new Map<string, number | null>();
+    const globalCache = new Map<string, number | null>();
 
-      if (sym) {
-        updateCall.run(sym.id, rowid);
+    let resolved = 0;
+    let resolvedSameFile = 0;
+    let ambiguous = 0;
+
+    for (const row of unresolved) {
+      const callerFile = row.caller_file ?? '';
+      let hit: number | undefined;
+
+      for (const candidate of normalizeCalleeCandidates(row.callee_name)) {
+        if (callerFile) {
+          const key = `${callerFile}\u0000${candidate}`;
+          let cached = sameFileCache.get(key);
+          if (cached === undefined) {
+            const rows = selSameFile.all(candidate, callerFile) as Array<{ id: number }>;
+            cached = rows.length === 1 ? rows[0]!.id : null;
+            sameFileCache.set(key, cached);
+          }
+          if (cached !== null) {
+            hit = cached;
+            resolvedSameFile++;
+            break;
+          }
+        }
+
+        let cachedGlobal = globalCache.get(candidate);
+        if (cachedGlobal === undefined) {
+          // 唯一性判定只统计**非测试**定义：测试文件里的同名 helper 不应把
+          // 真实实现变成“歧义项”（否则 repo_map 直接丢掉这个符号）。
+          const nonTestRows = selGlobalNonTest.all(candidate) as Array<{ id: number }>;
+          if (nonTestRows.length > 1) {
+            ambiguous++;
+            cachedGlobal = null;
+          } else if (nonTestRows.length === 1) {
+            cachedGlobal = nonTestRows[0]!.id;
+          } else {
+            const anyRows = selGlobalAny.all(candidate) as Array<{ id: number }>;
+            cachedGlobal = anyRows.length === 1 ? anyRows[0]!.id : null;
+            if (anyRows.length > 1) ambiguous++;
+          }
+          globalCache.set(candidate, cachedGlobal);
+        }
+        if (cachedGlobal !== null) {
+          hit = cachedGlobal;
+          break;
+        }
+      }
+
+      if (hit !== undefined) {
+        updateCall.run(hit, row.rowid);
         resolved++;
       }
     }
 
-    log.info({ unresolved: unresolved.length, resolved }, 'cross-file resolution done');
+    log.info(
+      { unresolved: unresolved.length, resolved, resolvedSameFile, ambiguous },
+      'cross-file resolution done',
+    );
   }
 
   // ─────────── 查询 ───────────
@@ -534,20 +649,7 @@ export class GraphIndex {
    */
   getHotSymbols(maxNames: number = 300): HotSymbolRow[] {
     const limit = Math.max(1, Math.min(1000, Math.floor(maxNames) || 1));
-    // 测试路径过滤（GLOB 大小写敏感，与仓库小写约定一致）：
-    // tests/* · test/* · **/tests/* · **/test/* · __tests__/* · **/__tests__/* · *.test.* · *.spec.*
-    // 注：GLOB 中 _ 不是通配符（与 LIKE 的区别），无需转义。
-    const notTest = (col: string): string =>
-      [
-        `${col} NOT GLOB 'tests/*'`,
-        `${col} NOT GLOB 'test/*'`,
-        `${col} NOT GLOB '*/tests/*'`,
-        `${col} NOT GLOB '*/test/*'`,
-        `${col} NOT GLOB '__tests__/*'`,
-        `${col} NOT GLOB '*/__tests__/*'`,
-        `${col} NOT GLOB '*.test.*'`,
-        `${col} NOT GLOB '*.spec.*'`,
-      ].join(' AND ');
+    const notTest = notTestFilePredicate;
     try {
       const rows = this.db.prepare(
         /* sql */ `

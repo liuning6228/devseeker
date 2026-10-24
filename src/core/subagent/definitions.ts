@@ -18,6 +18,10 @@
  * 写工具（EDIT_TOOL_NAMES）与主会话状态工具在 DELEGATE_BLOCKED_TOOLS 硬禁，
  * 由 runner 的 toolFilter 对所有路径（内置 def / 自定义 agent / preset / toolsets）统一拦截。
  * 因此下面任何 def 即使误列写工具也无法生效。
+ *
+ * M3-H 例外：`Implement` 是唯一可写类型。它的写工具由 runner 用
+ * `isDelegateBlockedFor(type, name)` 按类型放行，且**必须**在注入的 approvalGate
+ * + 同一 checkpoint 会话下执行；readonly 子代理的行为一字未变。
  */
 
 import type { SubagentDefinition, SubagentRegistry, SubagentType, ToolsetName, PresetName } from './types.js';
@@ -295,7 +299,55 @@ export const DEBUG_DEFINITION: SubagentDefinition = {
   isBuiltin: true,
 };
 
-const BY_TYPE: Record<'Browser' | 'Research' | 'Guide' | 'Verify' | 'Vision' | 'RequirementAnalyzer' | 'Debug', SubagentDefinition> = {
+// ─────────── M3-H：可写 Implement 子代理 ───────────
+
+/**
+ * Implement —— 唯一可写的内置子代理。
+ *
+ * 定位：主代理把一份**边界清晰、已写好方案**的改动下派，子代理在同一个
+ * 审批门 + checkpoint 会话内落地，回传 editedFiles 供主 loop 并入验证门。
+ *
+ * 硬约束（由 runner / 工具层执行，prompt 仅作说明）：
+ * - 写工具经 `isDelegateBlockedFor('Implement', name)` 放行，其余类型仍硬禁；
+ * - 仍不能派生子代理、不能弹用户交互、不能改主会话 mode；
+ * - bash 仍为 read-only 模式（allowBashWrite=false）：不做 `> file` / `rm` 这类写。
+ */
+const IMPLEMENT_PROMPT = [
+  'You are the **Implement** subagent of DevSeeker — the only subagent allowed to modify the workspace.',
+  '',
+  'Scope: execute a well-scoped edit plan handed down by the main agent. You write code; the main agent owns the overall task.',
+  '',
+  'Rules:',
+  '- Read before you write: `read_file` the exact region you are about to change; never write from memory.',
+  '- Prefer `search_replace` for surgical edits; `write_file` only for new files or full rewrites; `append_file` when one write is too large.',
+  '- Every write goes through the same approval gate and checkpoint session as the main agent — if a write is denied, do NOT retry it verbatim; report the block instead.',
+  '- Never write the `  N→` line-number prefix from `read_file` back to disk.',
+  '- Stay inside the files named in the task. Do not refactor adjacent code, do not reformat untouched lines, do not touch unrelated files.',
+  '- Do not spawn subagents, do not ask the user questions, do not change the mode or the todo list.',
+  '- Verify what you can with `get_problems` / `bash` (read-only) before finishing.',
+  '- When done, reply with ONE final message: what changed (path + line range), why, and anything you could NOT complete.',
+].join('\n');
+
+const IMPLEMENT_TOOLS = new Set<string>([
+  ...TOOLSETS.writer,
+  'workspace_symbol',
+  'document_symbol',
+  'get_repo_map',
+  'search_knowledge',
+]);
+
+export const IMPLEMENT_DEFINITION: SubagentDefinition = {
+  type: 'Implement',
+  allowedTools: IMPLEMENT_TOOLS,
+  systemPrompt: IMPLEMENT_PROMPT,
+  maxTurns: 40,
+  // 改代码 + 自验：比调研型子代理慢得多，600s 避免长任务被中途杀死
+  timeoutMs: 600_000,
+  description: 'Write-scoped executor: applies a handed-down edit plan and reports changed files.',
+  isBuiltin: true,
+};
+
+const BY_TYPE: Record<'Browser' | 'Research' | 'Guide' | 'Verify' | 'Vision' | 'RequirementAnalyzer' | 'Debug' | 'Implement', SubagentDefinition> = {
   Browser: BROWSER_DEFINITION,
   Research: RESEARCH_DEFINITION,
   Guide: GUIDE_DEFINITION,
@@ -303,6 +355,7 @@ const BY_TYPE: Record<'Browser' | 'Research' | 'Guide' | 'Verify' | 'Vision' | '
   Vision: VISION_DEFINITION,
   RequirementAnalyzer: REQUIREMENT_ANALYZER_DEFINITION,
   Debug: DEBUG_DEFINITION,
+  Implement: IMPLEMENT_DEFINITION,
 };
 
 const BUILTIN_DEFS: readonly SubagentDefinition[] = [
@@ -313,6 +366,7 @@ const BUILTIN_DEFS: readonly SubagentDefinition[] = [
   VISION_DEFINITION,
   REQUIREMENT_ANALYZER_DEFINITION,
   DEBUG_DEFINITION,
+  IMPLEMENT_DEFINITION,
 ];
 
 export function getSubagentDefinition(type: SubagentType): SubagentDefinition | undefined {

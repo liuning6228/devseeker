@@ -85,6 +85,13 @@ describe('decideGate · 零开销放行路径', () => {
     expect(d.action).toBe('allow');
     expect(d.warning).toContain('验证未通过');
   });
+
+  it('Unverified（parse-error）放行但带“无法解析”警示（M4-B3：不再把 parse-error 当通过）', () => {
+    const d = decideGate(gateInput({ state: 'Unverified' }));
+    expect(d.action).toBe('allow');
+    expect(d.reason).toBe('parse-error');
+    expect(d.warning).toContain('无法解析');
+  });
 });
 
 describe('decideGate · 预算安全阀', () => {
@@ -460,6 +467,7 @@ describe('normalizeVerificationConfig / 类型守卫', () => {
 
   it('状态与档位守卫', () => {
     expect(isVerificationState('Exceeded')).toBe(true);
+    expect(isVerificationState('Unverified')).toBe(true);
     expect(isVerificationState('Done')).toBe(false);
     expect(isGateMode('hard')).toBe(true);
     expect(isGateMode(1)).toBe(false);

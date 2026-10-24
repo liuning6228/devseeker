@@ -340,3 +340,24 @@ describe('MessageHistory · appendReminder', () => {
     expect(parts[parts.length - 1].text).toContain('REMIND');
   });
 });
+
+describe('TaskLoop · M4-A3 模糊度澄清提醒（D1 闭环）', () => {
+  it('首轮模糊输入 → 注入澄清提醒；后续轮不重复追加', async () => {
+    const provider = new ScriptedProvider();
+    provider.push(toolCallScript('echo', 'call_1', '{"text":"x"}')); // turn 1：工具调用
+    provider.push(finalScript('done')); // turn 2：最终回答
+
+    const registry = new ToolRegistry();
+    registry.register(new TimeAdvancingTool(() => { /* 本用例不依赖时钟 */ }));
+
+    const loop = new TaskLoop({ provider, toolRegistry: registry, systemPrompt: 'x' });
+    // 'improve the code' 同时命中缺范围/缺约束/缺上下文/模糊目标 → score > 0.6
+    await loop.send('improve the code');
+
+    // turn 1：澄清提醒进入上下文
+    expect(JSON.stringify(provider.calls[0].messages)).toContain('The request looks ambiguous');
+    // turn 2：仍在历史中，但只出现一次（未重复追加）——注入后已清空 pendingAmbiguityQuestions
+    const secondReq = JSON.stringify(provider.calls[1].messages);
+    expect(secondReq.match(/The request looks ambiguous/g)?.length ?? 0).toBe(1);
+  });
+});

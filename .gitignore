@@ -17,6 +17,8 @@ Thumbs.db
 
 # Local test fixtures
 tmp/
+.tmp-vitest/
+.tmp-*
 coverage/
 test-onnx.js
 test-transformers.js

@@ -62,7 +62,7 @@ const parameters = {
       type: 'string',
       minLength: 1,
       description:
-        'Which subagent to spawn. Built-in (case-insensitive): Browser (pure web), Research (codebase + web), Guide (how to configure DevSeeker), Verify (run tests / type-check / build), Vision (image understanding), Debug (systematic bug diagnosis). Also accepts any custom agent name defined under `.devseeker/agents/<name>/AGENT.md`. Subagents are read-only investigators/verifiers — they never modify the workspace; do all edits in the main agent.',
+        'Which subagent to spawn. Built-in (case-insensitive): Browser (pure web), Research (codebase + web), Guide (how to configure DevSeeker), Verify (run tests / type-check / build), Vision (image understanding), Debug (systematic bug diagnosis), Implement (WRITE-scoped executor that applies an edit plan you hand down). Also accepts any custom agent name defined under `.devseeker/agents/<name>/AGENT.md`. Except Implement, subagents are read-only investigators/verifiers — they never modify the workspace.',
     },
     description: {
       type: 'string',
@@ -111,12 +111,12 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
   readonly name = 'Agent';
   readonly description =
     'Spawn a specialized subagent to handle a focused sub-task autonomously. '
-    + 'Built-in agents (case-insensitive): Browser (pure web) / Research (codebase + web) / Guide (how to configure DevSeeker) / Verify (run tests / build / type-check) / Vision (image understanding) / Debug (root-cause a bug). '
+    + 'Built-in agents (case-insensitive): Browser (pure web) / Research (codebase + web) / Guide (how to configure DevSeeker) / Verify (run tests / build / type-check) / Vision (image understanding) / Debug (root-cause a bug) / Implement (WRITE-scoped executor). '
     + 'Custom agents live under `.devseeker/agents/<name>/AGENT.md`. '
     + 'RESULT CONTRACT: only the subagent\'s final summary returns to you — its internal steps are NOT part of this conversation, so relay the key findings to the user yourself. '
     + 'BUDGET: each subagent has a limited turn budget (Research 40 / Browser 15 / Debug 20 turns). For large investigations, split into 2-3 focused subagents (one subsystem each) instead of one broad task — over-budget subagents return partial results marked partial="true" (relay what they covered and dispatch follow-ups for the rest). '
     + 'DISPATCH POLICY: give each subagent a self-contained prompt; issue independent Agent calls in the SAME turn (they run in parallel) instead of sequentially; never re-do work you delegated. Dispatch Debug only when the user explicitly asks for debugging / root-cause analysis. '
-    + 'Subagents are READ-ONLY investigators/verifiers and never modify the workspace — do NOT use for tasks that need direct code modification (edits stay in the main agent, which owns approval / checkpoint / verification).';
+    + 'Subagents are READ-ONLY investigators/verifiers and never modify the workspace — do NOT use for tasks that need direct code modification, EXCEPT `Implement`: it may edit files, and every one of its writes goes through the same approval gate + checkpoint session as you, so you own the final verification.';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'network';
   readonly executionTimeoutMs = 600_000;
@@ -359,7 +359,10 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
       const code = e instanceof Error && 'code' in e && typeof (e as { code?: unknown }).code === 'string'
         ? (e as { code: string }).code
         : ErrorCodes.SUBAGENT_FAILED;
-      return { ok: false, content: `Error: 子代理 ${agentType} 执行失败 - ${msg}`, errorCode: code };
+      // M5-B2 · 失败也带上“已经落盘的改动 + 跑过的命令”（由 runner 挂到 error 上传回来）
+      const salvage = (e as { editedFiles?: readonly string[] }).editedFiles;
+      const cmds = (e as { commandsRun?: readonly string[] }).commandsRun;
+      return buildSubagentFailureResult(agentType, msg, code, salvage, cmds);
     }
   }
 }
@@ -383,16 +386,25 @@ function formatBackgroundResultNote(ev: Extract<TaskEvent, { type: 'subagent_com
 }
 
 function formatSubagentResult(agentType: string, description: string, result: import('../subagent/types.js').SubagentResult): ToolResult {
+  const edited = result.editedFiles ?? [];
+  const commands = result.commandsRun ?? [];
   const content = [
     `<subagent_result type="${escapeAttr(agentType)}" description="${escapeAttr(description)}"${result.partial ? ' partial="true"' : ''}>`,
     result.summary,
     result.stats ? `\n[stats: ${result.stats.toolCalls} tool calls]` : '',
+    // M3-H · 可写子代理（Implement）的改动清单：主 Agent 需要据此复核与收尾验证
+    edited.length > 0 ? `\n[edited files: ${edited.join(', ')}]` : '',
+    // M5-U6 · 命令清单：已跑过的验证/构建不必重跑
+    commands.length > 0 ? `\n[commands: ${commands.join(' | ')}]` : '',
     `</subagent_result>`,
     '',
+    edited.length > 0
+      ? '（该子代理已修改上述文件，每个写入都经过你的审批门与同一 checkpoint 会话。请复核改动并自行完成收尾验证。）'
+      : '',
     result.partial
       ? '（以上是子代理达到轮次上限后回报的**部分成果**（partial="true"）——任务未全部完成。你可以直接利用已有部分，或把剩余工作拆分为更小的子任务后重新派发。）'
       : '（以上是子代理回报的最终摘要，请基于此继续主任务。）',
-  ].join('\n');
+  ].filter((s) => s !== '').join('\n');
   return {
     ok: true,
     content,
@@ -405,6 +417,46 @@ function formatSubagentResult(agentType: string, description: string, result: im
       ...(result.editedFiles && result.editedFiles.length > 0
         ? { editedFiles: [...result.editedFiles] }
         : {}),
+    },
+  };
+}
+
+/**
+ * M5-B2 · 子代理失败的统一结果。
+ *
+ * 关键：把“它已经落了盘的文件”一并交回主 Agent。旧实现只回一句“执行失败”，
+ * 主 loop 既不知道文件已改（验证门盲区），也不知道子代理停在哪一步。
+ */
+export function buildSubagentFailureResult(
+  agentType: string,
+  message: string,
+  errorCode: string,
+  editedFiles?: readonly string[],
+  commandsRun?: readonly string[],
+): ToolResult {
+  const edited = [...(editedFiles ?? [])];
+  const commands = [...(commandsRun ?? [])];
+  const content = [
+    `<subagent_result type="${escapeAttr(agentType)}" failed="true"${edited.length > 0 ? ' has_edits="true"' : ''}>`,
+    `Error: 子代理 ${agentType} 执行失败 - ${message}`,
+    edited.length > 0 ? `\n[edited files: ${edited.join(', ')}]` : '',
+    commands.length > 0 ? `\n[commands: ${commands.join(' | ')}]` : '',
+    `</subagent_result>`,
+    '',
+    edited.length > 0
+      ? '（⚠️ 该子代理已修改上述文件后才失败/中断——这些改动已经落盘，你必须复核并完成收尾验证，不要当作“什么都没发生”。）'
+      : '',
+    '（子代理未完成。可直接接手剩余工作，或拆分成更小的子任务后重派。）',
+  ].filter((s) => s !== '').join('\n');
+  return {
+    ok: false,
+    content,
+    errorCode,
+    display: {
+      subagentType: agentType,
+      failed: true,
+      ...(edited.length > 0 ? { editedFiles: edited } : {}),
+      ...(commands.length > 0 ? { commandsRun: commands } : {}),
     },
   };
 }

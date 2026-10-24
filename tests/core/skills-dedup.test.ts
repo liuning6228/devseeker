@@ -17,8 +17,8 @@ import {
 import { SkillTool } from '../../src/core/tools/skill.js';
 import { SkillLoader } from '../../src/core/skills/loader.js';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { makeTempDir } from '../helpers/tmp.js';
 
 // ─────────── SkillDedupTracker ───────────
 
@@ -91,7 +91,7 @@ describe('SkillDedupTracker', () => {
 // ─────────── SkillTool × dedup integration ───────────
 
 async function makeTempSkill(name: string, body = 'Body') {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), `skills-dedup-${name}-`));
+  const dir = await makeTempDir(`skills-dedup-${name}-`);
   const skillDir = path.join(dir, name);
   await fs.mkdir(skillDir);
   await fs.writeFile(

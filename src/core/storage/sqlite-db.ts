@@ -455,17 +455,22 @@ export async function openSqliteDatabase(opts: OpenSqliteOptions): Promise<Sqlit
 
 async function defaultFactory(filePath: string): Promise<SqliteDatabaseLike> {
   // 1) 优先加载 better-sqlite3（原生 C 模块）
+  let nativeDb: BSqliteDb | undefined;
   try {
     ensureDirExists(path.dirname(filePath));
-    const db = new BetterSqlite3(filePath);
+    nativeDb = new BetterSqlite3(filePath);
     // 启用 WAL 模式：并发读不阻塞写，且数据实时落盘
-    db.pragma('journal_mode = WAL');
-    db.pragma('foreign_keys = ON');
+    nativeDb.pragma('journal_mode = WAL');
+    nativeDb.pragma('foreign_keys = ON');
     log.info({ path: filePath }, 'SQLite database opened (better-sqlite3)');
-    return new BSqlite3Db(db, filePath);
+    return new BSqlite3Db(nativeDb, filePath);
   } catch (err) {
+    // 打开成功但后续 pragma 失败（如损坏库 SQLITE_NOTADB）时，必须先关闭已持有的原生句柄，
+    // 否则残留句柄会锁住磁盘文件，导致向下回退到 sql.js 后的 quarantine rename
+    // 在 Windows 报 EPERM/EBUSY（损坏自愈链路失效）。
+    try { nativeDb?.close(); } catch { /* ignore */ }
     // 预期降级路径（VSIX 未携带原生绑定）：用 debug 级避免每次激活刷 1KB 的 bindings 查找列表
-    log.debug({ err: String(err) }, 'better-sqlite3 not available, falling back to sql.js');
+    log.debug({ err: String(err) }, 'better-sqlite3 unavailable or open failed, falling back to sql.js');
   }
 
   // 2) better-sqlite3 不可用 → fallback 到 sql.js（WASM）

@@ -39,6 +39,12 @@ export interface L3AttachmentsInput {
    */
   vlmOcrPolicy?: string;
   /**
+   * M5-U3 · `<task_plan>` 预格式块（计划常驻）。
+   * 由调用方用 `buildTaskPlanBlock(todos)` 生成；空计划为空字符串。
+   * 位置靠前：计划是行为约束，优先级高于文件与 git 噪声。
+   */
+  taskPlan?: string;
+  /**
    * B-P1-13 · M10.1 框架自动注入 4 块（current_open_file / open_tabs /
    * workspace_tree / git_status / git_diff_staged）。由调用方用
    * `buildFrameworkContext()` 预生成后传入。注入顺序紧随 environment 之后。
@@ -90,6 +96,11 @@ export function buildL3Attachments(input: L3AttachmentsInput = {}): string {
   // W13.3 · VLM OCR Policy 注入（紧随 ecosystem，条件启用的领域策略）
   if (input.vlmOcrPolicy && input.vlmOcrPolicy.length > 0) {
     parts.push(input.vlmOcrPolicy);
+  }
+
+  // M5-U3 · 计划常驻：放在文件/ git 噪声之前，保证长任务不漂目标
+  if (input.taskPlan && input.taskPlan.length > 0) {
+    parts.push(input.taskPlan);
   }
 
   // B-P1-13 · M10.1 框架自动注入 4 块（紧随 environment）

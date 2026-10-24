@@ -329,7 +329,9 @@ export class MemoryStore {
       } finally {
         fsSync.closeSync(fd);
       }
-      fsSync.renameSync(tmpFile, file);
+      // Windows 下目标文件可能被短暂占用（刚关闭的句柄/杀软扫描），rename 会瞬时
+      // 报 EPERM/EBUSY；做有限退避重试，避免一次抖动就抛“记忆持久化失败”。
+      await renameWithRetry(tmpFile, file);
     } catch (e) {
       throw new AgentError({
         code: ErrorCodes.MEMORY_STORE_CORRUPTED,
@@ -341,6 +343,24 @@ export class MemoryStore {
 }
 
 // ─────────── helpers ───────────
+
+/** Windows 下 rename 可能因目标被瞬时占用报 EPERM/EBUSY：有限退避重试 */
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  const delaysMs = [10, 30, 80, 150];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fsSync.renameSync(from, to);
+      return;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if ((code === 'EPERM' || code === 'EBUSY') && attempt < delaysMs.length) {
+        await new Promise((r) => setTimeout(r, delaysMs[attempt]));
+        continue;
+      }
+      throw e;
+    }
+  }
+}
 
 async function readJsonl(file: string): Promise<MemoryRecord[]> {
   let content: string;

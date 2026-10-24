@@ -587,3 +587,158 @@ npm test
 - [x] **Step 20**: 预览功能增强（2 天）
 - [x] **Step 21**: 设置面板增强（3-5 天）
 - [x] **Step 22**: 记忆管理面板（3-5 天）
+
+---
+
+## 九、Harness 能力与效率优化（M1–M4）
+
+> 本节记录与 UI 优化并行的 **Agent Harness 侧**改造。出发点：同样使用 `deepseek-v4.1-flash`，DevSeeker 的理解力 / 效率仍不如 Qoder。
+> 全部改动均为代码级、可白盒验证；每项缺陷都先由源码证据坐实，再修复并由单测守住。
+
+### 9.1 里程碑总览
+
+| 里程碑 | 主题 | 状态 |
+|---|---|---|
+| M1 | 采样 / 思考档位 / 上下文分级压缩 / 工具输出截断 / 运行埋点 | ✅ 完成 |
+| M2 | 提示词模块化（四层 L0–L3）+ 工具契约由 registry 生成 + 工具档位 `core\|full` | ✅ 完成 |
+| M3 | 子代理可写并行 + 图索引修复 + Webview 事件节流 | ✅ 完成 |
+| M4 | 理解力短板修复（D1–D8 缺陷闭环） | ✅ 完成 |
+
+### 9.2 M4 缺陷 → 修复对照
+
+| 缺陷 | 现象（源码证据） | 修复 | 白盒测试 |
+|---|---|---|---|
+| **D1** 模糊度检测孤岛 | `loop.ts` 首轮 `score>0.6` 只 `emit('ambiguity_detected')`，结果既不进上下文也不进 UI | `ReminderInjector` 增 `ambiguityQuestions` + `RULE_AMBIGUITY_CLARIFY`(75)，`loop.ts` 首轮注入并清空 | `reminder-injector` / `task-loop-reminder` |
+| **D2** 无 AGENTS.md 发现 | `rules/loader.ts` 只扫 global / workspace，`AGENTS.md` 仅在子代理可读范围出现 | `RuleSource='agents'`，`SOURCE_RANK: nested3 > workspace2 > agents1 > global0`，新增根 `AGENTS.md` 与 `getAgentsMdForFile()` | `rules-agents-md` |
+| **D3** 记忆工具名漂移 | `memory-guidance.ts` 写不存在的 `memory_search` / `memory`，core 档位被过滤后必然失败 | 统一为 `search_memory` / `update_memory`，与 `memory-policy.ts`、`CORE_TOOLS` 一致 | `memory-guidance` |
+| **D4** 检索只用当前轮文本 | `panel.ts` 记忆树 / prefetch / fusion / 知识库全用 `userQuery`，跟进轮退化为噪声 | 新增 `buildRetrievalQuery()`（近 ≤3 条 user 文本、每条 ≤300 字符、去重），`retrievalQuery` 驱动全部检索取用点 | `retrieval-query` |
+| **D5** 融合检索无 rerank | `fusion-searcher.ts` RRF(k=60) 后直接 `slice(0,topK)` | 增 `rerank`（默认 `true`），RRF 后过 `keywordRerank(query, fused, { topK })` | `fusion-searcher` |
+| **D6** 两套 token 估算打架 | 压缩把不上行的 `reasoningContent` 计入；`length/4` 非 CJK 感知，安全帽低估中文约 2× | 新增 `token-estimate.ts` 单账本；`estimateTokens` 排除 `reasoningContent`；安全帽与 `countTokens` 统一 CJK 口径 | `token-estimate` / `context-manager` |
+| **D7** parse-error 误判 `Passed` | soft 路径 parse-error → `Passed`，hard 路径 → `Exceeded`，两者语义冲突 | `VerificationState` 增 `'Unverified'`，`gate.ts` 放行 + `parse-error` 警示，原生输出尾部（≤1500 字符）回注供模型判断 | `verification-gate` / `task-loop-verify` |
+| **D8** `<repo_map>` 懒触发易零注入 | 图预热晚于 `buildSystemPrompt`，首轮 `search-discipline` 的 read `<repo_map>` 常落空 | 新增 `createOnce()` 幂等守卫，`panel.ts` 在 `activate()` 阶段预热图索引，懒触发保留 | `once` |
+
+### 9.3 验证门禁（M4-C）
+
+```bash
+npx tsc --noEmit -p tsconfig.json   # 0 error
+npm run lint                        # 0 error
+npx vitest run                      # 2873 passed / 8 skipped
+```
+
+- `vitest.config.ts` 改用 `pool: 'forks'`：`better-sqlite3` 为原生模块，`worker_threads` 池在退出时触发 `0xC0000005` 段错误。
+- 配套修掉 4 处 latent infra 缺陷：损坏库句柄泄露（quarantine `EPERM`）、`cosine_distance` 仅首连接注册、零向量噪声、记忆持久化 `rename` 竞态。
+
+### 9.4 明确不做
+
+- 不改 UI 视觉与交互流；不放宽审批 / 沙箱；不引入外部 rerank 模型（沿用本地 `keywordRerank`）；不做跨机记忆同步。
+
+### 9.5 计划外补充加固（T1–T2）
+
+M4 验证阶段暴露的两个“只在 Windows + 高并发下才现形”的环境缺陷，作为独立项处理：
+
+| 项 | 症状 | 根因 | 修复 |
+| --- | --- | --- | --- |
+| **T1** 后台命令残留孤儿进程 | 全量用例跑完，`.tmp-vitest` 下多个 `node.exe` 僵尸重启，ppid 已死、锁住 cwd | 包装 shell 使目标进程成为**孙子进程**；旧实现 `taskkill /F /T` 后又排 2s **裸 PID 重试**（死代码，且有 PID 复用误杀风险）；测试用**固定 sleep** 后 kill，正好撞上 shell `CreateProcess` 窗口 | 新增 `src/core/tools/process-kill.ts` 统一整树终止；`terminal-pool` / `vscode-terminal` 共用并删裸 PID 重试；`TerminalPool` 注册 `process.exit` 兜底；测试改为轮询到 `ready` 再 kill |
+| **T2** 测试临时目录堆积 | 每跑一次全量新增约 90 个空壳目录（`graph-test-*` 38 / `sst-*` 28 / `svt-*` 19 …） | 6 处 `mkdtemp` 未清理或重试不足，各文件各写一套 `afterAll` | 新增 `tests/helpers/tmp.ts`（`makeTempDir`），模块加载时注册 `afterAll` + 10×200ms 退避重试；六处调用点改用 |
+
+- 白盒验证：`terminal-pool.test.ts` 新增「整树终止（心跳文件停止增长）」与「exit 兜底钩子注册/摘除」用例。
+- 实测指标：全量连跑 3 轮 → 孤儿进程 `0`、`dualmind-*` 临时目录 `0`；历史残留（6 个孤儿 + 183 个空壳目录）已回收。
+
+---
+
+## 十、Harness 一致性与理解力优化（M5）
+
+> 方案全文见 `docs/plans/m5-harness-comprehension.md`。
+> 出发点：M4 收尾后的全链路审计发现两类问题。（1）**一致性**：M2 引入的工具档位与提示词、上下文预算、provider 配置审批“说一套做一套”，不会让测试变红，但会稳定浪费轮次或让能力永久失效；（2）**理解力**：检索与提示的信息密度不足——中文查询的 rerank 实际不生效、命中后不会二跳、计划不常驻上下文、工具结果只能硬截断。
+
+### 10.1 里程碑总览
+
+| 里程碑 | 主题 | 关键交付 |
+| --- | --- | --- |
+| **M5-0** | 一致性与预算 | `CORE_TOOLS` 补齐提示词提及的工具；`resolveOutputReserve()` + `inputBudget` 下限 + 上行 `max_tokens` 夹取 |
+| **M5-1** | 正确性 | 失败子代理的改动进入验证门；thinking 熔断精确化 + 可复位；编辑工具 per-path 串行锁 + 跨 owner 写入冲突 |
+| **M5-2** | 理解力 | 中文/符号感知 rerank；检索二跳；`<task_plan>` 常驻；结果语义压缩；重复调用防护；子代理命令清单 |
+| **M5-3** | 观测与回归 | 埋点补 `repeatBlocked` / `codeHintsHit`；节流器 dispose；parse-error 送达；死接线清理；并发语义统一 |
+
+### 10.2 缺陷 → 修复对照
+
+| 编号 | 缺陷 | 根因 | 修复 | 白盒用例 |
+| --- | --- | --- | --- | --- |
+| **A1** | core 档位把提示词教过的工具全部过滤 | `CORE_TOOLS` 仅 17 项，而 L0/L2 仍教 `search_web` / `fetch_rules` / `trace_error` | ①补进 `CORE_TOOLS`；②新增提示词×档位一致性测试防漂移 | `prompt-tool-consistency` |
+| **A2** | 小窗口下压缩恒不触发 | `outputReserve = maxTokens`（16384）且与 `contextWindow` 无关 → `inputBudget` 可负 | `resolveOutputReserve()` 按窗口夹取；`inputBudget` 下限 1；上行 `max_tokens` 同步夹取 | `output-reserve` |
+| **B1** | 失败子代理的改动对验证门隐身 | `delegateUsed` 只在 `ok` 时置位 | 只要执行过就置位；失败也回传 `editedFiles` | `delegate-visibility` |
+| **B2** | thinking 熔断过宽且不可恢复 | 任意 400 + 请求体含思考字段即永久熔断 | `isThinkingRejection()` 只在错误指向参数时熔断；`resetThinkingSupport()` | `thinking-degrade` |
+| **B3** | 并行写同文件静默覆盖 | `write_file` 整文件覆盖，写入后刷新 mtime 守卫 | per-path 串行锁 + `FileStateCache.owner` 跨 owner 冲突 | `path-lock` |
+| **C1–C6** | 节流器不销毁 / parse-error 未送达 / 六类 provider 静默无效 / 死接线 / 并发上限不一致 / 恒真断言 | 见方案文档 | 逐项修复 | 同上 |
+
+### 10.3 理解力方向（对标 Qoder）
+
+| 编号 | 方向 | 落地 |
+| --- | --- | --- |
+| **U1** | 中文查询理解 | `extractKeywords` 支持 CJK bigram + 标识符拆分 + IDF；中文查询的 rerank 从“实际关闭”变为生效 |
+| **U2** | 检索二跳 | `hit-expansion.ts`：直接命中后按图索引展开 callers/callees/同文件 import，分区注入 `<code_hints>` |
+| **U3** | 计划常驻 | `task-plan.ts` → L3 `<task_plan>`，每 `send` 由 todos 生成（已完成/当前/下一步） |
+| **U4** | 结果语义压缩 | `summarizeToolOutput`：bash/test 抽失败块、grep 命中聚类，不再只看头尾 |
+| **U5** | 失败机械防护 | 同 `tool+args` 上次失败 → 第 2 次直接拒绝并给换角度提示 |
+| **U6** | 子代理结果结构化 | 结果附 `[commands]` + 失败也带 `[edited files]` |
+| **U7** | 步骤级完成判据 | 收尾时未完成 todo 附提示（不硬拦） |
+
+### 10.4 验证门禁
+
+```bash
+npx tsc --noEmit -p tsconfig.json   # 0 error
+npm run lint                        # 0 error
+npx vitest run                      # 全绿（含新增白盒用例）
+```
+
+### 10.5 明确不做
+
+- 不引入外部 rerank 模型 / 跨机记忆同步 / 云端索引（保持本地零网络）。
+- 不放宽审批门与沙箱；不改 UI 视觉与交互流。
+- “验证通过后自动沉淀经验记忆”需 LLM 抽取，噪声风险高，留待单独评估。
+
+### 10.6 完成情况（2026-10-24 收尾）
+
+方案全文：`docs/plans/m5-harness-comprehension.md`。以下勾选项均有对应白盒用例，且三闸全绿。
+
+#### M5-0 一致性与预算
+
+- [x] A1 `CORE_TOOLS` 补齐提示词提过的工具（`search_web` / `fetch_content` / `fetch_rules` / `trace_error` 等）→ `tests/core/prompt-tool-consistency.test.ts`
+- [x] A2 `resolveOutputReserve()` 按窗口夹取 + `inputBudget` 下限 + 上行 `max_tokens` 夹取 → `tests/core/output-reserve.test.ts`
+
+#### M5-1 正确性
+
+- [x] B1 失败子代理的改动进入验证门 / 结果附 `[edited files]`+`[commands]` → `tests/core/delegate-visibility.test.ts`（含端到端：失败委派 + soft 门 → history 出现 `[Verification Gate]`）
+- [x] B2 `isThinkingRejection()` 只在错误指向参数时熔断 + `resetThinkingSupport()` 可复位 → `tests/core/thinking-degrade.test.ts`
+- [x] B3 编辑工具 per-path 串行锁 + `FileStateCache.owner` 跨 owner 冲突（`TOOL_PATCH_CONFLICT`）→ `tests/core/path-lock.test.ts`
+
+#### M5-2 理解力
+
+- [x] U1 `extractKeywords` 支持 CJK bigram + 标识符拆分 + IDF 加权（中文查询 rerank 从“实际关闭”变为生效）→ `tests/core/reranker.test.ts`（中文长句 bigram / 中文加成严格区分度 / IDF 降权）
+- [x] U2 检索二跳 `hit-expansion.ts`（callers / callees / 上下游模块）→ `tests/core/hit-expansion.test.ts`
+- [x] U3 `<task_plan>` 常驻（完成/当前/下一步 + 折叠）→ `tests/core/task-plan.test.ts`
+- [x] U4 `summarizeToolOutput` 语义压缩（失败块前置 / grep 命中聚类）→ `tests/core/output-limits.test.ts`
+- [x] U5 同参失败重试机械防护（每指纹最多拦 1 次，命令类/编辑类放行）→ `tests/core/repeat-guard.test.ts`
+- [x] U6 子代理结果结构化（见 B1 用例）
+- [x] U7 收尾未完成 todo 提示（`buildPendingTodoNotice`，不硬拦）→ `tests/core/task-plan.test.ts` 的 `countOpenTodos` 口径
+
+#### M5-3 观测与回归
+
+- [x] O1 运行指标补 `repeatBlocked` / `codeHintsHit`，写入 `.devseeker/logs/metrics.jsonl`，`devSeeker.showMetrics` 展示；旧记录聚合向后兼容 → `tests/core/run-metrics.test.ts`
+- [x] C6 修恒真断言：`prompt-modules-count.test.ts` 从 `new Set(L0_MODULES).size === 13`（数组字面量恒真）改为“每块都在最终 L0 中出现且仅一次 + 缺一即变 + 两两互不为子串”
+- [x] C1–C5 见方案文档逐项修复
+
+#### 实测门禁（本次收尾）
+
+| 闸 | 命令 | 结果 |
+| --- | --- | --- |
+| 类型 | `npx tsc --noEmit -p tsconfig.json` | **0 error**（EXIT=0） |
+| 风格 | `npm run lint` | **0 error**（126 条既有 warning，未新增 error） |
+| 测试 | `npx vitest run` | **2978 passed / 8 skipped**（205 文件通过，1 跳过） |
+
+新增白盒用例 9 个文件：`prompt-tool-consistency`(6) / `output-reserve`(12) / `thinking-degrade`(11) / `path-lock`(10) / `delegate-visibility`(5) / `hit-expansion`(14) / `task-plan`(9) / `output-limits`(11) / `repeat-guard`(15) / `run-metrics`(7)；另有 `reranker`(+5) 与 `prompt-modules-count`(C6 改写) 的扩充。
+
+修复过程中额外修掉的隐性缺陷（测试暴露）：
+
+- `output-limits` 的失败行识别把 `0 failed` 当成失败信号；`npm ERR!` 不被识别 → 已收窄计数分支并加 `ZERO_COUNT_RE` 预处理。
+- `resolveEffectiveEmbedProvider` 返回体缺 `promotedByApiKey`（调用方无法区分“用户选了云端”与“框架替他改成云端”）→ 三处分支统一返回布尔值。

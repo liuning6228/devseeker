@@ -39,6 +39,10 @@ export interface ReminderContext {
   attemptedWriteToolName?: string;
   /** 本轮序号（自 1 起），便于规则做频控 —— 当前内置规则未用。 */
   turnIndex?: number;
+  /**
+   * M4-A3 · F1 模糊度检测产出的待澄清问题（首轮检出后注入，促使模型先澄清再动手）。
+   */
+  ambiguityQuestions?: readonly string[];
 }
 
 /**
@@ -146,6 +150,21 @@ export const RULE_IDENTITY_PROTECTION: IReminderRule = {
   },
 };
 
+/** 规则 7：F1 检出需求模糊 → 提醒模型先澄清再动手（M4-A3 · D1 闭环）。 */
+export const RULE_AMBIGUITY_CLARIFY: IReminderRule = {
+  id: 'ambiguity_clarify',
+  priority: 75,
+  build: (ctx) => {
+    const qs = (ctx.ambiguityQuestions ?? []).map((q) => q.trim()).filter(Boolean);
+    if (qs.length === 0) return null;
+    const listed = qs.map((q, i) => `${i + 1}. ${q}`).join('\n');
+    return [
+      'The request looks ambiguous. Before making changes, confirm scope with the user (use `ask_user_question`) covering:',
+      listed,
+    ].join('\n');
+  },
+};
+
 /** 内置规则集合（按定义顺序；实际触发顺序由 priority 决定）。 */
 export const BUILTIN_REMINDER_RULES: readonly IReminderRule[] = [
   RULE_LANGUAGE_CONSISTENCY,
@@ -154,6 +173,7 @@ export const BUILTIN_REMINDER_RULES: readonly IReminderRule[] = [
   RULE_SKILL_ALREADY_LOADED,
   RULE_PLAN_MODE_WRITE_BLOCK,
   RULE_IDENTITY_PROTECTION,
+  RULE_AMBIGUITY_CLARIFY,
 ];
 
 export interface ReminderInjectorOptions {

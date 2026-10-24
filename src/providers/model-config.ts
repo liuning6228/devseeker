@@ -486,6 +486,14 @@ export interface ModelLevelConfig {
    * 适用于自定义模型或不同规格的 API 端点。
    */
   contextWindow?: number;
+  /**
+   * M1-B · 思考档位（默认 `auto`）。
+   * - `auto` / `on`：请求体注入 `thinking={type:'enabled'}`（端点不支持时自动熔断降级）
+   * - `off`：不注入，完全不启用思考，用于“一键回退”
+   */
+  thinking?: 'auto' | 'on' | 'off';
+  /** M1-B · 推理强度（`reasoning_effort`，默认 `medium`） */
+  reasoningEffort?: 'low' | 'medium' | 'high';
 }
 
 // ─────────── 双轨模型配置 ───────────

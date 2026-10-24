@@ -46,7 +46,7 @@ const parameters = {
 export class MemoryTool implements ITool<MemoryArgs, ToolResult> {
   readonly name = 'memory';
   readonly description =
-    'Manage memory entries (add/replace/remove). Replaces deprecated update_memory. Use memory_search to retrieve.';
+    'Manage memory entries (add/replace/remove). Use search_memory to retrieve.';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'workspace_write';
 
