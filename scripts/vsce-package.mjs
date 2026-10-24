@@ -27,6 +27,41 @@ const TARGETS = [
 
 const ALL_ONNX = ['darwin/arm64','darwin/x64','linux/arm64','linux/x64','win32/arm64','win32/x64'];
 
+/** 每个 target 保留哪一份原生二进制 */
+const KEEP_MAP = {
+  'linux-x64': ['linux/x64'], 'win32-x64': ['win32/x64'],
+  'darwin-x64': ['darwin/x64'], 'darwin-arm64': ['darwin/arm64'],
+};
+
+/** 顶层 onnxruntime-node 的原生库根目录（stash/restore 共用，避免局部变量引用） */
+const ONNX_BASE = join(ROOT, 'node_modules', 'onnxruntime-node', 'bin', 'napi-v6');
+
+/** transformers 可能自带嵌套副本，两处都要看 */
+function onnxPackageRoots() {
+  return [
+    join(ROOT, 'node_modules', 'onnxruntime-node'),
+    join(ROOT, 'node_modules', '@huggingface', 'transformers', 'node_modules', 'onnxruntime-node'),
+  ];
+}
+
+/**
+ * 目标平台到底有没有可加载的 ONNX 原生绑定。
+ *
+ * 这是“包能不能用”的判据：`onnxruntime-node@1.26` 只发 darwin/arm64、
+ * linux/{x64,arm64}、win32/{x64,arm64}，**没有 darwin/x64**（macOS Intel）。
+ * 没有原生库就不必随包塞 118MB 离线模型——反正运行时也会自动降级 BM25。
+ */
+function hasNativeOnnx(targetArg) {
+  const keep = KEEP_MAP[targetArg] || ALL_ONNX;
+  for (const root of onnxPackageRoots()) {
+    for (const platform of keep) {
+      const binding = join(root, 'bin', 'napi-v6', ...platform.split('/'), 'onnxruntime_binding.node');
+      if (existsSync(binding)) return true;
+    }
+  }
+  return false;
+}
+
 function stashFiles(target) {
   if (existsSync(STAGING)) rmSync(STAGING, { recursive: true, force: true });
   mkdirSync(STAGING, { recursive: true });
@@ -49,12 +84,8 @@ function stashFiles(target) {
   }
   
   // 移走非目标平台二进制
-  const keepMap = {
-    'linux-x64': ['linux/x64'], 'win32-x64': ['win32/x64'],
-    'darwin-x64': ['darwin/x64'], 'darwin-arm64': ['darwin/arm64'],
-  };
-  const keep = keepMap[target] || ALL_ONNX;
-  const onnxBase = join(ROOT, 'node_modules', 'onnxruntime-node', 'bin', 'napi-v6');
+  const keep = KEEP_MAP[target] || ALL_ONNX;
+  const onnxBase = ONNX_BASE;
   
   for (const platform of ALL_ONNX) {
     if (!keep.includes(platform)) {
@@ -73,7 +104,7 @@ function restoreFiles() {
     const staged = join(STAGING, entry);
     if (entry.startsWith('onnx-')) {
       const platform = entry.replace('onnx-', '').replace(/__/g, '/');
-      const dest = join(onnxBase, platform);
+      const dest = join(ONNX_BASE, platform);
       mkdirSync(dirname(dest), { recursive: true });
       renameSync(staged, dest);
     } else {
@@ -181,8 +212,16 @@ function main() {
     
     // 复制项目文件
     // 注意：fonts/ 是 PDF 翻译内置中文字体（下载产物），必须随包携带
+    // 注意：models/ 是 118MB 离线 e5-small；本平台没有 ONNX 原生库时不携带（运行时必降级 BM25）
+    const nativeOnnx = hasNativeOnnx(target.arg);
+    console.log(
+      nativeOnnx
+        ? '  · 原生 ONNX: 可用 → 随包携带离线模型'
+        : '  · 原生 ONNX: 缺失（上游未提供该平台）→ 跳过 118MB 离线模型，运行时自动使用 BM25 索引',
+    );
     const items = ['out', 'models', 'fonts', 'media', '.github', 'package.json', '.vscodeignore',
-                   'CHANGELOG.md', 'README.md', 'LICENSE.txt', 'logo.png', 'logo.svg'];
+                   'CHANGELOG.md', 'README.md', 'LICENSE.txt', 'logo.png', 'logo.svg']
+      .filter((item) => nativeOnnx || item !== 'models');
     for (const item of items) {
       const src = join(ROOT, item);
       const dest = join(workDir, item);
@@ -226,8 +265,7 @@ function main() {
     
     // 裁剪非目标平台
     console.log('[3/3] Trimming and packaging...');
-    const keepMap = {'linux-x64':['linux/x64'],'win32-x64':['win32/x64'],'darwin-x64':['darwin/x64'],'darwin-arm64':['darwin/arm64']};
-    const keep = keepMap[target.arg] || ALL_ONNX;
+    const keep = KEEP_MAP[target.arg] || ALL_ONNX;
     
     // 裁剪顶层 onnxruntime-node
     const onnxBase = join(workDir, 'node_modules', 'onnxruntime-node', 'bin', 'napi-v6');
@@ -261,12 +299,13 @@ function main() {
       const extDir = join(workDir, 'extension');
       mkdirSync(extDir, { recursive: true });
       renameSync(join(workDir, 'node_modules'), join(extDir, 'node_modules'));
-      renameSync(join(workDir, 'models'), join(extDir, 'models'));
-      
-      const appended = appendToZip(vsixPath, [
-        { dir: join(extDir, 'node_modules'), prefix: 'extension/node_modules' },
-        { dir: join(extDir, 'models'), prefix: 'extension/models' },
-      ]);
+      const zipEntries = [{ dir: join(extDir, 'node_modules'), prefix: 'extension/node_modules' }];
+      if (existsSync(join(workDir, 'models'))) {
+        renameSync(join(workDir, 'models'), join(extDir, 'models'));
+        zipEntries.push({ dir: join(extDir, 'models'), prefix: 'extension/models' });
+      }
+
+      const appended = appendToZip(vsixPath, zipEntries);
       if (!appended) {
         spawnSync('zip', ['-rq', vsixPath, 'extension/node_modules/', 'extension/models/'], {
           cwd: workDir,

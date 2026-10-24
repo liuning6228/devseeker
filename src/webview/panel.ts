@@ -147,6 +147,7 @@ import {
   AUTO_INDEX_MARKER_KEY,
   resolveEffectiveEmbedProvider,
 } from '../core/index/auto-indexer.js';
+import { probeLocalOnnx, describeLocalOnnxFallback } from '../core/index/embed-capability.js';
 import { FusionSearcher, type SearchSource } from '../core/index/fusion-searcher.js';
 import { GraphIndex, GraphSearchSource } from '../core/index/graph-index.js';
 import { GraphFileSync, buildGraphIndex } from '../core/index/graph-sync.js';
@@ -4610,10 +4611,13 @@ export class DualMindChatPanel {
     }
     const config = vscode.workspace.getConfiguration('devSeeker');
     // M2 · 云端优先：显式配置了 embedApiKey 时直接走云端（e5-small 冷启动 5–10s 会拖垮首轮检索）
-    const provider = resolveEffectiveEmbedProvider(config).provider;
-    // W13.4-C · BM25 provider 走 lexical 路径，完全绕过 embedder。
-    if (provider === 'bm25') {
-      const idx = await Bm25CodebaseIndex.create({
+    // M5-O2 · 并叠加平台能力：darwin-x64 等没有 ONNX 原生库的平台自动降级 bm25
+    const resolved = resolveEffectiveEmbedProvider(config, {
+      localOnnx: probeLocalOnnx(this.context.extensionPath),
+    });
+    const provider = resolved.provider;
+    const createBm25 = (): Promise<CodebaseIndexLike> =>
+      Bm25CodebaseIndex.create({
         workspaceRoot,
         storePath: defaultBm25IndexStorePath(workspaceRoot),
         onProgress: (p) => {
@@ -4624,9 +4628,24 @@ export class DualMindChatPanel {
           }
         },
       });
-      return idx;
+    // W13.4-C · BM25 provider 走 lexical 路径，完全绕过 embedder。
+    if (provider === 'bm25') {
+      if (resolved.fallbackFrom) this.announceEmbedFallback(resolved.fallbackFrom);
+      return createBm25();
     }
-    const embedder = await this.buildEmbedderAsync(config);
+    let embedder: Embedder;
+    try {
+      embedder = await this.buildEmbedderAsync(config);
+    } catch (e) {
+      // embedder 不可用（原生库缺失 / 模型损坏 / 云端不可达）不能让索引整体失效：
+      // 退回 bm25 依然能支撑 search_codebase 与代码检索提示。
+      log.warn(
+        { err: (e as Error).message, provider },
+        'codebaseIndex: embedder 不可用，降级为 BM25 索引',
+      );
+      this.announceEmbedFallback(provider);
+      return createBm25();
+    }
     const idx = await CodebaseIndex.create({
       workspaceRoot,
       embedder,
@@ -4641,6 +4660,22 @@ export class DualMindChatPanel {
       },
     });
     return idx;
+  }
+
+  /**
+   * M5-O2 · 向量链路不可用时的降级提示（会话内只弹一次）。
+   * 静默换引擎会让用户以为“索引坏了”，必须说清原因与恢复办法。
+   */
+  private embedFallbackAnnounced = false;
+  private announceEmbedFallback(from: string): void {
+    if (this.embedFallbackAnnounced) return;
+    this.embedFallbackAnnounced = true;
+    log.info({ from }, 'codebaseIndex: 向量检索不可用，已降级为 BM25 索引');
+    const message =
+      from === 'local-bert'
+        ? describeLocalOnnxFallback()
+        : `embedding 服务（${from}）当前不可用，已改用 BM25 词法索引；修复配置后重新索引即可恢复向量检索。`;
+    void vscode.window.showInformationMessage(message);
   }
 
   /** v1.2.2 · reindex 期间临时挂载的进度 listener */
@@ -4661,10 +4696,20 @@ export class DualMindChatPanel {
     config: vscode.WorkspaceConfiguration,
   ): Promise<Embedder> {
     if (this._embedderCache) return this._embedderCache;
-    const provider = resolveEffectiveEmbedProvider(config).provider;
+    const provider = resolveEffectiveEmbedProvider(config, {
+      localOnnx: probeLocalOnnx(this.context.extensionPath),
+    }).provider;
     if (provider === 'local-bert') {
       // modelDir 传的是「父目录」，hfId 由 transformers.js 拼接。
       // 真实模型路径：<ext>/models/Xenova/multilingual-e5-small/
+      if (probeLocalOnnx(this.context.extensionPath)?.available === false) {
+        // 本平台没原生库（如 darwin-x64）：直接失败，由 initCodebaseIndex 降级 bm25，
+        // 不必先 fork worker 等 30s 超时
+        throw new AgentError({
+          code: ErrorCodes.INDEX_EMBEDDER_UNAVAILABLE,
+          message: '本平台缺少 ONNX 原生库，local-bert 不可用',
+        });
+      }
       const modelDir = path.join(this.context.extensionPath, 'models');
       const embedder = await WorkerEmbedder.create({ modelDir, extensionPath: this.context.extensionPath });
       this._embedderCache = embedder;
@@ -4694,7 +4739,9 @@ export class DualMindChatPanel {
     config: vscode.WorkspaceConfiguration,
   ): Embedder | undefined {
     if (this._embedderCache) return this._embedderCache;
-    const provider = resolveEffectiveEmbedProvider(config).provider;
+    const provider = resolveEffectiveEmbedProvider(config, {
+      localOnnx: probeLocalOnnx(this.context.extensionPath),
+    }).provider;
     if (provider !== 'dashscope' && provider !== 'ollama' && provider !== 'openai-compatible') return undefined;
     try {
       const embedder =

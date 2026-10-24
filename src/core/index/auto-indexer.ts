@@ -41,6 +41,7 @@ import {
 } from './bm25-codebase-index.js';
 import { OpenAICompatibleEmbedder, OllamaEmbedder, OPENAI_DEFAULT_BASE, type Embedder } from './embedder.js';
 import { WorkerEmbedder } from './worker-embedder.js';
+import { probeLocalOnnx, type LocalOnnxProbe } from './embed-capability.js';
 import type { Logger } from 'pino';
 
 /** 任一命中即视为「值得索引」的项目。纯 README 仓库不触发。 */
@@ -166,12 +167,26 @@ export async function maybeAutoReindex(deps: AutoIndexerDeps): Promise<AutoIndex
     deps.buildEmbedder ?? ((cfg) => defaultBuildEmbedder(cfg, context.extensionPath));
   const config = vscode.workspace.getConfiguration('devSeeker');
   // M2 · 云端优先：显式配置了 embedApiKey 时直接走云端（避免 e5-small 冷启动拖慢首次检索）
-  const provider = resolveEffectiveEmbedProvider(config).provider;
+  // M5-O2 · 并叠加平台能力：本平台没有 ONNX 原生库时自动降级 bm25
+  const resolved = resolveEffectiveEmbedProvider(config, {
+    localOnnx: probeLocalOnnx(context.extensionPath),
+  });
+  const provider = resolved.provider;
 
   // W13.4-C-2 · BM25 路径：完全绕过 embedder，直接分派到 Bm25CodebaseIndex。
   // 冷启动 <1s，零模型依赖；适合低配置机器 / CI / 隐私场景。
   if (provider === 'bm25') {
-    notify('indexing', { message: '使用 BM25 lexical 索引（零模型保底）' });
+    if (resolved.fallbackFrom) {
+      log.info(
+        { from: resolved.fallbackFrom },
+        'autoIndex: 本平台缺少 ONNX 原生库，local-bert 自动降级为 bm25',
+      );
+    }
+    notify('indexing', {
+      message: resolved.fallbackFrom
+        ? '使用 BM25 lexical 索引（本机无 ONNX 原生库，已自动降级）'
+        : '使用 BM25 lexical 索引（零模型保底）',
+    });
     const runBm25 = (): Promise<AutoIndexOutcome> =>
       runBm25AutoReindex({
         ...deps,
@@ -445,6 +460,11 @@ export interface EffectiveEmbedProvider {
    * 与“我们替他改成了云端”，日志/诊断面板需要这个区分。
    */
   promotedByApiKey: boolean;
+  /**
+   * M5-O2 · 因「本平台缺少 ONNX 原生库」而从 local-bert 自动降级时，
+   * 记录被降级的原 provider。下游据此给出一次性说明，而不是静默换引擎。
+   */
+  fallbackFrom?: 'local-bert';
 }
 
 /**
@@ -457,10 +477,16 @@ export interface EffectiveEmbedProvider {
  * - 显式选了非 local-bert 的 provider → 尊重用户选择；
  * - provider 仍是默认 local-bert 且用户**显式填了** `codebaseIndex.embedApiKey`
  *   → 说明他要云端向量，提升为 dashscope + text-embedding-v3（1024 维）；
+ * - provider 是 local-bert 但本平台**没有 ONNX 原生库**（如 darwin-x64）
+ *   → 自动降级 bm25（零原生依赖），否则 local-bert 必然启动失败、检索全废；
  * - 否则保持 local-bert（**不改变参数时的离线/零网络行为**）。
+ *
+ * @param localOnnx 本地 ONNX 能力探测结果；不传则不做平台降级
+ *   （保持纯函数语义，便于单测直接验证云端优先逻辑）。
  */
 export function resolveEffectiveEmbedProvider(
   config: vscode.WorkspaceConfiguration,
+  opts: { localOnnx?: LocalOnnxProbe } = {},
 ): EffectiveEmbedProvider {
   const configured = (
     config.get<string>('codebaseIndex.embedProvider', 'local-bert') || 'local-bert'
@@ -471,6 +497,10 @@ export function resolveEffectiveEmbedProvider(
   const apiKey = (config.get<string>('codebaseIndex.embedApiKey', '') || '').trim();
   if (apiKey) {
     return { provider: 'dashscope', promotedByApiKey: true };
+  }
+  // M5-O2 · 平台能力降级：没有原生绑定就别硬走 local-bert（见 embed-capability.ts）
+  if (opts.localOnnx && !opts.localOnnx.available) {
+    return { provider: 'bm25', promotedByApiKey: false, fallbackFrom: 'local-bert' };
   }
   return { provider: 'local-bert', promotedByApiKey: false };
 }
@@ -490,7 +520,9 @@ export async function defaultBuildEmbedder(
   config: vscode.WorkspaceConfiguration,
   extensionPath: string,
 ): Promise<Embedder | undefined> {
-  const provider = resolveEffectiveEmbedProvider(config).provider;
+  const provider = resolveEffectiveEmbedProvider(config, {
+    localOnnx: probeLocalOnnx(extensionPath),
+  }).provider;
 
   if (provider === 'local-bert') {
     try {

@@ -728,15 +728,20 @@ npx vitest run                      # 全绿（含新增白盒用例）
 - [x] C6 修恒真断言：`prompt-modules-count.test.ts` 从 `new Set(L0_MODULES).size === 13`（数组字面量恒真）改为“每块都在最终 L0 中出现且仅一次 + 缺一即变 + 两两互不为子串”
 - [x] C1–C5 见方案文档逐项修复
 
+#### M5-4 平台可用性（0.9.8 追加）
+
+- [x] O2 macOS Intel（`darwin-x64`）可安装且可用：上游 `onnxruntime-node@1.26` 不发 `darwin/x64` 原生绑定，而默认 provider 是 local-bert → worker 启动失败 → `initCodebaseIndex` 抛错 → `search_codebase` / 代码检索提示全废。现新增 `src/core/index/embed-capability.ts` 按 `platform/arch` 探测两处 onnxruntime-node（顶层 + transformers 嵌套副本）的 `onnxruntime_binding.node`；缺失时 `resolveEffectiveEmbedProvider` 自动降级 `bm25`（带 `fallbackFrom`），`buildEmbedderAsync` 短路不再白等 30s，`initCodebaseIndex` 对 embedder 构造失败同样退回 BM25，且每会话只提示一次替代方案 → `tests/core/embed-capability.test.ts`（12）
+- [x] O2b 打包侧同步：无原生库的目标不再携带 118MB 离线模型（`darwin-x64` 196.4MB → 117.8MB），`scripts/vsce-package.mjs` 逐平台打印「原生 ONNX 可用/缺失」并据此裁剪 `models/`；顺带修 `restoreFiles()` 引用未定义 `onnxBase`
+
 #### 实测门禁（本次收尾）
 
 | 闸 | 命令 | 结果 |
 | --- | --- | --- |
 | 类型 | `npx tsc --noEmit -p tsconfig.json` | **0 error**（EXIT=0） |
 | 风格 | `npm run lint` | **0 error**（126 条既有 warning，未新增 error） |
-| 测试 | `npx vitest run` | **2978 passed / 8 skipped**（205 文件通过，1 跳过） |
+| 测试 | `npx vitest run` | **2990 passed / 8 skipped**（206 文件通过，1 跳过） |
 
-新增白盒用例 9 个文件：`prompt-tool-consistency`(6) / `output-reserve`(12) / `thinking-degrade`(11) / `path-lock`(10) / `delegate-visibility`(5) / `hit-expansion`(14) / `task-plan`(9) / `output-limits`(11) / `repeat-guard`(15) / `run-metrics`(7)；另有 `reranker`(+5) 与 `prompt-modules-count`(C6 改写) 的扩充。
+新增白盒用例 9 个文件：`prompt-tool-consistency`(6) / `output-reserve`(12) / `thinking-degrade`(11) / `path-lock`(10) / `delegate-visibility`(5) / `hit-expansion`(14) / `task-plan`(9) / `output-limits`(11) / `repeat-guard`(15) / `run-metrics`(7) / `embed-capability`(12)；另有 `reranker`(+5) 与 `prompt-modules-count`(C6 改写) 的扩充。
 
 修复过程中额外修掉的隐性缺陷（测试暴露）：
 
