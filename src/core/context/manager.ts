@@ -483,12 +483,10 @@ export async function compactWithSummary(
 
   // 回环调用 LLM（超时 10s）
   let summaryXml: string | null = null;
+  const timeoutSignal = AbortSignal.timeout(10_000);
+  const combined = signal ? combineAbortSignals(signal, timeoutSignal) : undefined;
+  const combinedSignal = combined?.signal ?? timeoutSignal;
   try {
-    const timeoutSignal = AbortSignal.timeout(10_000);
-    const combinedSignal = signal
-      ? combineAbortSignals(signal, timeoutSignal)
-      : timeoutSignal;
-
     let fullResponse = '';
     for await (const ev of provider.createMessage({
       messages: summaryMessages,
@@ -496,6 +494,12 @@ export async function compactWithSummary(
     })) {
       // Abort 检查：用户点 Stop 后立即退出，不继续消费摘要流
       if (combinedSignal.aborted) break;
+      if (ev.type === 'stream_restart') {
+        // M6-6 · N-01：Provider 同轮重试 → 此前交付的摘要作废。不重置会把两份 XML 拼接，
+        // extractCompactedXml 取到的是**作废的那一份**。
+        fullResponse = '';
+        continue;
+      }
       if (ev.type === 'text_delta' && ev.text) {
         fullResponse += ev.text;
       }
@@ -504,6 +508,9 @@ export async function compactWithSummary(
   } catch {
     // 超时/异常 → 回退机械压缩
     return null;
+  } finally {
+    // M6-3 · D-10：任务级 signal 贯穿整个会话，每次压缩都必须摘掉挂上去的监听
+    combined?.dispose();
   }
 
   if (!summaryXml) return null;
@@ -512,13 +519,31 @@ export async function compactWithSummary(
   return replaceWithSummary(messages, oldEndIdx, summaryXml);
 }
 
-/** 合并两个 AbortSignal（polyfill for environments without AbortSignal.any） */
-function combineAbortSignals(s1: AbortSignal, s2: AbortSignal): AbortSignal {
+/**
+ * 合并两个 AbortSignal（polyfill for environments without AbortSignal.any）。
+ *
+ * M6-3 · D-10：上游监听必须可摘除——s1 通常是任务级 signal，长会话每次压缩都挂一个
+ * 监听且不移除，会累积闭包并触发 MaxListenersExceededWarning。
+ * 合成 signal abort 时自动摘除；正常结束由调用方 `dispose()`。
+ */
+export function combineAbortSignals(
+  s1: AbortSignal,
+  s2: AbortSignal,
+): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  s1.addEventListener('abort', onAbort);
-  s2.addEventListener('abort', onAbort);
-  if (s1.aborted) controller.abort();
-  if (s2.aborted) controller.abort();
-  return controller.signal;
+  const dispose = (): void => {
+    s1.removeEventListener('abort', onAbort);
+    s2.removeEventListener('abort', onAbort);
+  };
+  function onAbort(): void {
+    dispose();
+    controller.abort();
+  }
+  if (s1.aborted || s2.aborted) {
+    controller.abort();
+    return { signal: controller.signal, dispose };
+  }
+  s1.addEventListener('abort', onAbort, { once: true });
+  s2.addEventListener('abort', onAbort, { once: true });
+  return { signal: controller.signal, dispose };
 }

@@ -111,6 +111,7 @@ export interface ToolSchema {
  * - createMessage 必须真流式（非 collect-then-emit）
  * - error 事件后必须发 done 事件
  * - Provider 内部错误不得 throw，必须转为 error 事件
+ * - 若一次 createMessage 内部会重发请求（重试/降级），重发前必须先发 `stream_restart`
  */
 export type StreamEvent =
   | { type: 'text_delta'; text: string }
@@ -118,6 +119,16 @@ export type StreamEvent =
   | { type: 'tool_start'; id: string; name: string }
   | { type: 'tool_args_delta'; id: string; partial: string }
   | { type: 'tool_end'; id: string }
+  /**
+   * M6-0 · 重试边界（D-01）。
+   *
+   * Provider 在**重新发起请求前**发出：此前已 yield 的 text/reasoning/tool 事件
+   * 全部作废，消费端必须清空本轮已累积状态（文本、推理、工具调用）。
+   * 没有该事件，流式重试会把同一批内容交付两次（文本重复、工具执行两次）。
+   *
+   * 向后兼容：不认识该事件的消费端可安全忽略（仅退化到旧行为）。
+   */
+  | { type: 'stream_restart'; attempt: number }
   | {
       type: 'usage';
       promptTokens: number;

@@ -285,7 +285,8 @@ export class SqliteCheckpointStore {
     if (content === null) {
       return { relPath, contentHash: '', sizeBytes: 0, wasDeleted: true };
     }
-    const buf = Buffer.from(content, 'utf-8');
+    // M6-5 · D-19：Buffer 输入按原始字节入库，不做 utf-8 往返
+    const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf-8');
     const sizeBytes = buf.length;
     if (sizeBytes > this.maxFileBytes) {
       return { relPath, contentHash: '', sizeBytes, wasDeleted: false, skipped: true };
@@ -439,7 +440,7 @@ export class SqliteCheckpointStore {
           if (blobRow) {
             try {
               await fs.mkdir(path.dirname(abs), { recursive: true });
-              await fs.writeFile(abs, blobRow.bytes, 'utf-8');
+              await fs.writeFile(abs, blobRow.bytes);
               filesApplied++;
             } catch (e) {
               log.warn({ err: String(e), relPath: snap.relPath }, 'revert apply failed');

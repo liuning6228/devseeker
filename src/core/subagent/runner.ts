@@ -319,6 +319,9 @@ export async function runSubagent(
         lastAssistantText = '';
       } else if (ev.type === 'text_delta') {
         lastAssistantText += ev.text;
+      } else if (ev.type === 'stream_restart') {
+        // M6-6 · N-01：同轮重试 → 本轮已收集的正文作废，summary 不能把两段拼起来
+        lastAssistantText = '';
       } else if (ev.type === 'tool_exec_end') {
         toolCallCount++;
       } else if (ev.type === 'task_end') {

@@ -503,6 +503,10 @@ function reduceTaskEvent(state: AppState, ev: TaskEvent): AppState {
     case 'reasoning_delta':
       return appendReasoning(state, ev.text);
 
+    // M6-6 · N-01：同轮重试撤销 → 清空本轮已累积的 fallback 正文、推理与工具卡
+    case 'stream_restart':
+      return resetCurrentAttempt(state);
+
     case 'tool_start': {
       const withIndex = state.toolCallIndex.set(ev.toolCallId, state.messages.length - 1);
       return { ...appendToolCall(state, ev.toolCallId, ev.name), toolCallIndex: new Map(withIndex) };
@@ -569,6 +573,9 @@ function reduceTaskEvent(state: AppState, ev: TaskEvent): AppState {
             };
           case 'subagent_text':
             return { ...part, subagent: { ...prev, textTail: appendSubagentText(prev.textTail, p.text) } };
+          case 'subagent_restart':
+            // M6-6 · N-01：子代理同轮重试 → 已展示的正文尾部作废
+            return { ...part, subagent: { ...prev, textTail: '' } };
           case 'subagent_tool_start':
             return {
               ...part,
@@ -777,6 +784,48 @@ function reduceTextFinish(state: AppState, text: string): AppState {
       { id: nextId('a'), role: 'assistant', parts: [{ kind: 'text', text }] },
     ],
   };
+}
+
+/**
+ * M6-6 · N-01：撤销本轮 attempt（Provider 同轮重试 / 降级前声明作废）。
+ *
+ * 只处理最后一条 assistant 消息——它由本轮 `turn_start` 创建，是本轮唯一的累积容器，
+ * 因此不会波及此前已完成的轮次。清除项：
+ * - 流式文本 part 置空（保留 part 与 `isStreaming`，MessageItem 的 DOM 锚点仍绑在它上面）
+ * - 推理文本清空
+ * - 本轮已建的工具卡移除（重试后模型会发新的 toolCallId，旧卡会变成幽灵卡），
+ *   同步删掉 `toolCallIndex` 中的映射
+ */
+function resetCurrentAttempt(state: AppState): AppState {
+  const lastIdx = state.messages.length - 1;
+  const lastMsg = state.messages[lastIdx];
+  if (!lastMsg || lastMsg.role !== 'assistant') return state;
+
+  const droppedToolIds: string[] = [];
+  const parts: MessagePart[] = [];
+  for (const p of lastMsg.parts) {
+    if (p.kind === 'tool') {
+      droppedToolIds.push(p.toolCallId);
+      continue;
+    }
+    parts.push(p.kind === 'text' && p.isStreaming ? { ...p, text: '' } : p);
+  }
+  // 兜底：占位 part 被清空后容器仍需存在，否则 MessageItem 无处绑定锚点
+  if (parts.length === 0) parts.push({ kind: 'text', text: '', isStreaming: true });
+
+  let toolCallIndex = state.toolCallIndex;
+  if (droppedToolIds.length > 0) {
+    toolCallIndex = new Map(toolCallIndex);
+    for (const id of droppedToolIds) toolCallIndex.delete(id);
+  }
+
+  const messages = [...state.messages];
+  messages[lastIdx] = {
+    ...lastMsg,
+    parts,
+    ...(lastMsg.reasoning !== undefined ? { reasoning: '' } : {}),
+  };
+  return { ...state, messages, toolCallIndex };
 }
 
 function appendReasoning(state: AppState, text: string): AppState {

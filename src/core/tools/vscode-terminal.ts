@@ -327,6 +327,23 @@ interface TerminalProcessEvents {
 }
 
 /**
+ * M6-3 · D-05：接管 `TerminalProcess.run()` 的 Promise。
+ *
+ * 调用方只等 `completed` 事件，不 await run 本身；终端被销毁 / shell integration 失效时
+ * `executeCommand()` 或读流抛错 → 未处理拒绝（最坏触发宿主 uncaughtException），
+ * 且 `completed` 永不发射，只能干等到外层超时。这里把异常转成一行诊断输出 + `completed`（exitCode 1）。
+ * 若 `completed` 已经发过，再发一次也无害（调用方均用 `once`）。
+ */
+export function superviseRun(proc: TerminalProcess, runPromise: Promise<void>, command: string): void {
+  runPromise.catch((e: unknown) => {
+    const message = e instanceof Error ? e.message : String(e);
+    log.warn({ cmd: command.slice(0, 80), err: message }, 'TerminalProcess.run rejected; converted to completed');
+    proc.emit('line', `[DevSeeker] 终端执行失败：${message}`);
+    proc.emit('completed', { exitCode: 1, signal: null });
+  });
+}
+
+/**
  * 封装一次 VS Code 终端命令执行。
  * 有 shellIntegration 时通过 executeCommand().read() 流式读取输出；
  * 无 shellIntegration 时降级到 child_process.spawn。
@@ -962,6 +979,7 @@ export class VscodeTerminalManager implements ITerminalPool {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       // cwd 对齐：复用单例终端的 cwd 会漂移（用户手动 cd / 上条命令内嵌 cd 残留）
       const runPromise = process.run(terminalInfo.terminal, command, opts.cwd);
+      superviseRun(process, runPromise, command);
 
       let timerId: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<TerminalCompletionDetails>((resolve) => {
@@ -1077,6 +1095,7 @@ export class VscodeTerminalManager implements ITerminalPool {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       // cwd 对齐：用户可见终端复用后 cwd 易被用户手动 cd 漂移
       const runPromise = process.run(terminalInfo.terminal, command, opts.cwd);
+      superviseRun(process, runPromise, command);
 
       let timerId: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<TerminalCompletionDetails>((resolve) => {
@@ -1279,6 +1298,7 @@ export class VscodeTerminalManager implements ITerminalPool {
 
       // cwd 对齐：后台/用户终端模式同样在复用终端中执行，cwd 可能漂移
       const runPromise = process.run(terminalInfo.terminal, opts.command, opts.cwd);
+      superviseRun(process, runPromise, opts.command);
 
       if (opts.timeoutMs && opts.timeoutMs > 0) {
         session.timeoutTimer = setTimeout(() => {
@@ -1307,8 +1327,6 @@ export class VscodeTerminalManager implements ITerminalPool {
       session.endedAt = Date.now();
       terminalInfo.busy = false;
       session.emitter.emit('end');
-
-      void runPromise;
     } else {
       log.warn({ cwd: opts.cwd }, `Shell integration not available after ${SHELL_INTEGRATION_TIMEOUT_MS}ms, falling back`);
       await this.executeFallback(session, opts);
@@ -1468,6 +1486,8 @@ export class VscodeTerminalManager implements ITerminalPool {
     output: string;
     exitCode: number | null;
     signal: string | null;
+    /** M6-3 · D-11：与终端路径同口径，超时被杀时为 true（bash 据此归类 TOOL.EXEC.TIMEOUT） */
+    timedOut?: boolean;
   }> {
     return new Promise((resolve) => {
       // 降级 shell：POSIX 优先用户 $SHELL（与终端语义对齐），Windows=powershell.exe（见 fallbackShell）
@@ -1532,6 +1552,7 @@ export class VscodeTerminalManager implements ITerminalPool {
           output,
           exitCode: timedOut ? null : (code ?? (sig ? 128 : null)),
           signal: timedOut ? 'SIGTERM' : (sig as string | null),
+          ...(timedOut ? { timedOut: true } : {}),
         });
       });
     });

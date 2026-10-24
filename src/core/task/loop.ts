@@ -1216,6 +1216,32 @@ export class TaskLoop {
             break;
           }
 
+          case 'stream_restart': {
+            // M6-0 · D-01：Provider 重发请求前已声明撤销 → 丢弃本轮已累积的文本/推理/工具
+            const dropped = {
+              textChars: assistantText.length,
+              reasoningChars: reasoningText.length,
+              toolCalls: toolCalls.size,
+            };
+            assistantText = '';
+            reasoningText = '';
+            toolCalls.clear();
+            log.warn(
+              { attempt: ev.attempt, ...dropped },
+              'TaskLoop: stream restarted by provider, discarded partial output',
+            );
+            // M6-6 · N-01：撤销必须广播——webview 正文缓冲、子代理采集器、压缩/记忆/PDF
+            // 等直接消费者各自持有副本，只清本类内部累积会让它们继续拼接作废内容。
+            // coalescer 对非文本事件先 flush，webview 收到的顺序仍是「旧正文 → 撤销 → 新正文」。
+            this.emit({ type: 'stream_restart', taskId: this.taskId, attempt: ev.attempt });
+            if (this.streamingWriter) {
+              void this.streamingWriter.discardPartialWrites().catch((e) => {
+                log.warn({ err: String(e) }, 'streamingWriter discardPartialWrites failed');
+              });
+            }
+            break;
+          }
+
           case 'usage':
             this.metrics.recordUsage(
               ev.promptTokens,
@@ -1584,38 +1610,45 @@ export class TaskLoop {
         outputFlushTimer = undefined;
       }
     };
-    const result = await this.toolRunner.run({
-      toolCallId: call.id,
-      name: call.name,
-      args,
-      workspaceRoot: this.workspaceRoot,
-      signal,
-      taskId: this.taskId,
-      fileStateCache: this.fileStateCache,
-      onOutput: (output: string) => {
-        toolOutputBuffer += output;
-        // 只 emit 新增部分，避免全量截断导致的"相同长度跳过更新"
-        const delta = toolOutputBuffer.slice(toolOutputLastLen);
-        if (delta.length > 0) {
-          toolOutputLastLen = toolOutputBuffer.length;
-          this.emit({
-            type: 'tool_exec_output',
-            taskId: this.taskId,
-            toolCallId: call.id,
-            contentPreview: delta,
-            isDelta: true,
-          });
-        }
-      },
-      // 子代理（Agent 工具）内部进度 → 主会话事件流（仅 UI 旁路，不进 history）
-      onChildEvent: (ev: TaskEvent) => this.emit(ev),
-      // 后台子代理等异步结果的上下文注入通道（进入 LLM 上下文）
-      onInjectContext: (text: string) => this.injectContextNote(text),
-      // 子代理能力策略：仅子代理 loop 会带（主 loop 为 undefined）
-      ...(this.delegate ? { delegate: this.delegate } : {}),
-    });
-    // 工具执行完毕，停止空闲 flush 并推送最后剩余的 buffer
-    stopOutputFlush();
+    // M6-3 · D-09：run 抛错（审批门/hook/审计等未捕获异常）时心跳定时器也必须停止，
+    // 否则 200ms setInterval 永久存活并持续向 UI 推空心跳。
+    let result: ToolResult;
+    try {
+      result = await this.toolRunner.run({
+        toolCallId: call.id,
+        name: call.name,
+        args,
+        workspaceRoot: this.workspaceRoot,
+        signal,
+        taskId: this.taskId,
+        fileStateCache: this.fileStateCache,
+        onOutput: (output: string) => {
+          toolOutputBuffer += output;
+          // 只 emit 新增部分，避免全量截断导致的"相同长度跳过更新"
+          const delta = toolOutputBuffer.slice(toolOutputLastLen);
+          if (delta.length > 0) {
+            toolOutputLastLen = toolOutputBuffer.length;
+            this.emit({
+              type: 'tool_exec_output',
+              taskId: this.taskId,
+              toolCallId: call.id,
+              contentPreview: delta,
+              isDelta: true,
+            });
+          }
+        },
+        // 子代理（Agent 工具）内部进度 → 主会话事件流（仅 UI 旁路，不进 history）
+        onChildEvent: (ev: TaskEvent) => this.emit(ev),
+        // 后台子代理等异步结果的上下文注入通道（进入 LLM 上下文）
+        onInjectContext: (text: string) => this.injectContextNote(text),
+        // 子代理能力策略：仅子代理 loop 会带（主 loop 为 undefined）
+        ...(this.delegate ? { delegate: this.delegate } : {}),
+      });
+    } finally {
+      // 工具执行完毕（含异常），停止空闲 flush
+      stopOutputFlush();
+    }
+    // 推送最后剩余的 buffer
     if (toolOutputBuffer.length > toolOutputLastLen) {
       const delta = toolOutputBuffer.slice(toolOutputLastLen);
       if (delta.length > 0) {

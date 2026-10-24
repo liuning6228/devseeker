@@ -248,6 +248,10 @@ export class SearchReplaceTool implements ITool<SearchReplaceArgs, ToolResult> {
       );
     }
 
+    // M6-2 · D-03：所有分支统一算出 updated 后走同一条「校验 → 写回」尾部
+    let updated: string;
+    let fallbackNote: string | undefined;
+
     if (exactCount === 0) {
       // 精确匹配失败，尝试多级 fallback
       const matchResult = multiLevelMatch(original, args.old_string, {
@@ -264,38 +268,25 @@ export class SearchReplaceTool implements ITool<SearchReplaceArgs, ToolResult> {
         );
       }
 
-      // 模糊匹配成功 — 执行替换
-      if (matchResult.matchLevel === 'line-trim') {
-        // 行 trim 匹配：用原始文件中的实际文本作为替换目标
-        const updated = original.replace(matchResult.matchedText, args.new_string);
-        return await writeBack(realPath, updated, args.file_path, rel,
-          `Replaced 1 occurrence in ${rel.replace(/\\/g, '/')} (行空白容忍匹配). ` +
-          `建议用 read_file 验证替换结果。`);
-      }
-
-      if (matchResult.matchLevel === 'quote-normalized') {
-        // 引号归一化匹配：自动保留文件原文的引号风格
-        const preservedNew = preserveQuoteStyle(matchResult.matchedText, args.new_string);
-        const updated = original.replace(matchResult.matchedText, preservedNew);
-        return await writeBack(realPath, updated, args.file_path, rel,
-          `Replaced 1 occurrence in ${rel.replace(/\\/g, '/')} (引号归一化匹配). ` +
-          `建议用 read_file 验证替换结果。`);
-      }
-
-      if (matchResult.matchLevel === 'fuzzy') {
-        // 模糊匹配：用原始文件中最相似的片段作为替换目标
-        const updated = original.replace(matchResult.matchedText, args.new_string);
-        const simPercent = Math.floor(matchResult.similarity * 100);
-        return await writeBack(realPath, updated, args.file_path, rel,
-          `Replaced 1 occurrence in ${rel.replace(/\\/g, '/')} (模糊匹配, 相似度 ${simPercent}%). ` +
-          `建议用 read_file 验证替换结果。`);
-      }
+      // 按命中下标切片替换：`String.replace` 只替换首次出现，matchedText 在文件里
+      // 出现多次且命中的不是第一处时会改错位置（且不报错）
+      const replacement =
+        matchResult.matchLevel === 'quote-normalized'
+          ? preserveQuoteStyle(matchResult.matchedText, args.new_string) // 保留文件原文的引号风格
+          : args.new_string;
+      updated = spliceAt(original, matchResult.index, matchResult.matchedText.length, replacement);
+      fallbackNote =
+        matchResult.matchLevel === 'line-trim'
+          ? '行空白容忍匹配'
+          : matchResult.matchLevel === 'quote-normalized'
+            ? '引号归一化匹配'
+            : `模糊匹配, 相似度 ${Math.floor(matchResult.similarity * 100)}%`;
+    } else {
+      // 4. 执行替换（split/join 与切片均不解释 new_string 里的 `$&` / `$$` 等替换模式）
+      updated = replaceAll
+        ? original.split(args.old_string).join(args.new_string)
+        : spliceAt(original, original.indexOf(args.old_string), args.old_string.length, args.new_string);
     }
-
-    // 4. 执行替换
-    const updated = replaceAll
-      ? original.split(args.old_string).join(args.new_string)
-      : original.replace(args.old_string, args.new_string);
 
     // 4.5 Settings 文件写保护校验（§8.11.3）
     const validation = validateSettingsEdit(realPath, updated);
@@ -323,11 +314,13 @@ export class SearchReplaceTool implements ITool<SearchReplaceArgs, ToolResult> {
       );
     }
 
-    const replaced = replaceAll ? exactCount : 1;
+    const replaced = replaceAll && !fallbackNote ? exactCount : 1;
     const relPath = rel.replace(/\\/g, '/');
     return {
       ok: true,
-      content: `Replaced ${replaced} occurrence${replaced === 1 ? '' : 's'} in ${relPath}.`,
+      content: fallbackNote
+        ? `Replaced 1 occurrence in ${relPath} (${fallbackNote}). 建议用 read_file 验证替换结果。`
+        : `Replaced ${replaced} occurrence${replaced === 1 ? '' : 's'} in ${relPath}.`,
       display: {
         filePath: relPath,
         replacedCount: replaced,
@@ -340,40 +333,9 @@ export class SearchReplaceTool implements ITool<SearchReplaceArgs, ToolResult> {
 
 // ─────────── helpers ───────────
 
-/** 写回文件并返回结果（供模糊匹配路径复用） */
-async function writeBack(
-  realPath: string,
-  updatedContent: string,
-  _filePath: string,
-  rel: string,
-  message: string,
-): Promise<ToolResult> {
-  try {
-    await fs.writeFile(realPath, updatedContent, { encoding: 'utf-8' });
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code === 'EACCES' || code === 'EPERM') {
-      return fail(
-        ErrorCodes.TOOL_EXEC_PERMISSION_DENIED,
-        `无权限写入：${_filePath}`,
-      );
-    }
-    return fail(
-      ErrorCodes.TOOL_EXEC_FAILED,
-      `写入失败：${(e as Error).message}`,
-    );
-  }
-  const relPath = rel.replace(/\\/g, '/');
-  return {
-    ok: true,
-    content: message,
-    display: {
-      filePath: relPath,
-      replacedCount: 1,
-      oldBytes: 0,
-      newBytes: Buffer.byteLength(updatedContent, 'utf-8'),
-    },
-  };
+/** 在 `index` 处把长度为 `length` 的片段替换为 `replacement`（不解释任何替换模式） */
+function spliceAt(text: string, index: number, length: number, replacement: string): string {
+  return text.slice(0, index) + replacement + text.slice(index + length);
 }
 
 async function safeRealpath(p: string): Promise<string> {

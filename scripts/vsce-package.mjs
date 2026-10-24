@@ -140,10 +140,16 @@ function appendToZip(zipPath, entries) {
   }
 }
 
-function patchSharp() {
+/**
+ * 去掉 transformers 对 sharp 的硬依赖（sharp 不随包）。
+ *
+ * M6-4 · D-13：只改写**暂存目录里的拷贝**，绝不碰仓库根 `node_modules`——
+ * 旧实现原地永久改写根依赖，开发态从此拿不到真正的 sharp，且与 lockfile 状态不一致。
+ */
+function patchSharp(nodeModulesDir) {
   const files = [
-    join(ROOT, 'node_modules', '@huggingface', 'transformers', 'dist', 'transformers.node.mjs'),
-    join(ROOT, 'node_modules', '@huggingface', 'transformers', 'dist', 'transformers.node.cjs'),
+    join(nodeModulesDir, '@huggingface', 'transformers', 'dist', 'transformers.node.mjs'),
+    join(nodeModulesDir, '@huggingface', 'transformers', 'dist', 'transformers.node.cjs'),
   ];
   
   for (const file of files) {
@@ -191,8 +197,7 @@ function main() {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   const version = pkg.version;
   const generated = [];
-  
-  patchSharp();
+  const failed = [];
   
   // 保留 transformers 的嵌套 node_modules（包含 onnxruntime-node）
   // const hfNested = join(ROOT, 'node_modules', '@huggingface', 'transformers', 'node_modules');
@@ -262,6 +267,9 @@ function main() {
     if (existsSync(hfNestedSrc)) {
       cpSync(hfNestedSrc, hfNestedDest, { recursive: true, dereference: true });
     }
+
+    // 只在暂存拷贝上打 sharp 补丁（D-13）
+    patchSharp(join(workDir, 'node_modules'));
     
     // 裁剪非目标平台
     console.log('[3/3] Trimming and packaging...');
@@ -305,19 +313,31 @@ function main() {
         zipEntries.push({ dir: join(extDir, 'models'), prefix: 'extension/models' });
       }
 
-      const appended = appendToZip(vsixPath, zipEntries);
+      let appended = appendToZip(vsixPath, zipEntries);
       if (!appended) {
-        spawnSync('zip', ['-rq', vsixPath, 'extension/node_modules/', 'extension/models/'], {
-          cwd: workDir,
-          stdio: 'inherit',
-        });
+        // M6-4 · D-14：外部 zip 在 Windows 上通常不存在（status=null），必须校验退出码，
+        // 否则会产出缺 node_modules/models 的废包却报成功
+        const zipArgs = ['-rq', vsixPath, ...zipEntries.map((e) => `${e.prefix}/`)];
+        const z = spawnSync('zip', zipArgs, { cwd: workDir, stdio: 'inherit' });
+        appended = z.status === 0 && existsSync(vsixPath);
+        if (!appended) {
+          console.error(`[vsce] 外部 zip 追加失败（status=${z.status}${z.error ? `, ${z.error.message}` : ''}）`);
+        }
       }
 
-      const sizeMB = (statSync(vsixPath).size / (1024 * 1024)).toFixed(1);
-      console.log(`✓ ${vsixName} (${sizeMB} MB)`);
-      generated.push(vsixName);
+      if (appended) {
+        const sizeMB = (statSync(vsixPath).size / (1024 * 1024)).toFixed(1);
+        console.log(`✓ ${vsixName} (${sizeMB} MB)`);
+        generated.push(vsixName);
+      } else {
+        // 半成品不得留在仓库根，避免被误传
+        rmSync(vsixPath, { force: true });
+        console.error(`✗ ${vsixName}: 依赖注入失败，已删除半成品`);
+        failed.push(vsixName);
+      }
     } else {
       console.error(`✗ Failed`);
+      failed.push(vsixName);
     }
     
     rmSync(workDir, { recursive: true, force: true });
@@ -325,6 +345,10 @@ function main() {
   
   if (generated.length > 0) {
     console.log(`\nDone! ${generated.join(', ')}`);
+  }
+  if (failed.length > 0) {
+    console.error(`\nFailed: ${failed.join(', ')}`);
+    process.exitCode = 1;
   }
 }
 

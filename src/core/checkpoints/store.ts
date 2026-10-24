@@ -294,11 +294,12 @@ export class CheckpointStore {
           }
         } else {
           // 从内容池读出并覆盖写回
+          // M6-5 · D-19：按 Buffer 往返，不做 utf-8 解码/编码（非文本文件会被替换字符损坏）
           const pool = this.getFilesPoolPath(snap.contentHash);
           try {
-            const content = await fs.readFile(pool, 'utf-8');
+            const content = await fs.readFile(pool);
             await fs.mkdir(path.dirname(abs), { recursive: true });
-            await fs.writeFile(abs, content, 'utf-8');
+            await fs.writeFile(abs, content);
             filesApplied++;
           } catch (e) {
             log.warn({ err: String(e), relPath: snap.relPath }, 'revert apply failed');
@@ -488,7 +489,7 @@ export class CheckpointStore {
         wasDeleted: true,
       };
     }
-    const buf = Buffer.from(input.content, 'utf-8');
+    const buf = Buffer.isBuffer(input.content) ? input.content : Buffer.from(input.content, 'utf-8');
     const sizeBytes = buf.byteLength;
     if (sizeBytes > this.maxFileBytes) {
       return {
@@ -505,7 +506,8 @@ export class CheckpointStore {
     // 去重：已存在则跳过写
     if (!existsSync(poolPath)) {
       try {
-        await fs.writeFile(poolPath, buf);
+        // 内容寻址：先写临时文件再 rename，崩溃时不会留下与 hash 不符的半截文件
+        await writeFileAtomic(poolPath, buf);
       } catch (e) {
         throw new AgentError({
           code: ErrorCodes.CHECKPOINT_SAVE_FAIL,
@@ -549,7 +551,9 @@ export class CheckpointStore {
     await fs.mkdir(dir, { recursive: true });
     const file = path.join(dir, INDEX_FILE);
     try {
-      await fs.writeFile(file, JSON.stringify({ entries }, null, 2), 'utf-8');
+      // M6-5 · D-18：tmp + rename 原子写；直接覆写中途崩溃会产生半截 JSON，
+      // readIndex 解析失败后返回空表 → 整个会话的 checkpoint 列表“消失”
+      await writeFileAtomic(file, JSON.stringify({ entries }, null, 2));
     } catch (e) {
       throw new AgentError({
         code: ErrorCodes.CHECKPOINT_SAVE_FAIL,
@@ -589,5 +593,24 @@ function newCheckpointId(): string {
 function sanitizeId(id: string): string {
   // 仅保留字母数字 / 短横线 / 下划线；其他替换为 _
   return id.replace(/[^A-Za-z0-9_\-]/g, '_');
+}
+
+/**
+ * 同目录 tmp + rename 原子写。
+ * Windows 上目标被占用（杀软/索引器）时 rename 可能 EPERM，退回直接写，保证可用性。
+ */
+async function writeFileAtomic(file: string, data: string | Buffer): Promise<void> {
+  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await fs.writeFile(tmp, data);
+    await fs.rename(tmp, file);
+  } catch (e) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined);
+    try {
+      await fs.writeFile(file, data);
+    } catch {
+      throw e;
+    }
+  }
 }
 

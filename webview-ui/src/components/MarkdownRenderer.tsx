@@ -94,6 +94,10 @@ function NodeRenderer({
         </a>
       );
     case 'image':
+      // M6-4 · D-20：图片源与链接同一套协议白名单，javascript:/data: 等降级为文本
+      if (!isSafeHref(node.src)) {
+        return <span className="md-blocked-link">{node.alt || node.src}</span>;
+      }
       return <img className="md-image" src={node.src} alt={node.alt || node.src} loading="lazy" />;
     case 'link':
       if (!isSafeHref(node.href)) {

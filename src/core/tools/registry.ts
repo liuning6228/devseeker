@@ -17,7 +17,7 @@
 
 import type { ITool, ToolContext, ToolResult, DelegateCapabilityPolicy } from './types.js';
 import { refreshFileStateCacheAfterWrite, type FileStateCache } from './file-state-cache.js';
-import { acquirePathLock } from './path-lock.js';
+import { acquirePathLock, resolveLockPath } from './path-lock.js';
 import { EDIT_TOOL_NAMES } from './edit-tools.js';
 import { toToolSchema } from './types.js';
 import type { ToolSchema } from '../../providers/types.js';
@@ -33,6 +33,9 @@ const log = getLogger('tool.runner');
 
 /** 单次工具执行超时 ms（可按工具覆盖） */
 const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
+
+/** M6-2 · D-07：工具超时后路径锁等待底层执行结束的最长时间 */
+const LOCK_HOLD_AFTER_TIMEOUT_MS = 60_000;
 
 /** 注册表内部存储：args 统一用 any 参数容纳具体 ITool<具体参数类型> */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -361,24 +364,31 @@ export class ToolRunner {
     // M5-B3 · 编辑类工具按目标路径串行：`write_file` 是整文件覆盖，
     // 并行写同一文件时后写者会静默吞掉前者的改动（双方都报成功）。
     // 锁跨 TaskLoop 共享，因此并行可写子代理也在同一队列里。
+    // M6-2 · D-07：锁 key 先按 workspaceRoot 解析并 realpath 归一，相对/绝对/软链写法命中同一把锁。
     const lockArgs = opts.args as Record<string, unknown> | undefined;
     const lockTarget = EDIT_TOOL_NAMES.has(tool.name) && typeof lockArgs?.['file_path'] === 'string'
-      ? (lockArgs['file_path'] as string)
+      ? await resolveLockPath(lockArgs['file_path'] as string, opts.workspaceRoot)
       : undefined;
     const releasePathLock = lockTarget ? await acquirePathLock(lockTarget) : undefined;
+    // M6-2 · D-07：withTimeout 只竞速不取消，超时后底层写入可能仍在进行；
+    // 此时锁必须等底层 Promise settle 后再释放，否则同路径下一个写入会与之交错。
+    let pendingExec: Promise<unknown> | undefined;
     // 如果审批选择了「终端运行」，注入 terminalMode='user_visible'
     const execArgs = redirectToUserTerminal && tool.name === 'bash'
       ? { ...(opts.args as Record<string, unknown>), terminalMode: 'user_visible' }
       : opts.args;
     try {
+      const execPromise = tool.execute(execArgs, ctx);
+      pendingExec = execPromise;
       result =
         timeoutMs === undefined
-          ? await tool.execute(execArgs, ctx)
+          ? await execPromise
           : await withTimeout(
-              tool.execute(execArgs, ctx),
+              execPromise,
               timeoutMs,
               `工具 "${tool.name}" 执行超时（${timeoutMs}ms）`,
             );
+      pendingExec = undefined;
       log.debug(
         {
           tool: tool.name,
@@ -501,7 +511,16 @@ export class ToolRunner {
 
       return result;
     } finally {
-      releasePathLock?.();
+      if (releasePathLock && pendingExec) {
+        // 超时/异常路径：等底层执行真正结束再放锁（execute 抛错同样视为结束）。
+        // 兜底：底层永不 settle（挂死）时最多再持有 LOCK_HOLD_AFTER_TIMEOUT_MS，避免该路径永久排队。
+        const release = releasePathLock;
+        const guard = setTimeout(release, LOCK_HOLD_AFTER_TIMEOUT_MS);
+        guard.unref?.();
+        void pendingExec.then(release, release).finally(() => clearTimeout(guard));
+      } else {
+        releasePathLock?.();
+      }
     }
   }
 }

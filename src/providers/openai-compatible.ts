@@ -214,6 +214,22 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
     let lastError: AgentError | null = null;
     /** M1-B · thinking 熔断后的重试只允许一次 */
     let thinkingDegradeRetried = false;
+    /**
+     * M6-0 · D-01：是否已向消费端交付过可累积内容。
+     * 只有为 true 时重发前才需要 stream_restart（重试常发生在 HTTP 层，此时无内容可撤销）。
+     */
+    let mayHaveEmitted = false;
+    const markDelivered = (ev: StreamEvent): void => {
+      if (
+        ev.type === 'text_delta' ||
+        ev.type === 'reasoning_delta' ||
+        ev.type === 'tool_start' ||
+        ev.type === 'tool_args_delta' ||
+        ev.type === 'tool_end'
+      ) {
+        mayHaveEmitted = true;
+      }
+    };
 
     while (true) {
       if (options.signal?.aborted) {
@@ -227,11 +243,19 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
         return;
       }
 
+      // M6-0 · D-01：重发请求前先撤销上一轮已交付的事件，避免正文重复 / 工具重复执行
+      if (mayHaveEmitted) {
+        yield { type: 'stream_restart', attempt };
+        mayHaveEmitted = false;
+      }
+
       try {
-        if (cacheKey) {
-          yield* this.cachedStream(body, timeoutMs, options.signal, cacheKey);
-        } else {
-          yield* this.streamOnce(body, timeoutMs, options.signal);
+        const inner = cacheKey
+          ? this.cachedStream(body, timeoutMs, options.signal, cacheKey)
+          : this.streamOnce(body, timeoutMs, options.signal);
+        for await (const ev of inner) {
+          markDelivered(ev);
+          yield ev;
         }
         return;
       } catch (e) {
@@ -278,6 +302,11 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
     // 非流式请求绕过 SSE 解析，直接获取完整 JSON 响应。
     if (lastError?.code === ErrorCodes.PROVIDER_STREAM_BROKEN) {
       log.info({ providerId: this.id }, 'All streaming retries failed, falling back to non-streaming request');
+      // M6-0 · D-01：非流式兜底会重吐整段内容，必须同样先作废上一轮
+      if (mayHaveEmitted) {
+        yield { type: 'stream_restart', attempt };
+        mayHaveEmitted = false;
+      }
       try {
         yield* this.nonStreamingRequest(body, timeoutMs, options.signal);
         return;

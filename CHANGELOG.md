@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.9] - 2026-10-24
+
+### Fixed
+
+全量代码评审收口（评审报告：`docs/CODE-REVIEW-0.9.9.md`；计划与对照：`ROADMAP.md` §十一 M6）。共 22 项：P0×2 / P1×4 / P2×14 / 补遗×2。
+
+- **M6-0 流式重放（D-01，P0）**：Provider 断流重试与非流式兜底此前会把已交付内容整体再吐一遍，消费端在生成器外累加 → 正文重复落库、工具可能执行两次。新增 `StreamEvent.stream_restart` 撤销契约，重试与降级前发出，TaskLoop 收到后清空本轮文本/推理/工具累积
+- **M6-6 撤销协议贯穿（N-01，P1）**：上条的撤销只落在 TaskLoop 内部，旁路与直接消费者仍把作废内容拼进来。新增 `TaskEvent.stream_restart` 并由 TaskLoop 广播；webview 清 DOM/buffer/推理/本轮工具卡（`StreamController.reset` + `resetCurrentAttempt`）；子代理 `runner` 与 `event-bridge` 同步撤销并新增 `subagent_restart`；语义压缩、记忆提炼、PDF 翻译、OCR、reasoning probe 逐点重置累积器（此前语义压缩会**取到作废的那一份摘要**）
+- **M6-1 记忆覆盖写（D-02，P0）**：`MemoryStore.load()` 只读一次盘、`persist()` 用本实例快照整文件覆盖 JSONL，同 workspace 三个活实例交错写入 → 记忆条目静默消失。改为「读盘 → 按 `id` 合并（`updatedAt` 大者胜）→ 原子写」，tmp 名加随机后缀并按文件路径串行
+- **M6-2 写路径（D-03 D-04 D-07 D-08，P1/P2）**：`search_replace` 三级回退用 `String.replace` 只替换首次命中 → 改错位置且不报错（并绕过 settings 校验、会展开 `$&` 等替换模式），改为按 `MatchResult.index` 切片；`write_file` 智能 append 把**片段**交给要求完整内容的 `validateSettingsEdit`，`.vscode/*.json` 合法写入必失败，改为「旧内容 + 片段」拼完整内容再校验；路径锁 key 归一（`resolve` + realpath）且超时后锁跟随底层 promise settle（上限 60s）；`FileStateCache` 一侧 absPath 一侧 realpath 导致冲突检测被跳过，统一 realpath
+- **M6-3 资源收尾（D-05 D-09 D-10 D-11，P1/P2）**：终端 `process.run()` 的 promise 无人接管 → 终端销毁时未处理拒绝最坏重启扩展宿主，改由 `superviseRun()` 转成 `completed`；工具输出心跳定时器移入 `finally`；`combineAbortSignals` 向任务级 signal 挂监听且不移除（长会话累积闭包 + MaxListenersExceededWarning），改为返回 `dispose()` 并在 `finally` 摘除；终端 fallback 超时不带 `timedOut` → 错误码归类错误
+- **M6-4 纵深防御与打包（D-12 D-13 D-14 D-20 D-21，P2）**：webview 入站消息零校验、diff 回滚 `relPath` 无边界检查 → 新增 `src/webview/inbound-guard.ts`（`isInboundMessage` 结构守卫 + `resolveInsideWorkspace` 路径守卫 + `Array.isArray`）；打包脚本 `patchSharp()` 原地永久改写仓库 `node_modules` → 只改暂存目录拷贝；`zip` 回退不校验退出码 → 静默产出缺依赖废包，改断言退出码与产物、失败删半成品并非 0 退出，`adm-zip` 显式声明进 `devDependencies`；Markdown `image` 分支未过滤协议 → 与链接同套 `isSafeHref` 白名单；`StreamController` 异常路径不收敛会话 → `task_start` 收敛残留、卸载时 `resetAll()`
+- **M6-5 子系统（D-06 D-15 D-16 D-17 D-18 D-19，P1/P2）**：MCP 把子进程任意 stderr 当 transport error → 拒绝所有在途请求（日志多的 server 必踩），改为只记 debug 日志并把尾部 20 行拼进退出原因；`close()` 的 SIGKILL 兜底用 `child.killed` 判断是死代码（`kill()` 后恒 true），改为以 `exit` 事件维护 `exited`；`initialize()` 失败后 `startedHandshake` 不复位导致无法重试；hook 超时只杀 shell，孙进程持有 stdio 时 `close` 永不到来导致 hook 链挂起，改为进程树终止（Win `taskkill /T` / POSIX 进程组）+ 2s 兜底 resolve；checkpoint `index.json` 非原子写；内容池以 utf-8 往返 → 非 UTF-8/二进制文件回滚后损坏，改为全链路 Buffer（含 `coordinator` 与 `sqlite-checkpoint-store`）
+- **V-01（待验证项转修复）**：`WorkerEmbedder.embed()` 中 `worker.send()` 同步抛错时 pending 记录与 60s 定时器残留，改为走 pending 的统一 reject 清理
+
+### Changed
+
+- **测试门禁覆盖 webview-ui 纯逻辑用例**：`vitest.config.ts` 的 `include` 增加 `webview-ui/src/**/*.test.ts`。`webview-ui` 自身 `node_modules` 里的 vitest 4 缺声明依赖 `obug`、`npm test` 启动即失败，其 reducer / 组件纯函数用例（41 项）改由根配置托管
+- 新增 M6 白盒用例：`stream-restart` / `memory-persist-merge` / `m6-2-write-path` / `m6-3-resource-cleanup` / `m6-4-defense` / `m6-5-review-fixes` / `m6-6-restart-propagation`
+- 回归口径：`tsc`（根 + webview-ui）0 error、`eslint` 0 error / 124 warning、`vitest run` 连续两次 216 passed / 1 skipped（217 文件）
+
 ## [0.9.8] - 2026-10-24
 
 ### Added

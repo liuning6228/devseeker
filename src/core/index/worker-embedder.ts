@@ -224,7 +224,20 @@ export class WorkerEmbedder implements Embedder {
         timer,
       });
 
-      this.worker!.send({ type: 'embed', id, inputs, kind });
+      // M6-6 · V-01：send() 同步抛错（IPC 已关闭 / 序列化失败）必须走 pending 的统一清理。
+      // 旧实现让 executor 抛错，pending 记录与 60s 定时器会残留到超时或 dispose。
+      try {
+        this.worker!.send({ type: 'embed', id, inputs, kind });
+      } catch (e) {
+        const err =
+          e instanceof AgentError
+            ? e
+            : new AgentError({
+                code: ErrorCodes.INDEX_EMBEDDER_UNAVAILABLE,
+                message: `embedding 请求发送失败：${String(e)}`,
+              });
+        this.pendingRequests.get(id)?.reject(err);
+      }
     });
   }
 

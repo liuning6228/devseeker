@@ -156,8 +156,39 @@ export class StreamController {
     return this.sessions.get(streamId)?.buffer;
   }
 
-  /** 清理所有会话（会话切换 / 清空历史时调用） */
+  /**
+   * 同轮重试撤销（M6-6 · N-01）。
+   *
+   * Provider 已交付内容后断流重试时，宿主会发 `stream_restart`：本轮此前写进 DOM 的正文
+   * 全部作废。这里**保留会话与 DOM 锚点**（本轮消息容器不变），只清空已渲染节点和
+   * buffer/pending，随后到达的 delta 从零重新累积。
+   *
+   * 与 `resetAll()` 的区别：不动 `sessions` 表，也不摘 `el` 引用。
+   */
+  reset(streamId: string): void {
+    const sess = this.sessions.get(streamId);
+    if (!sess) return;
+    sess.buffer = '';
+    sess.flushedLen = 0;
+    sess.pendingChunks = [];
+    if (sess.el) {
+      while (sess.el.firstChild) sess.el.removeChild(sess.el.firstChild);
+      sess.el.removeAttribute('data-stream-active');
+    }
+  }
+
+  /**
+   * 清理所有会话（会话切换 / 清空历史 / 卸载时调用）。
+   * M6-4 · D-21：先摘掉 DOM 锚点、pending 与 buffer 引用，再清表——
+   * 否则已脱离的 DOM 节点与大段 buffer 会被闭包继续持有。
+   */
   resetAll(): void {
+    for (const sess of this.sessions.values()) {
+      sess.el?.removeAttribute('data-stream-active');
+      sess.el = null;
+      sess.pendingChunks = [];
+      sess.buffer = '';
+    }
     this.sessions.clear();
   }
 

@@ -24,9 +24,10 @@ export interface FileSnapshotInput {
   /**
    * 文件内容：
    * - string → 作为 UTF-8 文本存入
+   * - Buffer → 原始字节存入（推荐：非 UTF-8 / 二进制文件回滚不损坏，M6-5 · D-19）
    * - null → 代表此刻文件不存在（回滚时应删除）
    */
-  content: string | null;
+  content: string | Buffer | null;
 }
 
 export interface FileSnapshot {

@@ -241,7 +241,8 @@ export function createPdfTranslator(deps: CreatePdfTranslatorDeps): PdfTranslato
 
 // ─────────── 翻译调用 ───────────
 
-async function translateBatch(
+/** 单批翻译（导出供白盒用例覆盖 stream_restart 撤销语义） */
+export async function translateBatch(
   provider: IProvider,
   texts: string[],
   signal: AbortSignal,
@@ -262,7 +263,10 @@ async function translateBatch(
     temperature: 0,
     signal,
   })) {
-    if (ev.type === 'text_delta') {
+    if (ev.type === 'stream_restart') {
+      // M6-6 · N-01：Provider 同轮重试 → 已拼的译文片段作废，否则 JSON 数组会被拼坏
+      out = '';
+    } else if (ev.type === 'text_delta') {
       out += ev.text;
     } else if (ev.type === 'error') {
       streamError = ev.error.message;

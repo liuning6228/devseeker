@@ -34,6 +34,15 @@ export interface FileStateCacheEntry {
   recordedAt: number;
 }
 
+/**
+ * M6-2 · D-08：缓存 key 归一。调用方已尽量传 realpath，这里再做 resolve（去掉 `.`/`..`/尾斜杠），
+ * Windows 文件系统大小写不敏感 → 统一小写，避免 `C:\a.ts` 与 `c:\A.ts` 被当成两个文件。
+ */
+function cacheKey(filePath: string): string {
+  const resolved = resolvePath(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 export class FileStateCache {
   private store = new Map<string, FileStateCacheEntry>();
   /** TTL ms，默认 30000 */
@@ -45,7 +54,7 @@ export class FileStateCache {
 
   /** read_file 成功后调用 */
   record(filePath: string, mtimeMs: number, owner?: string): void {
-    this.store.set(filePath, {
+    this.store.set(cacheKey(filePath), {
       filePath,
       recordedMtimeMs: mtimeMs,
       recordedAt: Date.now(),
@@ -60,8 +69,9 @@ export class FileStateCache {
    * 另一个基于旧内容的 `write_file` 也会被判冲突，而不是静默覆盖。
    */
   markWritten(filePath: string, mtimeMs: number, writer: string): void {
-    const prev = this.store.get(filePath);
-    this.store.set(filePath, {
+    const key = cacheKey(filePath);
+    const prev = this.store.get(key);
+    this.store.set(key, {
       filePath,
       recordedMtimeMs: mtimeMs,
       recordedAt: Date.now(),
@@ -72,10 +82,11 @@ export class FileStateCache {
 
   /** 查询文件是否有缓存且未过期；返回缓存条目或 null */
   get(filePath: string): FileStateCacheEntry | null {
-    const entry = this.store.get(filePath);
+    const key = cacheKey(filePath);
+    const entry = this.store.get(key);
     if (!entry) return null;
     if (Date.now() - entry.recordedAt > this.ttlMs) {
-      this.store.delete(filePath);
+      this.store.delete(key);
       return null;
     }
     return entry;
@@ -83,7 +94,7 @@ export class FileStateCache {
 
   /** 清除某文件的缓存（写入成功后调用） */
   invalidate(filePath: string): void {
-    this.store.delete(filePath);
+    this.store.delete(cacheKey(filePath));
   }
 
   /** 清除全部缓存（TaskLoop 结束时调用） */

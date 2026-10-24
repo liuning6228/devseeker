@@ -208,7 +208,10 @@ export async function detectDebugNeedSemantic(
     });
 
     for await (const event of stream) {
-      if (event.type === 'text_delta') {
+      if (event.type === 'stream_restart') {
+        // M6-6 · N-01：同轮重试 → 先前回答作废（maxTokens=10，仍可能已吐出半句）
+        response = '';
+      } else if (event.type === 'text_delta') {
         response += event.text;
       }
       if (event.type === 'done') break;

@@ -67,7 +67,7 @@ export class CheckpointCoordinator {
   private enabled: boolean;
 
   /** relPath → 任务前的内容（null = 任务开始时文件不存在） */
-  private pending = new Map<string, string | null>();
+  private pending = new Map<string, Buffer | null>();
   /** 正在进行的读操作，保证 finalize 时能等齐 */
   private readonly inflight: Promise<void>[] = [];
   /** 本 turn 内已创建的 step checkpoint 计数（用于 label 编号） */
@@ -240,14 +240,13 @@ export class CheckpointCoordinator {
   // ─────────── internals ───────────
 
   /**
-   * 读当前文件内容；若不存在或读失败，返回 null（作为 wasDeleted 快照）。
-   * 二进制/非 UTF-8 文件暂视为不存在。
+   * 读当前文件内容（原始字节）；若不存在或读失败，返回 null（作为 wasDeleted 快照）。
    */
-  private async readCurrent(relPath: string): Promise<string | null> {
+  private async readCurrent(relPath: string): Promise<Buffer | null> {
     const abs = path.resolve(this.workspaceRoot, relPath);
     try {
-      const content = await fs.readFile(abs, 'utf-8');
-      return content;
+      // M6-5 · D-19：按原始字节读，不做 utf-8 解码——GBK/二进制文件回滚后字节一致
+      return await fs.readFile(abs);
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code && code !== 'ENOENT') {

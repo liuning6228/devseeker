@@ -17,14 +17,39 @@
  *
  * 不变量：
  * - 锁只在进程内有效（Extension Host 单线程），不跨进程；
- * - 路径归一化：Windows 大小写不敏感，统一小写作为 key；
+ * - 路径归一化：调用方先经 `resolveLockPath` 解析为绝对 realpath（M6-2 · D-07：
+ *   相对路径 / 绝对路径 / 符号链接指向同一文件时必须命中同一把锁），
+ *   `lockKey` 再做 resolve + Windows 统一小写；
  * - 释放是幂等的，且只在仍是队尾时清理 key（避免误删后来者的链）。
  */
+
+import { promises as fs } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 
 const tails = new Map<string, Promise<void>>();
 
 function lockKey(rawPath: string): string {
-  return process.platform === 'win32' ? rawPath.toLowerCase() : rawPath;
+  const resolved = resolvePath(rawPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * M6-2 · D-07：把工具参数里的 file_path 归一为锁路径。
+ *
+ * - 相对路径按 workspaceRoot 解析（与工具自身的解析口径一致）；
+ * - 文件存在 → realpath；不存在（新建）→ 父目录 realpath + 文件名；都失败 → 绝对路径兜底。
+ */
+export async function resolveLockPath(filePath: string, workspaceRoot?: string): Promise<string> {
+  const abs = isAbsolute(filePath) ? filePath : resolvePath(workspaceRoot ?? process.cwd(), filePath);
+  try {
+    return await fs.realpath(abs);
+  } catch {
+    try {
+      return join(await fs.realpath(dirname(abs)), basename(abs));
+    } catch {
+      return resolvePath(abs);
+    }
+  }
 }
 
 /**

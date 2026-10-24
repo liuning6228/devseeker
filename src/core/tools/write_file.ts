@@ -248,7 +248,9 @@ export class WriteFileTool implements ITool<WriteFileArgs, ToolResult> {
 
     // 4.5 文件变更冲突检测（§8.11.2）
     if (ctx.fileStateCache) {
-      const cached = ctx.fileStateCache.get(absPath);
+      // M6-2 · D-08：read_file / search_replace / 写后刷新均以 realpath 为 key；用 absPath 查会在
+      // 符号链接 / 大小写不同 / 8.3 短名等场景下未命中，冲突检测被静默跳过
+      const cached = ctx.fileStateCache.get(await safeRealpath(absPath));
       if (cached) {
         // M5-B3 · 跨 owner 的覆盖保护：另一个 loop（并行可写子代理）在本缓存条目
         // 被刷新后已写过这个文件，本方的内容基于旧版本 → 必须拒写，而不是静默覆盖。
@@ -317,7 +319,21 @@ export class WriteFileTool implements ITool<WriteFileArgs, ToolResult> {
     }
 
     // 7.5 Settings 文件写保护校验（§8.11.3）
-    const validation = validateSettingsEdit(absPath, effectiveContent);
+    // M6-2 · D-04：校验契约是「写后完整内容」。append（含智能 append）只携带片段，
+    // 直接拿片段去 JSON.parse 必然失败 → 必须先拼出「旧内容 + 片段」。
+    let postWriteContent = effectiveContent;
+    if (effectiveMode === 'append') {
+      if (effectiveContent !== args.content) {
+        postWriteContent = args.content; // 智能 append：args.content 即写后全文
+      } else if (exists) {
+        try {
+          postWriteContent = (await fs.readFile(absPath, 'utf-8')) + effectiveContent;
+        } catch (e) {
+          return fail(ErrorCodes.TOOL_EXEC_FAILED, `读取原文件失败：${(e as Error).message}`);
+        }
+      }
+    }
+    const validation = validateSettingsEdit(absPath, postWriteContent);
     if (!validation.valid) {
       return fail(
         ErrorCodes.TOOL_ARGS_INVALID,

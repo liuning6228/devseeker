@@ -219,7 +219,10 @@ async function transcribePage(provider: IProvider, dataUrl: string, signal: Abor
     temperature: 0,
     signal,
   })) {
-    if (ev.type === 'text_delta') {
+    // M6-6 · N-01：Provider 同轮重试 → 已转录内容作废
+    if (ev.type === 'stream_restart') {
+      out = '';
+    } else if (ev.type === 'text_delta') {
       out += ev.text;
     } else if (ev.type === 'error') {
       streamError = ev.error.message;

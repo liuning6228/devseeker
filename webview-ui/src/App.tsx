@@ -377,6 +377,15 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
         case 'task_event': {
           const event = msg.event as TaskEvent;
 
+          // M6-4 · D-21：新任务开始时若仍有未闭合会话（上个任务的 task_end 丢失/宿主异常），
+          // 先统一收敛写回，避免会话与 buffer 在 StreamController 中常驻
+          if (event.type === 'task_start' && streamController.activeCount > 0) {
+            for (const [sid, text] of streamController.finishAll()) {
+              dispatch({ type: 'TURN_FINALIZE', streamId: sid, text });
+            }
+            streamMsgIdRef.current = null;
+          }
+
           // turn_start：先把上一轮的流式文本写回其消息（否则中间轮文本在 task_end 后丢失），
           // 再注册本轮会话；MessageItem 用 message.streamId 绑定锚点（不再共用"当前轮" sid）
           if (event.type === 'turn_start') {
@@ -395,6 +404,14 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
           // text_delta — DOM 直写，跳过 React
           if (event.type === 'text_delta' && streamMsgIdRef.current) {
             streamController.append(streamMsgIdRef.current, event.text);
+            break;
+          }
+
+          // M6-6 · N-01：Provider 同轮重试 → 本轮已渲染的正文作废，清空 DOM 与 buffer，
+          // 后面的正文重新从零累积（reducer 侧同步清空 fallback 文本/推理/工具卡）
+          if (event.type === 'stream_restart') {
+            if (streamMsgIdRef.current) streamController.reset(streamMsgIdRef.current);
+            dispatch({ type: 'TASK_EVENT', event });
             break;
           }
 
@@ -543,7 +560,11 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
       }
     }
     window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      // M6-4 · D-21：卸载时释放全部流式会话引用
+      streamController.resetAll();
+    };
   }, []);
 
   const handleSend = useCallback((text: string, images?: string[]) => {

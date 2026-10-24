@@ -2,7 +2,9 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    include: ['tests/**/*.test.ts', 'src/**/*.test.ts'],
+    // 说明：webview-ui 是独立包，自身 node_modules 里的 vitest 曾因依赖不全（缺 obug）
+    // 无法启动；其纯逻辑用例（reducer / 组件纯函数）没有 DOM 依赖，一并在这里跑。
+    include: ['tests/**/*.test.ts', 'src/**/*.test.ts', 'webview-ui/src/**/*.test.ts'],
     environment: 'node',
     testTimeout: 10_000,
     // better-sqlite3 为原生 C 模块，与 worker_threads 池在进程/线程退出时会触发

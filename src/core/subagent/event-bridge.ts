@@ -129,6 +129,16 @@ export function createSubagentEventBridge(ctx: SubagentBridgeContext): SubagentE
         textBuf += ev.text;
         scheduleFlush();
         break;
+      case 'stream_restart':
+        // M6-6 · N-01：子代理同轮重试 → 缓冲里的旧正文直接丢弃（不 flush，flush 会把作废
+        // 内容推给卡片），并通知卡片清空已展示的尾部
+        textBuf = '';
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        emit({ type: 'subagent_restart', attempt: ev.attempt });
+        break;
       case 'tool_exec_start':
         flush(); // 先吐文本再看步骤，保证 UI 顺序
         stepStartedAt.set(ev.toolCallId, ev.startTime);

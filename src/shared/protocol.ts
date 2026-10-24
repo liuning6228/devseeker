@@ -94,6 +94,11 @@ export type SubagentProgressEvent =
     }
   /** 子代理正文增量（text_delta 映射，bridge 侧已做合并节流） */
   | { type: 'subagent_text'; text: string }
+  /**
+   * 子代理同轮重试撤销（TaskEvent.stream_restart 映射）：
+   * 卡片已累积的 `textTail` 必须清空，否则会残留作废那一份的尾部。
+   */
+  | { type: 'subagent_restart'; attempt: number }
   /** 子代理进入新一轮 LLM 交互（turn_start 映射）：UI 进度按「轮次/预算」口径展示 */
   | { type: 'subagent_turn'; turn: number }
   | { type: 'subagent_tool_start'; name: string; toolId: string; startTime?: number }
@@ -114,6 +119,12 @@ export type TaskEvent =
   | { type: 'task_start'; taskId: string; userInput: string }
   | { type: 'turn_start'; taskId: string; turn: number }
   | { type: 'text_delta'; taskId: string; text: string }
+  /**
+   * 同轮重试撤销（M6-6 · N-01）：Provider 在断开重试 / 降级非流式前声明「本轮此前交付的
+   * 正文、推理与工具占位全部作废」。消费方（webview 正文缓冲、子代理采集器、tool 卡）
+   * 收到后必须清空本轮已累积内容，重建的正文随后照常增量到达。
+   */
+  | { type: 'stream_restart'; taskId: string; attempt: number }
   | { type: 'reasoning_delta'; taskId: string; text: string }
   | { type: 'tool_start'; taskId: string; toolCallId: string; name: string }
   | { type: 'tool_args_delta'; taskId: string; toolCallId: string; partial: string }

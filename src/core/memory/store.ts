@@ -14,7 +14,12 @@
  *
  * 工具层不直接操作文件，全部经由 MemoryStore 方法。
  *
- * 并发：单进程内通过内存 Map 缓存，写入整表覆盖一次（原子）。
+ * 并发（M6-1 · D-02）：同一文件可能被多个 MemoryStore 实例（panel / context-panel /
+ * builtin-provider）与多个窗口同时写入。因此：
+ * - 读：文件签名（mtime+size）变化即重新读盘，不再「只读一次」；
+ * - 写：只把**本次变更**（upsert / remove）应用到「当前磁盘内容」上再原子写回，
+ *   而不是用本实例的内存快照整表覆盖（否则会回滚别的实例刚写入的条目）；
+ * - 同进程内按文件路径串行化，临时文件名带随机后缀，避免互相踩踏。
  */
 
 import { promises as fs } from 'node:fs';
@@ -41,6 +46,15 @@ export interface MemoryStoreOptions {
 const DEFAULT_FILE = 'memories.jsonl';
 const DEFAULT_DIR = '.devseeker';
 
+/** 一次持久化只携带本次变更；`reset` 仅供 clear()（测试用） */
+type PersistChange =
+  | { kind: 'upsert'; record: MemoryRecord }
+  | { kind: 'remove'; id: string }
+  | { kind: 'reset' };
+
+/** 文件不存在时的签名 */
+const MISSING_SIG = 'missing';
+
 export class MemoryStore {
   private readonly workspacePath: string | undefined;
   private readonly globalPath: string;
@@ -48,6 +62,8 @@ export class MemoryStore {
   /** 缓存：id → record */
   private records = new Map<string, MemoryRecord>();
   private loaded = false;
+  /** M6-1 · 上次读/写后的文件签名：变化即说明有别的实例写过 */
+  private readonly fileSigs = new Map<string, string>();
 
   constructor(opts: MemoryStoreOptions) {
     const file = opts.fileName ?? DEFAULT_FILE;
@@ -59,19 +75,27 @@ export class MemoryStore {
     this.embedder = opts.embedder;
   }
 
-  /** 懒加载：按需读取两个 JSONL 文件到内存 */
+  /**
+   * 懒加载：按需读取两个 JSONL 文件到内存。
+   * M6-1 · D-02：已加载后若磁盘签名变化（其他实例/窗口写过）则重新读盘。
+   */
   async load(): Promise<void> {
-    if (this.loaded) return;
+    if (this.loaded && !(await this.diskChanged())) return;
     const all: MemoryRecord[] = [];
     if (this.workspacePath) {
       all.push(...(await readJsonl(this.workspacePath)));
     }
     all.push(...(await readJsonl(this.globalPath)));
     // 规范化 + 去重（以 id 为键，后者覆盖前者：workspace 在前，被 global 同 id 覆盖）
+    const next = new Map<string, MemoryRecord>();
     for (const r of all) {
       if (this.isValidRecord(r)) {
-        this.records.set(r.id, r);
+        next.set(r.id, r);
       }
+    }
+    this.records = next;
+    for (const file of this.files()) {
+      this.fileSigs.set(file, await fileSignature(file));
     }
     this.loaded = true;
   }
@@ -137,8 +161,7 @@ export class MemoryStore {
       }
       rec.keywords = merged;
     }
-    this.records.set(rec.id, rec);
-    await this.persist(rec.scope);
+    await this.persist(rec.scope, { kind: 'upsert', record: rec });
     return rec;
   }
 
@@ -194,8 +217,7 @@ export class MemoryStore {
       }
       rec.keywords = merged;
     }
-    this.records.set(rec.id, rec);
-    await this.persist(rec.scope);
+    await this.persist(rec.scope, { kind: 'upsert', record: rec });
     return rec;
   }
 
@@ -233,8 +255,7 @@ export class MemoryStore {
     if (patch.content !== undefined || patch.title !== undefined) {
       await this.computeEmbedding(next).catch(() => {});
     }
-    this.records.set(id, next);
-    await this.persist(next.scope);
+    await this.persist(next.scope, { kind: 'upsert', record: next });
     return next;
   }
 
@@ -248,16 +269,15 @@ export class MemoryStore {
         message: `记忆 id 不存在：${id}`,
       });
     }
-    this.records.delete(id);
-    await this.persist(existing.scope);
+    await this.persist(existing.scope, { kind: 'remove', id });
   }
 
   /** 清空（测试用） */
   async clear(): Promise<void> {
     this.records.clear();
     this.loaded = true;
-    await this.persist('workspace').catch(() => {});
-    await this.persist('global').catch(() => {});
+    await this.persist('workspace', { kind: 'reset' }).catch(() => {});
+    await this.persist('global', { kind: 'reset' }).catch(() => {});
   }
 
   // ─────────── internals ───────────
@@ -286,6 +306,17 @@ export class MemoryStore {
     }
   }
 
+  private files(): string[] {
+    return this.workspacePath ? [this.workspacePath, this.globalPath] : [this.globalPath];
+  }
+
+  private async diskChanged(): Promise<boolean> {
+    for (const file of this.files()) {
+      if ((await fileSignature(file)) !== (this.fileSigs.get(file) ?? MISSING_SIG)) return true;
+    }
+    return false;
+  }
+
   /** v1.8.0：计算记忆的 embedding 向量 */
   private async computeEmbedding(rec: MemoryRecord): Promise<void> {
     await computeEmbeddingForRecord(rec, this.embedder);
@@ -307,42 +338,108 @@ export class MemoryStore {
     );
   }
 
-  /** 重写某 scope 对应的 JSONL 文件（Phase 5 Phase C Step 8 · 原子写） */
-  private async persist(scope: MemoryScope): Promise<void> {
+  /**
+   * 把一次变更写入某 scope 对应的 JSONL（原子写）。
+   *
+   * M6-1 · D-02：以「当前磁盘内容」为基准应用本次变更，而不是用内存快照整表覆盖：
+   * - upsert：磁盘上同 id 的 `updatedAt` 更新时保留磁盘版本（更新者胜）
+   * - remove：只删除该 id，不会连带回滚别的实例刚写入的条目
+   * - 不在磁盘上且不是本次变更的缓存条目视为已被别处删除，不会被复活
+   * 写完用合并结果刷新本实例该 scope 的缓存。失败时缓存保持不变。
+   */
+  private async persist(scope: MemoryScope, change: PersistChange): Promise<void> {
     const file = scope === 'workspace' ? this.workspacePath : this.globalPath;
     if (!file) return;
-    try {
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      const lines: string[] = [];
-      for (const r of this.records.values()) {
-        if (r.scope !== scope) continue;
-        lines.push(JSON.stringify(r));
-      }
-      const body = lines.join('\n') + (lines.length > 0 ? '\n' : '');
-
-      // 原子写：tempfile → writeSync → fsync → rename（同文件系统原子操作）
-      const tmpFile = path.join(path.dirname(file), `.tmp_${path.basename(file)}_${process.pid}`);
-      const fd = fsSync.openSync(tmpFile, 'w');
+    await withFileQueue(file, async () => {
+      let tmpFile: string | undefined;
       try {
-        fsSync.writeFileSync(fd, body, 'utf-8');
-        fsSync.fsyncSync(fd);
-      } finally {
-        fsSync.closeSync(fd);
+        await fs.mkdir(path.dirname(file), { recursive: true });
+
+        const merged = new Map<string, MemoryRecord>();
+        if (change.kind !== 'reset') {
+          for (const r of await readJsonl(file)) {
+            if (this.isValidRecord(r) && r.scope === scope) merged.set(r.id, r);
+          }
+        }
+        if (change.kind === 'upsert') {
+          const onDisk = merged.get(change.record.id);
+          if (!onDisk || onDisk.updatedAt <= change.record.updatedAt) {
+            merged.set(change.record.id, change.record);
+          }
+        } else if (change.kind === 'remove') {
+          merged.delete(change.id);
+        }
+
+        const lines = Array.from(merged.values(), (r) => JSON.stringify(r));
+        const body = lines.join('\n') + (lines.length > 0 ? '\n' : '');
+
+        // 原子写：tempfile → writeSync → fsync → rename（同文件系统原子操作）
+        // 临时名带随机后缀：同进程多实例 / 多进程并发时不会写到同一个 tmp
+        tmpFile = path.join(
+          path.dirname(file),
+          `.tmp_${path.basename(file)}_${process.pid}_${Math.random().toString(36).slice(2, 10)}`,
+        );
+        const fd = fsSync.openSync(tmpFile, 'w');
+        try {
+          fsSync.writeFileSync(fd, body, 'utf-8');
+          fsSync.fsyncSync(fd);
+        } finally {
+          fsSync.closeSync(fd);
+        }
+        // Windows 下目标文件可能被短暂占用（刚关闭的句柄/杀软扫描），rename 会瞬时
+        // 报 EPERM/EBUSY；做有限退避重试，避免一次抖动就抛“记忆持久化失败”。
+        await renameWithRetry(tmpFile, file);
+        tmpFile = undefined;
+
+        // 刷新本 scope 缓存：顺带吸收其他实例的写入
+        for (const [id, r] of this.records) {
+          if (r.scope === scope) this.records.delete(id);
+        }
+        for (const r of merged.values()) this.records.set(r.id, r);
+        this.fileSigs.set(file, await fileSignature(file));
+      } catch (e) {
+        if (tmpFile) await fs.unlink(tmpFile).catch(() => {});
+        throw new AgentError({
+          code: ErrorCodes.MEMORY_STORE_CORRUPTED,
+          message: `记忆持久化失败：${(e as Error).message}`,
+          cause: e,
+        });
       }
-      // Windows 下目标文件可能被短暂占用（刚关闭的句柄/杀软扫描），rename 会瞬时
-      // 报 EPERM/EBUSY；做有限退避重试，避免一次抖动就抛“记忆持久化失败”。
-      await renameWithRetry(tmpFile, file);
-    } catch (e) {
-      throw new AgentError({
-        code: ErrorCodes.MEMORY_STORE_CORRUPTED,
-        message: `记忆持久化失败：${(e as Error).message}`,
-        cause: e,
-      });
-    }
+    });
   }
 }
 
 // ─────────── helpers ───────────
+
+/** M6-1 · 同进程内按文件串行化读-合并-写（跨 MemoryStore 实例共享） */
+const fileQueues = new Map<string, Promise<void>>();
+
+async function withFileQueue<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const resolved = path.resolve(file);
+  const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const prev = fileQueues.get(key) ?? Promise.resolve();
+  const run = prev.then(fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  fileQueues.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (fileQueues.get(key) === tail) fileQueues.delete(key);
+  }
+}
+
+/** 文件签名（mtime + size）；不存在返回 MISSING_SIG */
+async function fileSignature(file: string): Promise<string> {
+  try {
+    const st = await fs.stat(file);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return MISSING_SIG;
+  }
+}
 
 /** Windows 下 rename 可能因目标被瞬时占用报 EPERM/EBUSY：有限退避重试 */
 async function renameWithRetry(from: string, to: string): Promise<void> {

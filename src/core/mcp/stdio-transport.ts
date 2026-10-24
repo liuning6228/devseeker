@@ -10,14 +10,22 @@
  * 语义：
  * - spawn(command, args, env) 启动子进程
  * - 子进程 stdout 按 `\n` 分行解析 JSON-RPC 消息
- * - 子进程 stderr 合并到 onError（行流），避免漏诊断
+ * - 子进程 stderr 只作诊断：记日志 + 保留尾部若干行拼进退出原因（不触发 onError）
  * - stdin 接受 JSON.stringify(msg) + '\n'
  * - exit / error 触发 onClose
  */
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { getLogger } from '../../infra/logger.js';
 import type { JsonRpcMessage } from './protocol.js';
 import { TransportBase, LineFramer } from './transport.js';
+
+const log = getLogger('mcp.stdio');
+
+/** 退出原因里附带的 stderr 尾部行数 */
+const STDERR_TAIL_LINES = 20;
+/** SIGTERM 后等待自行退出的时间，超时仍未退出则 SIGKILL */
+const KILL_GRACE_MS = 150;
 
 export interface StdioTransportOptions {
   command: string;
@@ -32,6 +40,10 @@ export class StdioTransport extends TransportBase {
   private child: ChildProcess | null = null;
   private framer = new LineFramer();
   private readonly opts: StdioTransportOptions;
+  /** 最近的 stderr 行（只用于诊断） */
+  private stderrTail: string[] = [];
+  /** 子进程是否已真正退出（`child.killed` 只表示信号发送成功，不能当退出判据） */
+  private exited = false;
 
   constructor(opts: StdioTransportOptions) {
     super();
@@ -69,17 +81,26 @@ export class StdioTransport extends TransportBase {
       for (const m of msgs) this.emitMessage(m);
     });
     child.stderr?.setEncoding('utf8');
+    // M6-5 · D-06：stderr 是 MCP server 的常规日志通道（Python/Node 常态），
+    // 不能当 transport error——否则 client 会拒绝所有在途请求
     child.stderr?.on('data', (chunk: string | Buffer) => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      if (text.trim()) this.emitError(new Error(`[stderr] ${text.trim()}`));
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        this.stderrTail.push(line);
+        if (this.stderrTail.length > STDERR_TAIL_LINES) this.stderrTail.shift();
+        log.debug({ cmd: this.opts.command, line: line.slice(0, 500) }, 'mcp server stderr');
+      }
     });
     child.on('error', (err) => {
       this.emitError(err);
     });
     child.on('exit', (code, signal) => {
+      this.exited = true;
       if (this.closed) return;
       this.closed = true;
-      this.emitClose(`child exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
+      const tail = this.stderrTail.length > 0 ? `; stderr: ${this.stderrTail.join(' | ').slice(-1000)}` : '';
+      this.emitClose(`child exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail}`);
     });
   }
 
@@ -110,19 +131,21 @@ export class StdioTransport extends TransportBase {
     } catch {
       /* ignore */
     }
-    // 软关闭 → 150ms 硬杀
+    // 软关闭 → 150ms 未退出则硬杀
     try {
       child.kill('SIGTERM');
     } catch {
       /* ignore */
     }
+    // M6-5 · D-15：旧实现用 `!child.killed` 判断，而 SIGTERM 发送成功后 killed 即为 true，
+    // SIGKILL 分支永远走不到；改为以 exit 事件维护的 exited 标记为准
     setTimeout(() => {
       try {
-        if (!child.killed) child.kill('SIGKILL');
+        if (!this.exited && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       } catch {
         /* ignore */
       }
-    }, 150).unref?.();
+    }, KILL_GRACE_MS).unref?.();
     this.emitClose(reason ?? 'close');
   }
 }

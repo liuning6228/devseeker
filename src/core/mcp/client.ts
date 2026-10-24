@@ -105,20 +105,29 @@ export class McpClient {
       throw wrap(ErrorCodes.MCP_PROTOCOL_VIOLATION, 'initialize already in progress');
     }
     this.startedHandshake = true;
-    if (!this.transport.isOpen) {
-      await this.transport.start();
+    try {
+      if (!this.transport.isOpen) {
+        await this.transport.start();
+      }
+      const params: McpInitializeParams = {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        clientInfo: this.opts.clientInfo ?? { name: 'devseeker', version: '0.1.0' },
+      };
+      const result = await this.request<McpInitializeResult>(MCP_METHOD.INITIALIZE, params);
+      this.serverInfo = result;
+      this.initialized = true;
+      // 握手完成通知
+      await this.notify(MCP_METHOD.INITIALIZED, {});
+      return result;
+    } catch (e) {
+      // M6-5 · D-16：握手失败（超时/进程未就绪/协议错误）必须复位，
+      // 否则之后每次重试都会被「already in progress」拦住，只能重启整个扩展
+      this.startedHandshake = false;
+      this.initialized = false;
+      this.serverInfo = undefined;
+      throw e;
     }
-    const params: McpInitializeParams = {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: { tools: {} },
-      clientInfo: this.opts.clientInfo ?? { name: 'devseeker', version: '0.1.0' },
-    };
-    const result = await this.request<McpInitializeResult>(MCP_METHOD.INITIALIZE, params);
-    this.serverInfo = result;
-    this.initialized = true;
-    // 握手完成通知
-    await this.notify(MCP_METHOD.INITIALIZED, {});
-    return result;
   }
 
   /** 列出所有工具（可翻页） */
@@ -164,6 +173,7 @@ export class McpClient {
     }
     await this.transport.close(reason);
     this.initialized = false;
+    this.startedHandshake = false;
   }
 
   // ───────────── internals ─────────────

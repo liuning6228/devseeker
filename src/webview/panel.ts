@@ -22,6 +22,7 @@ import * as path from 'node:path';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { getWebviewHtml, genNonce } from './html.js';
+import { isInboundMessage, resolveInsideWorkspace } from './inbound-guard.js';
 import { parseUnifiedDiff } from '../core/diff/hunk-parser.js';
 import { revertHunk } from '../core/diff/hunk-reverter.js';
 import type {
@@ -787,7 +788,14 @@ export class DualMindChatPanel {
     this.panel.webview.html = getWebviewHtml(this.panel.webview, context.extensionUri, nonce);
 
     this.panel.webview.onDidReceiveMessage(
-      (m) => this.onWebviewMessage(m as WebviewInboundMessage),
+      (m: unknown) => {
+        // M6-4 · D-12：webview 是不可信边界，结构不合法的消息直接丢弃
+        if (!isInboundMessage(m)) {
+          log.warn({ kind: typeof m }, 'webview message dropped: missing string type');
+          return;
+        }
+        this.onWebviewMessage(m as WebviewInboundMessage);
+      },
       undefined,
       this.disposables,
     );
@@ -1984,7 +1992,11 @@ export class DualMindChatPanel {
       case 'accept_diff': {
         // webview Accept 单文件 → 清除 inline diff 装饰与快照
         const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        const absPath = wsRoot ? path.resolve(wsRoot, msg.relPath) : msg.relPath;
+        const absPath = resolveInsideWorkspace(wsRoot, msg.relPath);
+        if (!absPath) {
+          log.warn({ relPath: msg.relPath }, 'accept_diff rejected: path outside workspace');
+          break;
+        }
         DualMindChatPanel.inlineDiffController?.acceptFile(absPath);
         // 清理该文件对应的 step checkpoint（不再需要回滚）
         this.cleanupCheckpointsOnAccept(msg.relPath).catch((e: unknown) =>
@@ -2006,7 +2018,11 @@ export class DualMindChatPanel {
         // webview Reject 单文件 → 回滚该文件 + 清除 inline diff 装饰与快照
         // 卡片契约 K5：UI 声明（已拒绝）必须等于实际动作——成功/失败/无 checkpoint 都要回执
         const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        const absPath = wsRoot ? path.resolve(wsRoot, msg.relPath) : msg.relPath;
+        const absPath = resolveInsideWorkspace(wsRoot, msg.relPath);
+        if (!absPath) {
+          this.post({ type: 'reject_result', relPath: String(msg.relPath), ok: false, message: '文件路径超出工作区范围' });
+          break;
+        }
         const controller = DualMindChatPanel.inlineDiffController;
         if (msg.checkpointId) {
           this.handleRevertStep(msg.checkpointId).then(
@@ -2059,9 +2075,14 @@ export class DualMindChatPanel {
       case 'reject_all_diffs': {
         // webview Reject All → 逐文件回滚 + 清除 inline diff 装饰与快照
         const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        const files = msg.files;
+        // M6-4 · D-12：空列表可能被前端发成 undefined，不能直接 for...of
+        const files = Array.isArray(msg.files) ? msg.files : [];
         for (const file of files) {
-          const absPath = wsRoot ? path.resolve(wsRoot, file.relPath) : file.relPath;
+          const absPath = resolveInsideWorkspace(wsRoot, file?.relPath);
+          if (!absPath) {
+            this.post({ type: 'reject_result', relPath: String(file?.relPath), ok: false, message: '文件路径超出工作区范围' });
+            continue;
+          }
           if (file.checkpointId) {
             const controller = DualMindChatPanel.inlineDiffController;
             this.handleRevertStep(file.checkpointId).then(
@@ -3607,6 +3628,11 @@ export class DualMindChatPanel {
         });
         let text = '';
         for await (const event of stream) {
+          if (event.type === 'stream_restart') {
+            // M6-6 · N-01：同轮重试 → 此前交付的提炼文本作废
+            text = '';
+            continue;
+          }
           if (event.type === 'text_delta') {
             text += event.text;
           }
@@ -5969,10 +5995,9 @@ export class DualMindChatPanel {
         this.post({ type: 'revert_hunk_result', nonce, ok: false, message: '未打开工作区' });
         return;
       }
-      const absPath = path.resolve(wsRoot, relPath);
+      const absPath = resolveInsideWorkspace(wsRoot, relPath);
       // 安全校验：必须在工作区内
-      const relCheck = path.relative(wsRoot, absPath);
-      if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      if (!absPath) {
         void vscode.window.showErrorMessage('文件路径超出工作区范围');
         this.post({ type: 'revert_hunk_result', nonce, ok: false, message: '路径超出工作区' });
         return;

@@ -747,3 +747,65 @@ npx vitest run                      # 全绿（含新增白盒用例）
 
 - `output-limits` 的失败行识别把 `0 failed` 当成失败信号；`npm ERR!` 不被识别 → 已收窄计数分支并加 `ZERO_COUNT_RE` 预处理。
 - `resolveEffectiveEmbedProvider` 返回体缺 `promotedByApiKey`（调用方无法区分“用户选了云端”与“框架替他改成云端”）→ 三处分支统一返回布尔值。
+
+## 十一、缺陷收口（M6 · 0.9.9）
+
+依据：`docs/CODE-REVIEW-0.9.9.md`（全量评审，20 条缺陷：P0×2 / P1×4 / P2×14）。
+目标：P0、P1、P2 全清；三闸全绿；不改变审批门、沙箱边界与 UI 视觉。
+
+### 11.1 里程碑总览
+
+| 阶段 | 内容 | 缺陷 | 出口条件 |
+| --- | --- | --- | --- |
+| M6-0 | 流式重放收口：`stream_restart` 协议 | D-01 | 断流重试后正文不重复、工具只执行一次 |
+| M6-1 | 记忆持久化：读盘合并 + 原子写 + 串行化 | D-02 | 多实例交错写入不丢条目 |
+| M6-2 | 写路径正确性：settings 校验、回退下标、锁与缓存 key | D-03 D-04 D-07 D-08 | `.vscode/*.json` 可写；回退替换落在命中处 |
+| M6-3 | 资源收尾：未处理拒绝、定时器、监听器、超时标记 | D-05 D-09 D-10 D-11 | 长会话无 listener/定时器增长；超时错误码正确 |
+| M6-4 | 纵深防御与打包：IPC 校验、路径边界、打包脚本 | D-12 D-13 D-14 D-20 D-21 | 打包不污染 `node_modules`；越界回滚被拒 |
+| M6-5 | 子系统补齐：MCP / hooks / checkpoint | D-06 D-15 D-16 D-17 D-18 D-19 | stderr 不打断请求；tree-kill 生效；索引原子写 |
+| M6-6 | 二次全量评审补遗：撤销协议贯穿 + V-01 | N-01 V-01 | 断流重试后 UI/子代理/压缩/PDF 只保留最终内容；send 失败不残留 pending |
+
+### 11.2 缺陷 → 修复对照（已全部落地 ✅）
+
+| 缺陷 | 修复文件 | 修复要点 | 用例 |
+| --- | --- | --- | --- |
+| D-01 | `providers/types.ts`、`providers/openai-compatible.ts`、`core/task/loop.ts` | 新增 `stream_restart` 事件；重试与兜底前发出；消费端清空本轮累积 | `stream-restart.test.ts` |
+| D-02 | `core/memory/store.ts` | `persist` 读盘合并（id + updatedAt 取大）→ 原子写；tmp 加随机后缀；按文件串行 | `memory-persist-merge.test.ts` |
+| D-03 | `core/tools/search_replace.ts` | 三处回退改用 `MatchResult.index` 切片替换；回退路径同样过 settings 校验；不展开 `$` 模式 | `m6-2-write-path.test.ts` |
+| D-04 | `core/tools/write_file.ts` | append 时用「旧内容 + 片段」拼完整内容再校验 | `m6-2-write-path.test.ts` |
+| D-05 | `core/tools/vscode-terminal.ts` | `superviseRun()` 接管 `run()` 拒绝并转 `completed(exitCode 1)` | `m6-3-resource-cleanup.test.ts` |
+| D-06 | `core/mcp/stdio-transport.ts` | stderr 只记 debug 日志 + 保留尾部 20 行拼进退出原因，不再 `emitError` | `m6-5-review-fixes.test.ts` |
+| D-07 | `core/tools/registry.ts`、`path-lock.ts` | `resolveLockPath()` 归一（resolve + realpath）；超时后锁跟随底层 promise settle（上限 60s） | `m6-2-write-path.test.ts` |
+| D-08 | `core/tools/write_file.ts`、`file-state-cache.ts` | 缓存 key 统一 realpath（文件不存在时父目录 realpath + basename） | `m6-2-write-path.test.ts` |
+| D-09 | `core/task/loop.ts` | `stopOutputFlush()` 移入 `finally` | 既有 loop 用例 |
+| D-10 | `core/context/manager.ts` | `combineAbortSignals` 返回 `{ signal, dispose }`；`once: true`；调用处 `finally` dispose | `m6-3-resource-cleanup.test.ts` |
+| D-11 | `core/tools/vscode-terminal.ts` | fallback 结果补 `timedOut` | `m6-3-resource-cleanup.test.ts` |
+| D-12 | `webview/inbound-guard.ts`（新）、`webview/panel.ts` | `isInboundMessage()` 入口守卫；4 处 diff 回滚改用 `resolveInsideWorkspace()`；`Array.isArray` 守卫 | `m6-4-defense.test.ts` |
+| D-13 | `scripts/vsce-package.mjs` | `patchSharp` 只改暂存目录拷贝，不再碰仓库根 `node_modules` | 打包冒烟 |
+| D-14 | `scripts/vsce-package.mjs`、`package.json` | `zip` 回退断言退出码，失败删半成品并非 0 退出；`adm-zip` 入 devDependencies | 打包冒烟 |
+| D-15 | `core/mcp/stdio-transport.ts` | `exit` 事件维护 `exited` 标记控制 SIGKILL | `m6-5-review-fixes.test.ts` |
+| D-16 | `core/mcp/client.ts` | 握手失败复位 `startedHandshake` / `initialized` / `serverInfo` | `m6-5-review-fixes.test.ts` |
+| D-17 | `core/hooks/executor.ts` | 进程树终止（Win `taskkill /T`，POSIX 进程组）+ 2s 兜底 resolve | `m6-5-review-fixes.test.ts` |
+| D-18 | `core/checkpoints/store.ts` | `writeIndex` 与内容池写入均 tmp + rename | `m6-5-review-fixes.test.ts` |
+| D-19 | `core/checkpoints/{store,coordinator,types}.ts`、`storage/sqlite-checkpoint-store.ts` | 快照按原始字节读取，内容池 Buffer 往返 | `m6-5-review-fixes.test.ts` |
+| D-20 | `webview-ui/src/components/MarkdownRenderer.tsx` | `image` 分支过 `isSafeHref`，不合法降级为文本 | `m6-4-defense.test.ts` |
+| D-21 | `webview-ui/src/stream/StreamController.ts`、`App.tsx` | `resetAll` 释放锚点/pending/buffer；`task_start` 收敛残留会话；卸载时 reset | `m6-4-defense.test.ts` |
+| N-01 | `shared/protocol.ts`、`core/task/loop.ts`、`webview-ui/src/{App.tsx,stream/StreamController.ts,state/reducer.ts}`、`core/subagent/{runner,event-bridge}.ts`、`core/context/manager.ts`、`core/pdf/{pdf-translate,vision-ocr}.ts`、`core/router/reasoning-probe.ts`、`webview/panel.ts` | 新增 TaskEvent `stream_restart`；TaskLoop 广播撤销；UI 清 DOM/buffer/推理/本轮工具卡；子代理桥与采集器同步撤销；所有直接消费 Provider 流的位置重置累积器 | `m6-6-restart-propagation.test.ts` |
+| V-01 | `core/index/worker-embedder.ts` | `worker.send()` 同步抛错走 pending 统一 reject 清理（不再等 60s 超时） | `m6-6-restart-propagation.test.ts` |
+
+### 11.3 验证门禁
+
+- `npx tsc --noEmit`（仓库根 + `webview-ui`）→ 0 error
+- `npx eslint src scripts` → 0 error（既有 warning 不增加）
+- 全量 `vitest` → 基线 2990 passed / 8 skipped 不减少，新增用例全绿
+- 实测（M6 收口后）：tsc 双端 0 error；lint 0 error / 124 warning；`vitest run` 连续两次 **216 passed / 1 skipped**（217 文件）
+- `vitest.config.ts` 的 `include` 增加 `webview-ui/src/**/*.test.ts`：webview-ui 自身 node_modules 的 vitest 缺 `obug` 无法启动，其 41 条纯逻辑用例改由根配置托管
+
+### 11.4 明确不做
+
+- 不改 UI 视觉与交互流；不动审批门、沙箱与权限模型
+- 不迁移记忆/checkpoint 存储格式（只做向后兼容的合并写）
+- 不新增运行时依赖（仅把已在用的 `adm-zip` 显式声明进 `devDependencies`）
+- V-02（`sqlite-vector-store` 双 ROLLBACK）只记录结论、本轮不改代码：未证实会造成数据损坏，改动收益低于风险
+- V-03 原假设不成立，无需修复
+

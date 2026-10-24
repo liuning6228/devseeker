@@ -295,6 +295,26 @@ export class StreamingFileWriter {
   }
 
   /**
+   * M6-0 · 流式重试（D-01）时调用 — 丢弃上一轮的部分内容。
+   *
+   * 与 onStreamBroken 的区别：重试会重新交付完整内容，若保留临时文件与断点信息，
+   * 用户会看到一份作废的部分稿，且遗留的 breakpoint-*.json 会指向过期内容。
+   */
+  async discardPartialWrites(): Promise<void> {
+    const discarded = this.tmpPaths.size;
+    if (discarded === 0) return;
+    for (const [toolCallId, tmpPath] of this.tmpPaths) {
+      try {
+        await fs.unlink(tmpPath);
+      } catch {
+        // 临时文件可能尚未创建，忽略
+      }
+      this.cleanup(toolCallId);
+    }
+    log.info({ discardedWriters: discarded }, 'StreamingFileWriter: discarded partial writes after stream restart');
+  }
+
+  /**
    * 获取指定 toolCallId 的临时文件路径（供外部读取用）
    */
   getTmpFilePath(toolCallId: string): string | undefined {
