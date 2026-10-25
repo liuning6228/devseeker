@@ -31,6 +31,12 @@
 
 import { performance } from 'node:perf_hooks';
 
+/**
+ * pending 采样上限。task 缺失配对的 task_end（异常/中断未发出）时，条目会滞留在 pending Map；
+ * 超上限后按插入序淘汰最旧，防止长时间会话下内存无界增长。正常配对路径不受影响。
+ */
+const MAX_PENDING_TURNS = 128;
+
 export interface PerfTurnSample {
   taskId: string;
   /** task send → first token 毫秒，undefined 表示没收到首 token */
@@ -102,6 +108,12 @@ class PerfProbe {
     if (!taskId) return;
     // 幂等：若同 taskId 重复调用，以首次为准
     if (this.pending.has(taskId)) return;
+    // 防御性上限：缺失 task_end 的 task 会残留 pending；超限时按插入序淘汰最旧（其采样不完整，
+    // 但可避免内存无界增长）。Map 迭代序即插入序，未被删除的最早 send 条目在首位。
+    if (this.pending.size >= MAX_PENDING_TURNS) {
+      const oldest = this.pending.keys().next();
+      if (!oldest.done) this.pending.delete(oldest.value);
+    }
     this.pending.set(taskId, {
       taskId,
       sendAt: performance.now(),

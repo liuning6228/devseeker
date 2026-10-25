@@ -104,12 +104,20 @@ function buildProvider(
         reasoningEffort,
       });
 
-    case 'anthropic':
+    case 'anthropic': {
+      // M7-0 · 前缀缓存断点的全局逃生阀：默认开（收益最大的成本回收项）。
+      // 兼容端拒绝 system 块数组 / cache_control 形状时由 Provider 内部熔断自动关闭，
+      // 这个设置只用于"用户已经知道自家网关不支持"时显式免掉一次 400。
+      const promptCaching = vscode.workspace
+        .getConfiguration('devSeeker')
+        .get<boolean>('provider.promptCaching', true);
       return new AnthropicProvider({
         apiKey: apiKey || 'placeholder',
         baseUrl: baseUrl !== PROVIDER_DEFAULTS.anthropic.baseUrl ? baseUrl : undefined,
         model: model !== PROVIDER_DEFAULTS.anthropic.model ? model : undefined,
+        promptCaching,
       });
+    }
 
     case 'openrouter':
       return new OpenAIProvider({
@@ -661,6 +669,36 @@ export class ProviderRegistry {
     // 4. 完全没有 → 任意第一个
     const first = this.providers.values().next();
     return first.done ? undefined : first.value;
+  }
+
+  /**
+   * 解析一个**真正具备 vision 能力且有可用凭证**的 Provider，供 Vision SubAgent 使用。
+   *
+   * 为什么不用 getDefaultProvider('vllm')：后者在 vllm 轨完全未配置时会「任意兜底」返回
+   * 第一个 Provider（可能是 deepseek 等纯文本模型），导致子代理向不支持图像的模型
+   * 发 image_url，只能运行时报错。本方法按 capabilities 硬过滤：
+   *   1) vllm 轨 L1（有凭证 + vision）
+   *   2) vllm 轨任意级（有凭证 + vision）
+   *   3) 任意轨（含 llm，有凭证 + vision）——用户可能把视觉模型配在 llm 轨
+   * 三者都无时返回 undefined，交由上层决定是否回退「主模型直处理」或如实告知失败，
+   * 绝不返回一个不支持图像的占位 Provider。
+   */
+  getVisionProvider(): IProvider | undefined {
+    const isVision = (p: IProvider): boolean => p.capabilities.includes('vision');
+    const pick = (match: (id: string) => boolean): IProvider | undefined => {
+      for (const [id, provider] of this.providers) {
+        if (match(id) && this.hasValidKey(id) && isVision(provider)) {
+          this.probeLatencyDeferred(provider).catch(() => {});
+          return provider;
+        }
+      }
+      return undefined;
+    };
+    return (
+      pick((id) => id.includes(':vllm:L1')) ??
+      pick((id) => id.includes(':vllm:')) ??
+      pick(() => true)
+    );
   }
 
   /**

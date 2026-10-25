@@ -26,6 +26,16 @@ import { parse as parsePartialJson, Allow } from 'partial-json';
 import type { DoneReason, StreamEvent } from './types.js';
 
 // OpenAI/DeepSeek SSE Chunk 片段（只声明我们关心的字段）
+export interface SSEChunkUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  prompt_cache_hit_tokens?: number; // DeepSeek 缓存命中
+  prompt_cache_miss_tokens?: number;
+  /** 标准 OpenAI 形状（OpenAI / Qwen / GLM 兼容端走这里，DeepSeek 走上面两个字段） */
+  prompt_tokens_details?: { cached_tokens?: number };
+}
+
 interface SSEChunk {
   id?: string;
   object?: string;
@@ -48,13 +58,25 @@ interface SSEChunk {
       reasoning_content?: string | null;
     };
   }>;
-  usage?: {
-    prompt_tokens?: number;
-    completion_tokens?: number;
-    total_tokens?: number;
-    prompt_cache_hit_tokens?: number; // DeepSeek 缓存命中
-    prompt_cache_miss_tokens?: number;
-  };
+  usage?: SSEChunkUsage;
+}
+
+/**
+ * M7-0 · 缓存命中 token 的取值链。
+ *
+ * 兼容端一共两种表达：`prompt_cache_hit_tokens`（DeepSeek 系）与
+ * `prompt_tokens_details.cached_tokens`（OpenAI 官方形状，Qwen/GLM/Kimi 兼容端多数照抄）。
+ * 只认前者的话，后者的命中会被记成 0，成本面板的 `cache %` 徽章就永远是 0%，
+ * 于是"前缀缓存到底有没有生效"这件事在 UI 上不可见。
+ */
+export function extractCachedTokens(
+  usage: SSEChunkUsage | undefined,
+): number | undefined {
+  if (!usage) return undefined;
+  const hit = usage.prompt_cache_hit_tokens;
+  if (typeof hit === 'number') return hit;
+  const details = usage.prompt_tokens_details?.cached_tokens;
+  return typeof details === 'number' ? details : undefined;
 }
 
 interface ToolCallAccumulator {
@@ -83,7 +105,7 @@ export class StreamParser {
     if (chunk.usage) {
       const promptTokens = chunk.usage.prompt_tokens ?? 0;
       const completionTokens = chunk.usage.completion_tokens ?? 0;
-      const cachedTokens = chunk.usage.prompt_cache_hit_tokens;
+      const cachedTokens = extractCachedTokens(chunk.usage);
       yield {
         type: 'usage',
         promptTokens,

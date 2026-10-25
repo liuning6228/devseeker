@@ -221,6 +221,8 @@ export function openPreviewPanel(
   opts: OpenPreviewPanelOptions,
 ): vscode.WebviewPanel {
   const v = validatePreviewUrl(opts.url);
+  // 本面板绑定的、已通过校验的 URL；前端回传的其他 URL 一律拒绝（防 openExternal 跳任意目标）
+  const allowedUrl = v.ok ? v.normalizedUrl : undefined;
   const key = opts.url;
   const existing = activePanels.get(key);
   if (existing && (opts.reveal ?? true)) {
@@ -260,12 +262,20 @@ export function openPreviewPanel(
     const m = msg as { type?: string; url?: string; payload?: DomPickedPayload } | undefined;
     if (!m || !m.type) return;
     if (m.type === 'openExternal' && m.url) {
+      if (!allowedUrl || m.url !== allowedUrl) {
+        void vscode.window.showWarningMessage('URL 与本面板不匹配，已拒绝打开');
+        return;
+      }
       try {
         await vscode.env.openExternal(vscode.Uri.parse(m.url));
       } catch (e) {
         void vscode.window.showWarningMessage(`Open external failed: ${(e as Error).message}`);
       }
     } else if (m.type === 'copyUrl' && m.url) {
+      if (!allowedUrl || m.url !== allowedUrl) {
+        void vscode.window.showWarningMessage('URL 与本面板不匹配，已拒绝复制');
+        return;
+      }
       try {
         await vscode.env.clipboard.writeText(m.url);
         void vscode.window.setStatusBarMessage(`URL 已复制：${m.url}`, 2000);

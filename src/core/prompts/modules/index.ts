@@ -22,6 +22,7 @@
  *    11. refactoring-sop        —— 跨文件重构原则
  *    12. i18n-comments          —— 中文注释/文档规范
  *    13. memory-policy          —— 记忆策略
+ *    14. security-discipline    —— 交接前安全扫描纪律（M7-5 新增）
  *   L1 会话区（随 mode / 工具档位变化）：
  *    14. tool-contracts         —— 由 ToolRegistry schema 生成（buildToolContracts）
  *    15. mode-section           —— 当前 Mode 指令（core/modes/index.ts）
@@ -59,3 +60,4 @@ export { ELEMENT_PLUS_ECOSYSTEM_MODULE } from './ecosystem-element-plus.js';
 export { TONGYI_ECOSYSTEM_MODULE } from './ecosystem-tongyi.js';
 export { VLM_OCR_POLICY_MODULE } from './vlm-ocr-policy.js';
 export { VERIFICATION_PROTOCOL_MODULE } from './verification-protocol.js';
+export { SECURITY_DISCIPLINE_MODULE } from './security-discipline.js';

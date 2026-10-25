@@ -58,3 +58,22 @@ export {
 export { parseTestOutput, parseVerifyReport, renderTestSummary, stripAnsi } from './output-parser.js';
 
 export { isDocumentationFile, isDocOnlyChange } from './file-relevance.js';
+
+export type {
+  TaskShape,
+  EvidenceType,
+  EvidenceSignals,
+  EvidenceEvalResult,
+} from './evidence-matrix.js';
+export {
+  classifyFile,
+  detectTaskShapes,
+  requiredEvidence,
+  evaluateEvidence,
+  describeEvidenceRequirement,
+  buildEvidenceGuidance,
+  isTestFile,
+  isFrontendFile,
+  isBuildConfigFile,
+  isDocFile,
+} from './evidence-matrix.js';

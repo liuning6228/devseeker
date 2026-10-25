@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import { existsSync, rmSync, statSync, readFileSync, writeFileSync, mkdirSync, cpSync, renameSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertNativeDependencies } from './assert-native-deps.mjs';
 
 const require_ = createRequire(import.meta.url);
 
@@ -186,6 +187,16 @@ function getAllDependencies(pkgName, visited = new Set()) {
 }
 
 function main() {
+  // M7-3 · 打包不变量硬断言：先确认本机 `npm ci` 装齐了平台原生可选依赖，
+  // 否则直接非零退出——绝不产出"看似成功但运行即崩"的废包（0.9.9 陷阱的机器门）。
+  const native = assertNativeDependencies();
+  if (!native.ok) {
+    console.error('[vsce] ✗ 原生依赖缺失/无法加载，拒绝打包：');
+    for (const { module, reason } of native.missing) console.error(`  · ${module}: ${reason}`);
+    console.error('  → 跑 `npm ci` 复原平台原生可选依赖后重试（见 scripts/lock-fill 教训）。');
+    process.exit(1);
+  }
+
   const args = process.argv.slice(2);
   let targets = TARGETS;
   

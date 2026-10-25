@@ -33,13 +33,18 @@ describe('SubagentDefinition', () => {
     expect(ALL_SUBAGENT_TYPES).toEqual(['Browser', 'Research', 'Guide', 'Verify', 'Vision', 'RequirementAnalyzer', 'Debug', 'Implement']);
   });
 
-  it('Browser def: only web tools, no codebase / read_file', () => {
+  it('Browser def: web + real CDP browser_* + read_file, no codebase / write', () => {
     const tools = BROWSER_DEFINITION.allowedTools;
     expect(tools.has('search_web')).toBe(true);
     expect(tools.has('fetch_content')).toBe(true);
     expect(tools.has('read_url')).toBe(true);
-    // 必须不含本地读写
-    expect(tools.has('read_file')).toBe(false);
+    // M7-2：真实浏览器工具链（CDP）纳入白名单
+    expect(tools.has('browser_navigate')).toBe(true);
+    expect(tools.has('browser_evaluate')).toBe(true);
+    expect(tools.has('browser_screenshot')).toBe(true);
+    expect(tools.has('browser_console')).toBe(true);
+    // read_file 允许（读本地 HTML/截图产物），但仍不含代码库检索/目录列举/写工具
+    expect(tools.has('read_file')).toBe(true);
     expect(tools.has('list_dir')).toBe(false);
     expect(tools.has('search_codebase')).toBe(false);
     expect(tools.has('search_replace')).toBe(false);

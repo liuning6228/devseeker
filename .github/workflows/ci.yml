@@ -49,6 +49,48 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Assert native deps loadable (M7-3 packaging invariant)
+        # 0.9.9 陷阱机器门：npm ci 后平台原生可选依赖必须真正可加载，否则拒绝打包
+        run: node scripts/assert-native-deps.mjs
+
       - name: Verify VSIX packaging (not full package, just dry-run)
         if: matrix.os == 'ubuntu-latest' && matrix.node-version == '22'
         run: npx vsce ls 2>/dev/null || echo '[warn] vsce ls not available (expected in CI without publishing)'
+
+  e2e:
+    # M7-3 · 扩展宿主 e2e 底座：真实 VS Code 实例跑三条 smoke
+    name: E2E (${{ matrix.os }})
+    needs: lint-and-test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # ubuntu 需要虚拟显示；Windows 用真实桌面 session 不需要 xvfb
+      - name: Setup xvfb (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y xvfb libxkbcommon-x11.0 libnotify4 libnss3 libatk-bridge2.0-0 libgtk-3-0 && /usr/bin/Xvfb :99 -screen 0 1024x768x24 & echo "started"
+
+      - name: Run e2e smoke (Ubuntu under xvfb: all 3)
+        if: matrix.os == 'ubuntu-latest'
+        run: DISPLAY=:99 npm run test:e2e
+
+      # Windows 先跑 smoke ①②（activate + provider round），③ checkpoint 依赖 SQLite 原生在 CI 偶发不稳定，仍纳入
+      - name: Run e2e smoke (Windows)
+        if: matrix.os == 'windows-latest'
+        run: npm run test:e2e

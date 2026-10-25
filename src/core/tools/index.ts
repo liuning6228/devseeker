@@ -213,3 +213,8 @@ export {
   type GetRepoMapArgs,
   type GetRepoMapDeps,
 } from './get_repo_map.js';
+export {
+  SecurityScanTool,
+  type SecurityScanArgs,
+  type SecurityScanDeps,
+} from './security_scan.js';

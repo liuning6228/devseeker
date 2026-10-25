@@ -125,3 +125,46 @@ describe('summarizeRunMetrics（M5-O1）', () => {
     expect(s.totalCodeHintsHit).toBe(0);
   });
 });
+
+/**
+ * M7-0 / M7-1 · 缓存纪律漏风计数与运行中追加指令计数
+ *
+ * 这两个字段是 M7 的"是否真的生效"探针：`totalEditContextFallback` 正常应为 0
+ * （非 0 = 有轮次没产生 tool 结果，缓存纪律在静默退化）；
+ * `totalSteeringApplied` 长期为 0 则说明打断式交互并没被 steering 队列替代掉。
+ */
+describe('AgentRunMetricsAccumulator（M7-0 / M7-1）', () => {
+  it('未记录时快照里两个新计数为 0（jsonl 字段稳定）', () => {
+    const snap = new AgentRunMetricsAccumulator().snapshot('task-m7-0', true);
+    expect(snap.editContextFallback).toBe(0);
+    expect(snap.steeringApplied).toBe(0);
+  });
+
+  it('steering 按条数累加（不是按批次）；非法值不污染', () => {
+    const acc = new AgentRunMetricsAccumulator();
+    acc.recordSteering(3);
+    acc.recordSteering(2);
+    acc.recordSteering(0);
+    acc.recordSteering(-4);
+    acc.recordEditContextFallback();
+    const snap = acc.snapshot('task-m7-1', true);
+    expect(snap.steeringApplied).toBe(5);
+    expect(snap.editContextFallback).toBe(1);
+  });
+
+  it('summarize 累加两个新计数，旧记录（无字段）按 0 计', () => {
+    const s = summarizeRunMetrics([
+      mkRecord({ editContextFallback: 1, steeringApplied: 3 }),
+      mkRecord({ steeringApplied: 2 }),
+      mkRecord({}),
+    ]);
+    expect(s.totalEditContextFallback).toBe(1);
+    expect(s.totalSteeringApplied).toBe(5);
+  });
+
+  it('空记录时两个新计数为 0', () => {
+    const s = summarizeRunMetrics([]);
+    expect(s.totalEditContextFallback).toBe(0);
+    expect(s.totalSteeringApplied).toBe(0);
+  });
+});

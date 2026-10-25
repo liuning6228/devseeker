@@ -29,6 +29,7 @@ import {
   type VerificationState,
   type VerificationTier,
 } from './types.js';
+import type { EvidenceType } from './evidence-matrix.js';
 
 /** 门决策所需的状态快照（由 TaskLoop 组装） */
 export interface GateInput {
@@ -47,6 +48,13 @@ export interface GateInput {
   tier: VerificationTier;
   /** hard 门是否已派发过 Verify 子代理 */
   hardAttempted: boolean;
+  /**
+   * M7-8 · 证据矩阵：测试覆盖不到、但仍缺失的合格证据（仅 browser-verify / build-success）。
+   * 非空且尚未就此拦截过 → 升级为**一次**硬拦（缺什么证据、怎么补由循环注入指引）。
+   */
+  escalatableMissingEvidence?: EvidenceType[];
+  /** 就缺失证据已升级拦截的次数（上限 1，避免"拦不停"） */
+  evidenceBlockCount?: number;
 }
 
 /**
@@ -61,6 +69,22 @@ export function decideGate(input: GateInput): GateDecision {
   }
   if (input.editedFileCount === 0 || state === 'NotEdited') {
     return { action: 'allow', reason: 'no-edits' };
+  }
+  // ── M7-8 证据矩阵硬拦：测试覆盖不到的形态（前端/构建）缺证据 → 只升级一次 ──
+  // 复用"只升级一次"模式：evidenceBlockCount 触顶后不再拦，交由后续 allow 标注 Unverified，
+  // 绝不"拦不停"。仅 hard 档执行程序化硬拦（soft 档缺省行为不变，避免过度拦截常规构建/前端改动）。
+  // 放在 state==='Passed' 短路之前，确保"测试过了但前端没做运行时验证"也能被拦。
+  if (
+    config.gate === 'hard' &&
+    input.escalatableMissingEvidence &&
+    input.escalatableMissingEvidence.length > 0 &&
+    (input.evidenceBlockCount ?? 0) < 1 &&
+    input.turn < input.maxTurns
+  ) {
+    return {
+      action: 'hard-verify',
+      reason: `evidence-missing:${input.escalatableMissingEvidence.join(',')}`,
+    };
   }
   if (state === 'Unverified') {
     return {

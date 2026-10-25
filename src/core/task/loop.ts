@@ -71,15 +71,18 @@ import {
   buildCompletionFallbackSummary,
   buildGatePrompt,
   buildUnverifiedWarning,
+  buildEvidenceGuidance,
   computeAffectedTests,
   decideGate,
   decideTier,
   detectTestPlan,
+  evaluateEvidence,
   isDocOnlyChange,
   isVerificationCommand,
   parseTestOutput,
   parseVerifyReport,
   renderTestSummary,
+  type EvidenceSignals,
   type GraphIndexLike,
   type TargetingResult,
   type TestPlan,
@@ -412,6 +415,14 @@ export class TaskLoop {
    * 由 injectContextNote() 入队，runUntilTerminal 在每轮开始前 drain 进 history。
    */
   private pendingContextNotes: string[] = [];
+  /**
+   * M7-0 · 编辑上下文退化计数：本轮没有任何 tool 结果可挂载时，`<edit_context>`
+   * 只能退化成独立 user 消息。此计数必须非零可见（写进运行指标），
+   * 否则"缓存纪律"会在无声中退化。
+   */
+  private editContextFallbackCount = 0;
+  /** M7-1 · 运行中用户追加指令队列（steering），在下一轮请求前进入 history */
+  private pendingSteering: string[] = [];
   /** 子代理能力策略（主 loop 不设） */
   private readonly delegate?: DelegateCapabilityPolicy;
   private verificationState: VerificationState = 'NotEdited';
@@ -422,6 +433,8 @@ export class TaskLoop {
   private gatePromptCount = 0;
   private fixRounds = 0;
   private hardVerifyAttempted = false;
+  /** M7-8 · 证据矩阵缺证据时已升级硬拦的次数（上限 1，避免"拦不停"） */
+  private evidenceBlockCount = 0;
   /** M5-C2 · parse-error 升级只做一次（避免与收尾门互相甩锅形成死循环） */
   private parseErrorEscalated = false;
 
@@ -567,6 +580,15 @@ export class TaskLoop {
   }
 
   /**
+   * M7-1 · 任务是否仍在跑（send() 开跑到 finally 收尾之间为 true）。
+   * Panel 用它区分"追加指令（steering）"与"新任务"，不再靠 taskLoop 是否为 null
+   * —— taskLoop 引用在任务结束后仍保留到下一次覆盖。
+   */
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  /**
    * 运行期替换 system prompt（模式切换用）。
    *
    * 工具白名单是每轮从 `toolFilter` 动态重算的，模式一切换立即生效；
@@ -579,18 +601,51 @@ export class TaskLoop {
     log.info({ taskId: this.taskId }, 'TaskLoop system prompt replaced (mode sync)');
   }
 
-  /** 在现有 system prompt 末尾追加一段运行期说明（不覆盖原文） */
+  /**
+   * 在现有 system prompt 末尾追加一段运行期说明（不覆盖原文）。
+   *
+   * M7-0 · 前缀缓存纪律：**每次调用作废本会话已建立的上行前缀缓存**
+   * （首条 system 一旦改写，Provider 端从第一个不同字节起全部重算）。
+   * 因此这里只允许用于「模式切换」这类用户显式动作导致的 prompt 结构性变更；
+   * 运行期的动态上下文（编辑上下文、诊断、验证提示）一律走
+   * `history.appendToLastToolResult()` / `appendReminder()` 尾部通道，不得回流到 system。
+   */
   appendSystemNote(note: string): void {
     if (!note) return;
     this.history.addSystemSuffix(note);
   }
 
   /**
+   * M7-0 · 把编辑上下文写入本轮最后一条 tool 结果尾部（§8.15.1）。
+   *
+   * 通道选择的原因：tool 结果是"本轮新产生、尚未发送"的消息，追加它不会
+   * 改动任何已经发过的字节，因此 Anthropic/DeepSeek 的上行前缀缓存可以继续命中；
+   * 而 system 首条消息一旦被改写，缓存从第一个不同字节起全线失效。
+   *
+   * 极端情况下本轮没有任何 tool 结果（全部调用被拦/异常）→ 退化为独立 user 消息，
+   * 并计入 `editContextFallbackCount`（进运行指标，不允许静默）。
+   */
+  private injectEditContext(editContextXml: string | null): void {
+    if (!editContextXml) return;
+    if (this.history.appendToLastToolResult(`\n\n${editContextXml}`)) return;
+    this.editContextFallbackCount++;
+    this.metrics.recordEditContextFallback();
+    this.history.addUser(editContextXml);
+    log.info(
+      { taskId: this.taskId, fallbackCount: this.editContextFallbackCount },
+      'TaskLoop: no tool result to attach <edit_context>; fell back to a user message',
+    );
+  }
+
+  /**
    * 用户发起一次请求。
    * 可能触发多轮（工具调用后继续）。
    * @param userInput 用户文本（Hook/emit/history 文本字段使用）
-   * @param images    可选图像 DataURL 数组（W7c）；非空时 history 会把 content 组装为 ContentPart[]
-   *                   → Provider router 根据 needsVision 自动路由到 Qwen-VL / GPT-4o / Claude Vision
+   * @param images    可选图像 DataURL 数组（W7c）；非空时 history 会把 content 组装为 ContentPart[]，
+   *                   并原样发给本 loop 绑定的 provider。是否带图由调用方（panel）决策：
+   *                   配置了 VLLM 时先由 Vision SubAgent 把图转文本、主 loop 只收纯文本；
+   *                   无 VLLM 但主模型具备 vision 能力时才把 image_url 直接透传给主模型。
+   *                   （router 不自动切换模型轨——见 panel.startTask 的三分支。）
    * @returns 终止状态：ok=true 表示正常完成，ok=false + errorCode 表示错误终止
    */
   async send(userInput: string, images?: readonly string[]): Promise<{
@@ -830,6 +885,70 @@ export class TaskLoop {
     });
   }
 
+  /** 每轮最多生效的 steering 条数（超出留在队列里，下一轮继续生效，不丢） */
+  private static readonly MAX_STEERING_PER_TURN = 3;
+
+  /**
+   * M7-1 · 运行中追加指令（steering）：入队即返回，**不打断已完成的工作**。
+   *
+   * 与 `injectContextNote()` 的区别：那是外部系统（后台子代理回报等）塞给模型的
+   * 背景信息；这是**用户改主意/加约束**，必须被模型当成新的要求对待，
+   * 因此以 `[用户追加指令]` 前缀进入下一轮，并显式发 `steering_applied` 事件，
+   * 让 UI 能指出"你的话在第几轮生效"。
+   *
+   * @returns false = 空输入被忽略
+   */
+  steerUser(text: string): boolean {
+    if (typeof text !== 'string' || text.trim().length === 0) return false;
+    const trimmed = text.trim();
+    this.pendingSteering.push(trimmed);
+    this.emit({
+      type: 'steering_queued',
+      taskId: this.taskId,
+      text: trimmed,
+      queued: this.pendingSteering.length,
+    });
+    log.info(
+      { taskId: this.taskId, queued: this.pendingSteering.length },
+      'TaskLoop: steering queued (M7-1)',
+    );
+    return true;
+  }
+
+  /** 是否还有未生效的 steering（panel 在任务收尾后据此决定是否续跑） */
+  hasPendingSteering(): boolean {
+    return this.pendingSteering.length > 0;
+  }
+
+  /** 取走未生效的 steering 并清空（任务已结束时由 panel 转成下一次输入，绝不静默丢弃） */
+  takePendingSteering(): string[] {
+    return this.pendingSteering.splice(0);
+  }
+
+  /** 把待生效的 steering 写入 history（每轮至多 MAX_STEERING_PER_TURN 条） */
+  private drainSteering(): void {
+    if (this.pendingSteering.length === 0) return;
+    const batch = this.pendingSteering.splice(0, TaskLoop.MAX_STEERING_PER_TURN);
+    const left = this.pendingSteering.length;
+    const body =
+      batch.length === 1 ? batch[0]! : batch.map((t, i) => `${i + 1}. ${t}`).join('\n');
+    const text = left > 0 ? `${body}\n（另有 ${left} 条追加指令将在后续轮次继续生效）` : body;
+    this.history.addUser(`[用户追加指令]\n${text}`);
+    // 追加指令就是新一轮意图：让 stale_todo 等提醒按这个时间点重新判断
+    this.lastUserInput = text;
+    this.metrics.recordSteering(batch.length);
+    this.emit({
+      type: 'steering_applied',
+      taskId: this.taskId,
+      count: batch.length,
+      text,
+    });
+    log.info(
+      { taskId: this.taskId, applied: batch.length, left },
+      'TaskLoop: steering applied (M7-1)',
+    );
+  }
+
   /**
    * M3.8 · 运行时提醒注入（Runtime Reminder Injector，对齐 Qoder <system-reminder>）：
    * 每轮 LLM 调用前按规则收集提醒，追加到最后一条 user/tool 消息末尾进入模型上下文。
@@ -893,6 +1012,10 @@ export class TaskLoop {
 
       // 后台子代理回报等外部便签：在下一轮开始前注入 history（进入 LLM 上下文）
       this.drainContextNotes();
+
+      // M7-1 · 运行中 steering：用户追加指令在下一轮开始前进入 history，
+      // 排在便签之后、提醒之前 —— 提醒会追加到这条新 user 消息尾部，位置正确。
+      this.drainSteering();
 
       // M3.8 · 运行时提醒注入（stale todo / 身份保护等；每轮 LLM 调用前检查）
       this.injectRuntimeReminders();
@@ -1333,15 +1456,14 @@ export class TaskLoop {
         toolCallCount: 0,
       };
     }
-    // §8.15.1 · 编辑上下文注入：检测本轮是否包含编辑工具，若是则从 CodebaseIndex
-    // 检索目标文件的符号信息和相邻导出，追加到 system prompt 末尾。
-    // 将上下文写入 history 的首条 system 消息，供后续 LLM 轮次看见。
+    // §8.15.1 · 编辑上下文构建（M7-0 · 前缀缓存纪律改动落点）
+    // 旧实现在此处直接 `addSystemSuffix()`，把 `<edit_context>` 焊进首条 system：
+    // 每个含编辑工具的轮次都改写 system → 上行前缀缓存整段失效（bench 实测
+    // b03 多文件重构的前缀可复用率只有 48.9%，而纯检索任务能到 97%+）。
+    // 现在只**构建**，写入延后到本轮工具结果回填之后（见下方 injectEditContextIntoLastToolResult）。
     // Abort 检查：在可能耗时的 CodebaseIndex 查询前检查用户是否已停止
     if (signal.aborted) return 'aborted';
     const editContextXml = await buildEditContextForTurn(rawCalls, this.workspaceRoot, this.codebaseIndex);
-    if (editContextXml) {
-      this.history.addSystemSuffix(editContextXml);
-    }
 
     // ─── P0-1 · 工具调用执行（并行 + 串行混合）───
     // 分组规则（基于 ToolSafetyLevel，见 src/core/tools/types.ts）：
@@ -1419,6 +1541,10 @@ export class TaskLoop {
 
 
 
+
+    // §8.15.1 · 编辑上下文注入（M7-0）：写进"本轮新产生、尚未发送"的最后一条
+    // tool 结果尾部，与 §8.13 LSP 诊断同通道 —— system 保持逐字节冻结。
+    this.injectEditContext(editContextXml);
 
     // §8.12.2 · 降级触发判断：编辑工具连续失败 ≥ threshold 且未超降级次数
     if (this.editToolFailures >= TaskLoop.DEGRADE_THRESHOLD
@@ -1992,6 +2118,12 @@ export class TaskLoop {
     if (signal.aborted) return 'aborted';
 
     const tier = decideTier(plan, targeting.testFiles.length > 0, cfg.allowNewTests);
+
+    // M7-8 · 证据矩阵：按变更文件形态判定合格证据；signals 目前仅能可靠给出"测试通过"，
+    // browser_verify / build 尚无采集通道 → 前端/构建改动在 hard 档下会被升级为一次硬拦（缺证据）。
+    const evidenceSignals: EvidenceSignals = { testPassed: this.verificationState === 'Passed' };
+    const evidence = evaluateEvidence(this.displayPaths(), evidenceSignals);
+
     const decision = decideGate({
       config: cfg,
       state: this.verificationState,
@@ -2002,6 +2134,8 @@ export class TaskLoop {
       fixRounds: this.fixRounds,
       tier,
       hardAttempted: this.hardVerifyAttempted,
+      escalatableMissingEvidence: evidence.escalatable,
+      evidenceBlockCount: this.evidenceBlockCount,
     });
 
     log.info(
@@ -2027,6 +2161,10 @@ export class TaskLoop {
         this.emit({ type: 'text_delta', taskId: this.taskId, text: `\n\n${warning}\n` });
         this.gateWarning = undefined;
       }
+      // M7-8 · 放行收尾但测试覆盖不到的形态仍缺证据 → 埋点记为"未验证收尾"（不得伪装成已完成）
+      if (evidence.escalatable.length > 0) {
+        this.metrics.recordEvidenceGap(evidence.escalatable);
+      }
       return 'allow';
     }
 
@@ -2035,6 +2173,11 @@ export class TaskLoop {
       : targeting.command;
 
     if (decision.action === 'hard-verify') {
+      // M7-8 · 就缺失证据升级硬拦：记一次数，触顶后不再拦（放行时如实标注 Unverified）
+      if (decision.reason.startsWith('evidence-missing')) {
+        this.evidenceBlockCount++;
+        this.gateWarning = buildEvidenceGuidance(evidence.missing) || this.gateWarning;
+      }
       return this.runHardVerify({ command, tier, targeting, plan }, signal);
     }
 
@@ -2049,7 +2192,7 @@ export class TaskLoop {
       testFiles: targeting.testFiles,
       attempt: this.gatePromptCount,
       lastSummary: this.lastTestSummary,
-      note: targeting.note,
+      note: [targeting.note, buildEvidenceGuidance(evidence.missing)].filter(Boolean).join('\n\n') || undefined,
     }));
     return 'gated';
   }

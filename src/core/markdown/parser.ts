@@ -144,16 +144,17 @@ export function parseFileLink(href: string): FileLinkInfo | undefined {
 /** 顶层解析：按 ``` 代码块切分，再对正文做 inline 解析 */
 export function parseMarkdown(input: string, opts: ParseOptions = {}): MdNode[] {
   const stripUnknownTags = opts.stripUnknownTags ?? true;
-  const text = stripUnknownTags ? stripWhitelistedTags(input) : input;
+  // 剥标签只作用于围栏外的正文；代码块内容必须原样保留，否则会损坏 ``` 内的 <...> 等片段。
+  const strip = (s: string): string => (stripUnknownTags ? stripWhitelistedTags(s) : s);
 
   const nodes: MdNode[] = [];
   const fence = /```(\w*)\n?([\s\S]*?)```/g;
   let last = 0;
   let m: RegExpExecArray | null;
-  while ((m = fence.exec(text)) !== null) {
-    // 前置文本按段落走 inline
+  while ((m = fence.exec(input)) !== null) {
+    // 前置文本按段落走 inline（仅此段剥标签）
     if (m.index > last) {
-      pushParagraphs(nodes, text.slice(last, m.index));
+      pushParagraphs(nodes, strip(input.slice(last, m.index)));
     }
     const lang = (m[1] || '').trim().toLowerCase();
     const code = m[2];
@@ -170,8 +171,8 @@ export function parseMarkdown(input: string, opts: ParseOptions = {}): MdNode[] 
     }
     last = m.index + m[0].length;
   }
-  if (last < text.length) {
-    pushParagraphs(nodes, text.slice(last));
+  if (last < input.length) {
+    pushParagraphs(nodes, strip(input.slice(last)));
   }
   return nodes;
 }

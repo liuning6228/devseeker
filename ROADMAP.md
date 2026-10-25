@@ -695,7 +695,11 @@ npx vitest run                      # 全绿（含新增白盒用例）
 
 - 不引入外部 rerank 模型 / 跨机记忆同步 / 云端索引（保持本地零网络）。
 - 不放宽审批门与沙箱；不改 UI 视觉与交互流。
-- “验证通过后自动沉淀经验记忆”需 LLM 抽取，噪声风险高，留待单独评估。
+- ~~"验证通过后自动沉淀经验记忆"需 LLM 抽取，噪声风险高，留待单独评估。~~
+  **【M7-9 订正 O3】** 该项已实现，不再是"不做"：`src/core/memory/builtin-provider.ts` 提供两档自动提炼——
+  `syncTurn()`（每轮轻量、并发锁、默认 300 max_tokens）与 `onSessionEnd()`（会话结束批量、任务总结/踩坑/参考文件、默认 800 max_tokens、上限裁剪 `SESSION_END_MAX_MEMORIES`），
+  均经写前安全扫描 `scanMemoryContent` + 可写类目校验；提炼函数 `extractor` 未注入时静默跳过（零副作用）。
+  仍保留的是"噪声预算需在真实使用中长期观察"，而非"未实现"。
 
 ### 10.6 完成情况（2026-10-24 收尾）
 
@@ -808,4 +812,74 @@ npx vitest run                      # 全绿（含新增白盒用例）
 - 不新增运行时依赖（仅把已在用的 `adm-zip` 显式声明进 `devDependencies`）
 - V-02（`sqlite-vector-store` 双 ROLLBACK）只记录结论、本轮不改代码：未证实会造成数据损坏，改动收益低于风险
 - V-03 原假设不成立，无需修复
+
+## 十二、对标 Qoder 的弱点收口（M7）
+
+依据：`docs/plans/m7-vs-qoder.md`（逐项源码证据盘点，9 条弱点 C1–C9）。
+出发点修正：M1–M5 的出发句"同样模型下理解力/效率仍不如 Qoder"长期无法证实或证伪，因为**没有尺子**。
+所以 M7 的第一项不是改代码，是建基准集。
+
+盘点结论的前提：**DevSeeker 在能力清单层已不弱于 Qoder**——工具面 60+、只读/网络并行 + 遇写串行的分组执行
+（`loop.ts` P0-1）、四路融合检索（向量 + BM25 + 图 + 知识库）+ CJK bigram + 命中二跳、
+八类子代理 + 后台运行 + `send_message`、记忆 categories/overview/prefetch/自动抽取、
+rules 三 kind + `AGENTS.md` 就近覆盖、审批策略 + 审计 + checkpoint/回滚、MCP + hooks、`@` 选择器与 `/` 命令菜单。
+差距全部在深度与纪律，不在功能有无。
+
+### 12.1 里程碑总览
+
+| 阶段 | 主题 | 治哪个弱点 | 工作量 | 出口条件 |
+| --- | --- | --- | --- | --- |
+| M7-A | 基准集与回归仪表盘 | 方法论缺口 | 2d | `npm run bench` 出 baseline 表；此后每个子项附差值 |
+| M7-0 | 前缀缓存纪律 | **C1** | 3d | 任务内 system 字节级不变；`cacheHitRate ≥ 0.7`（DeepSeek） |
+| M7-1 | 运行中 steering 队列 | **C2** | 2d | 活跃期新消息入队不 abort；已完成工具往返不丢 |
+| M7-2 | 真实浏览器工具链（CDP） | **C3** | 8–10d | 3 条端到端断言跑通，其中一条坏渲染必须被抓住 |
+| M7-3 | 扩展宿主 e2e 底座 | **C4** | 4–5d | CI 有 e2e job；缺原生变体时打包必须失败而非产出废包 |
+| M7-4 | 多根工作区 | **C5** | 5–6d | 三根工作区索引/检索/checkpoint 覆盖全部根 |
+| M7-5 | 发布前安全门 | **C6** | 4d | 5 类植入密钥全召回；净仓 0 findings |
+| M7-6 | 检索底座与召回指标 | **C7** | 3d | 30 条中文查询 `hit@10`/`MRR` 可测且不回退 |
+| M7-7 | i18n 收口 | **C8** | 3d | 错误消息 + 设置项 + 面板标题可切英文 |
+| M7-8 | 完成判据硬化（证据矩阵） | **C9** | 3d | 前端/测试类任务"未验证收尾率"归零 |
+| M7-9 | 收尾与流程对接 | 工程债 | 1–2d | `lock:fill-natives` / `release:upload` 进 scripts 并入 CI |
+
+依赖：M7-8 的 web 证据依赖 M7-2；M7-0/M7-1 的收益陈述依赖 M7-A；M7-3 的打包断言可独立先行。
+
+### 12.2 弱点 → 工作项对照
+
+| 弱点 | 现象（源码证据） | 改法要点 |
+| --- | --- | --- |
+| **C1** 每轮污染 system | `history.addSystemSuffix()` 改写首条 system（`history.ts:82-91`）；每个含编辑工具的轮次注入 `<edit_context>`（`loop.ts:1341-1344`）；Anthropic `body.system` 为纯字符串且无 `cache_control`（`anthropic.ts:274-288`），而 `cache_read_input_tokens` 已解析（`:551-556`）故恒为 0 | 原则：**动态内容只写进"本轮新产生、尚未发送"的消息尾部**。`<edit_context>` 改走既有 `appendToLastToolResult()` 通道；Anthropic 加 system/tools 缓存断点 + `isCacheControlRejection` 熔断（复用 M5-B2 范式）；openai-compatible 补 `prompt_tokens_details.cached_tokens` 回退 |
+| **C2** 运行中不能追加 | `startTask()` 见活跃 loop 即 `abort()`（`panel.ts:2505-2509`），只有 `pendingAbort` 无队列 | `steerUser()` + `pendingSteering` 独立队列，下一轮 `createMessage` 前 drain 为 user 消息；带图输入首版仍走中止提示 |
+| **C3** 无环境闭环 | Browser 子代理只有 `search_web`/`fetch_content`/`read_url`（`definitions.ts:31-41,176-183`）；`run_preview` 只推 URL 给用户点（`panel.ts:705-711`）；全库无 CDP/截图实现 | 本机 Chrome/Edge + `--headless=new --remote-debugging-port=0` + `ws` 自建最小 CDP；`browser_*` 工具族（`safetyLevel='external'` 进审批门）；Browser 子代理输出强制 `<browser_verify>` 契约；探测不到浏览器按能力降级 |
+| **C4** 无 e2e | `test` 仅 `vitest run`（`package.json:1112`），全跑在 `tests/__mocks__/vscode.ts`；ci.yml 无 e2e | `@vscode/test-electron` 三条 smoke；`vsce-package.mjs` 增加"lightningcss/oxide/sharp 变体必须可 require"硬断言 |
+| **C5** 多根塌成一根 | `workspaceFolders?.[0]` 25+ 处（索引根 `auto-indexer.ts:143`、SQLite `extension.ts:784-786`、skill/agent/plan `panel.ts:659,669,686,694` 等） | 新增 `core/workspace/roots.ts` 统一入口；按根遍历索引、`.devseeker` 就近根、影子仓库分根；lint 禁 `workspaceFolders?.[0]` |
+| **C6** 无安全扫描 | 全库搜 `semgrep`/`vulnerab`/`CVE`/`gitleaks` → 0 命中 | `core/security/{dependency-audit,secret-scan,static-hints}.ts` + `security_scan` 工具；push/publish 类审批可选前置；`.devseekerignore` |
+| **C7** 嵌入容量 | 离线模型 `Xenova/multilingual-e5-small`（384 维），缺模型时退化 BM25 | `embeddingModel` 三档（e5-small / bge-small-zh / e5-base）+ 召回基准指标；不引云端 |
+| **C8** i18n 未落地 | `i18n-plan.md` 三项全未勾选；`AgentError.ts:147-151` 硬编码中文 + TODO | `infra/i18n.ts` + l10n bundle；webview 侧自建轻量字典（不引 react-intl）；只做错误/设置/标题 |
+| **C9** 判据偏软 | 验证门 `Unverified` 只警示；U7"不硬拦"（`ROADMAP.md:684`） | 证据矩阵按任务形态要求 test-run / browser-verify / build；缺证据硬拦**一次**；收尾卡片显式"未验证"徽章；埋点 `evidenceProvided` |
+
+### 12.3 验证门禁
+
+```bash
+npx tsc --noEmit -p tsconfig.json    # 0 error（含 webview-ui）
+npm run lint                         # 0 error，既有 warning 不增加
+npx vitest run --pool=forks          # 基线 216 passed / 1 skipped 不减少
+npm run bench                        # 新增：附与 baseline 差值表
+```
+
+### 12.4 明确不做
+
+- 桌面级 ComputerUse（VS Code 场景收益/风险比差，与 CDP 工具链能力重叠）
+- 云端索引、跨机记忆同步、外部 rerank 服务（维持 M5 的本地零网络边界）
+- 全量 UI 文案国际化抽取（只做错误消息、设置项、面板标题）
+- 用真机 Qoder 做自动化对比（本仓无法驱动外部产品；`docs/BENCH.md` 的人工列如实标注为人工填写）
+
+### 12.5 观察项（记录不在 M7 解决）
+
+- **O1** `drainContextNotes()` 以 `addUser()` 注入，Anthropic 的 tool_result 亦映射为 `role:"user"`，存在连续同 role 消息风险。OpenAI 兼容端无碍；命中真实 400 时并入 tool 结果尾部通道。
+- **O2** `buildSystemPrompt()` 每次 send 重建 L2/L3，跨 send 缓存必然分叉——这是"检索前置"的既有取舍。若 M7-A 数据显示跨 send 成本占比显著，单列 M8 议题（L0+L1 冻结 + L2/L3 移尾部）。
+- **O3** `ROADMAP 10.5` 称"验证通过后自动沉淀经验记忆留待评估"，而 `builtin-provider.ts` 已实现同步轮 + 会话结束两档抽取，属文档口径漂移，M7-9 校正。
+
+### 12.6 完成情况
+
+见 `docs/plans/m7-vs-qoder.md` §七 验收记录表（实施时回填）。
 

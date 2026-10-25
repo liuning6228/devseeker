@@ -21,7 +21,9 @@
  */
 
 import * as vscode from 'vscode';
+import * as path from 'node:path';
 import { RuleLoader, type Rule } from '../../core/rules/index.js';
+import { getPrimaryRootPath } from '../../core/workspace/roots.js';
 import {
   renderBaseHtml,
   genPanelNonce,
@@ -239,8 +241,28 @@ function renderErrors(errors: readonly { file: string; message: string }[]): str
 
 // ─────────── 命令 ───────────
 
+/** 归一化路径用于比较（win32 大小写不敏感） */
+function normPathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * 收集本面板实际渲染过的路径集合。
+ * Rules 合法路径同时含 global（~/.devseeker，工作区外）与 workspace 两路，
+ * 因此不能用工作区边界一刀切；改为「只允许打开面板自己暴露过的路径」，拒绝前端伪造。
+ */
+function collectAllowedPaths(input: RulesPanelInput): Set<string> {
+  const s = new Set<string>();
+  for (const r of input.rules) if (r.filePath) s.add(normPathKey(r.filePath));
+  for (const e of input.errors) if (e.file) s.add(normPathKey(e.file));
+  if (input.globalRulesDir) s.add(normPathKey(input.globalRulesDir));
+  if (input.workspaceRulesDir) s.add(normPathKey(input.workspaceRulesDir));
+  return s;
+}
+
 export async function openRulesPanel(context: vscode.ExtensionContext): Promise<vscode.WebviewPanel> {
-  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const workspaceRoot = getPrimaryRootPath();
   const panel = vscode.window.createWebviewPanel(
     'devSeeker.rulesPanel',
     'DevSeeker · Rules',
@@ -252,8 +274,12 @@ export async function openRulesPanel(context: vscode.ExtensionContext): Promise<
     },
   );
 
+  // 面板每次渲染刷新「可见路径集合」；消息处理只信任其中实际渲染过的路径。
+  let allowedPaths = new Set<string>();
+
   const rerender = async (): Promise<void> => {
     const input = await collectRulesPanelInput({ workspaceRoot });
+    allowedPaths = collectAllowedPaths(input);
     panel.webview.html = buildRulesPanelHtml(input, genPanelNonce(), panel.webview.cspSource);
   };
   await rerender();
@@ -264,6 +290,10 @@ export async function openRulesPanel(context: vscode.ExtensionContext): Promise<
     if (m.type === 'refresh') {
       await rerender();
     } else if (m.type === 'openFile' && m.path) {
+      if (!allowedPaths.has(normPathKey(m.path))) {
+        void vscode.window.showWarningMessage('路径不在本面板可见集合内，已拒绝打开');
+        return;
+      }
       try {
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(m.path));
         await vscode.window.showTextDocument(doc, { preview: true, viewColumn: vscode.ViewColumn.One });
@@ -271,6 +301,10 @@ export async function openRulesPanel(context: vscode.ExtensionContext): Promise<
         void vscode.window.showWarningMessage(`打开失败：${(e as Error).message}`);
       }
     } else if (m.type === 'openFolder' && m.path) {
+      if (!allowedPaths.has(normPathKey(m.path))) {
+        void vscode.window.showWarningMessage('路径不在本面板可见集合内，已拒绝打开');
+        return;
+      }
       try {
         await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(m.path));
       } catch {

@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { initLogger, getLogger, closeLogger, type LogLevel } from './infra/logger.js';
+import { setLocale } from './infra/i18n.js';
 import { migrateDeepSeekModelNames } from './providers/model-config.js';
 import {
   initNickname,
@@ -52,6 +53,7 @@ import { InlineDiffController } from './ui/inline-diff-decorator.js';
 import { DIFF_VIEW_URI_SCHEME } from './ui/streaming-diff-view.js';
 import { openSqliteDatabase, defaultSqlitePath } from './core/storage/sqlite-db.js';
 import { SqliteCheckpointStore } from './core/storage/sqlite-checkpoint-store.js';
+import { getPrimaryRootPath } from './core/workspace/roots.js';
 
 let statusBarItem: vscode.StatusBarItem | undefined;
 /** 存储 process 全局监听器引用，deactivate 时移除防止泄漏 */
@@ -79,6 +81,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   const config = vscode.workspace.getConfiguration('devSeeker');
   const level = (config.get<string>('logLevel') ?? 'info') as LogLevel;
+
+  // M7-7 · 用户可见文案语言：优先取 devSeeker.locale 覆盖，'auto'/空则跟随 IDE 语言。
+  // 引擎无 vscode 依赖，故此处是唯一注入点；错误卡片等深层模块经 t()/userMessageForCode 读取。
+  const localeSetting = config.get<string>('locale');
+  setLocale(localeSetting && localeSetting !== 'auto' ? localeSetting : vscode.env.language);
 
   try {
     initLogger({
@@ -232,12 +239,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.commands.registerCommand('devSeeker.showMetrics', async () => {
       log.info('command: showMetrics');
-      const folder = vscode.workspace.workspaceFolders?.[0];
-      if (!folder) {
+      const workspaceRoot = getPrimaryRootPath();
+      if (!workspaceRoot) {
         vscode.window.showWarningMessage('DevSeeker：请先打开一个工作区。');
         return;
       }
-      const filePath = join(folder.uri.fsPath, METRICS_RELATIVE_PATH);
+      const filePath = join(workspaceRoot, METRICS_RELATIVE_PATH);
       let raw = '';
       try {
         raw = await readFile(filePath, 'utf8');
@@ -278,6 +285,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         // M5-O1 · 模型“原地打转”与“预取是否生效”的两个直接指标
         `重复调用被拦  : ${s.totalRepeatBlocked} 次`,
         `检索提示送达  : ${s.totalCodeHintsHit} 次`,
+        // M7-0/M7-1 · 缓存纪律是否漏风、运行中追加指令是否真的被用上
+        `缓存退化次数  : ${s.totalEditContextFallback} 次（正常应为 0）`,
+        `追加指令生效  : ${s.totalSteeringApplied} 条`,
+        // M7-8 · 完成判据硬化：缺合格证据而以"未验证"收尾的次数（越低越好）
+        `未验证收尾    : ${s.unverifiedCompletions} 次`,
         '',
         '最近 10 次：',
         ...records.slice(-10).map(
@@ -781,8 +793,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // 全程不弹 UI、失败只打 log，不影响激活主路径
   // v1.8.3 · 索引库与会话库分离：auto-indexer 内部打开 devseeker-index.sqlite，
   //          不再需要外部传入 SQLite 连接
-  const sessionDb = vscode.workspace.workspaceFolders?.[0]
-    ? await openSqliteDatabase({ dbPath: defaultSqlitePath(vscode.workspace.workspaceFolders[0].uri.fsPath) })
+  const primaryRootPath = getPrimaryRootPath();
+  const sessionDb = primaryRootPath
+    ? await openSqliteDatabase({ dbPath: defaultSqlitePath(primaryRootPath) })
     : undefined;
   if (sessionDb) {
     DualMindChatPanel.sharedSqliteDb = sessionDb;
@@ -816,6 +829,5 @@ export async function deactivate(): Promise<void> {
 }
 
 function getWorkspaceRoot(): string | undefined {
-  const folders = vscode.workspace.workspaceFolders;
-  return folders && folders.length > 0 ? folders[0].uri.fsPath : undefined;
+  return getPrimaryRootPath();
 }

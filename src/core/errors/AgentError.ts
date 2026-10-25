@@ -22,6 +22,7 @@ import {
   type ErrorCode,
   type Severity,
 } from './codes.js';
+import { userMessageForCode } from './user-messages.js';
 
 export interface AgentErrorInit {
   code: ErrorCode;
@@ -136,32 +137,14 @@ export class AgentError extends Error {
 
   /**
    * 面向用户的本地化消息。
-   * 无 userMessage 时回退到 code 对应的内置模板，最终 fallback 到 message。
+   * 无 userMessage 时按当前语言取 code 对应的 catalog 模板（见 user-messages.ts），
+   * 未收录则最终回退到原始 message。
    */
   toUserMessage(): string {
     if (this.userMessage) return this.userMessage;
-    return DEFAULT_USER_MESSAGES[this.code] ?? this.message;
+    return userMessageForCode(this.code) ?? this.message;
   }
 }
-
-/**
- * 简化的用户可见消息默认模板（中文）
- * TODO W3+ 接入 i18n 体系后移入 locales/。
- */
-const DEFAULT_USER_MESSAGES: Partial<Record<ErrorCode, string>> = {
-  [ErrorCodes.PROVIDER_AUTH_INVALID_API_KEY]: 'API 密钥无效，请在设置中重新配置。',
-  [ErrorCodes.PROVIDER_AUTH_EXPIRED]: 'API 密钥已过期，请更新。',
-  [ErrorCodes.PROVIDER_AUTH_INSUFFICIENT_QUOTA]: '账户额度不足，请充值后重试。',
-  [ErrorCodes.PROVIDER_NET_TIMEOUT]: '网络请求超时，请检查网络后重试。',
-  [ErrorCodes.PROVIDER_NET_UNREACHABLE]: '无法连接到模型服务，请检查网络。',
-  [ErrorCodes.PROVIDER_RATE_LIMITED]: '请求频率过高，已自动退避重试。',
-  [ErrorCodes.PROVIDER_DAILY_QUOTA_EXCEEDED]: '免费模型每日配额已耗尽，请切换付费模型或等待次日重置。',
-  [ErrorCodes.PROVIDER_SERVER_5XX]: '模型服务暂时不可用，稍后自动重试。',
-  [ErrorCodes.TOOL_EXEC_TIMEOUT]: '工具执行超时。',
-  [ErrorCodes.TOOL_PATH_INVALID]: '文件路径不合法或不在工作区内。',
-  [ErrorCodes.CONFIG_FILE_MISSING]: '配置文件不存在。',
-  [ErrorCodes.CONFIG_PARSE_FAIL]: '配置文件格式错误，无法解析。',
-};
 
 /**
  * 三方错误归一化（SPEC/error-model.md §8）

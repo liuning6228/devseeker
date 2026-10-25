@@ -221,8 +221,10 @@ describe('AnthropicProvider.createMessage - streaming', () => {
     expect(capturedUrl).toBe('https://api.anthropic.com/v1/messages');
     expect(capturedHeaders['x-api-key']).toBe('sk-ant-test');
     expect(capturedHeaders['anthropic-version']).toBe('2023-06-01');
-    // system 字段独立
-    expect(capturedBody.system).toBe('be brief');
+    // system 字段独立（M7-0：默认打缓存断点 → 块数组形状；关闭时才是纯字符串）
+    expect(capturedBody.system).toEqual([
+      { type: 'text', text: 'be brief', cache_control: { type: 'ephemeral' } },
+    ]);
     expect(capturedBody.messages).toHaveLength(1);
     expect(capturedBody.max_tokens).toBeGreaterThan(0);
     expect(capturedBody.stream).toBe(true);

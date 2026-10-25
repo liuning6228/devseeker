@@ -70,7 +70,7 @@ const parameters = {
 } as const;
 
 export interface CreateSkillDeps {
-  /** 工作区根（懒绑定；panel 注入 `() => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath`） */
+  /** 工作区根（懒绑定；panel 注入 `() => getPrimaryRootPath()`） */
   getWorkspaceRoot(): string | undefined;
   /** 写完后刷新 SkillLoader 缓存 */
   onSkillCreated?(absPath: string, slug: string): void;

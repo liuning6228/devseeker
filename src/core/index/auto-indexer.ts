@@ -42,7 +42,9 @@ import {
 import { OpenAICompatibleEmbedder, OllamaEmbedder, OPENAI_DEFAULT_BASE, type Embedder } from './embedder.js';
 import { WorkerEmbedder } from './worker-embedder.js';
 import { probeLocalOnnx, type LocalOnnxProbe } from './embed-capability.js';
+import { localModelEmbedderParams } from './model-tiers.js';
 import type { Logger } from 'pino';
+import { getPrimaryRootPath } from '../workspace/roots.js';
 
 /** 任一命中即视为「值得索引」的项目。纯 README 仓库不触发。 */
 export const PROJECT_MARKER_FILES: readonly string[] = [
@@ -100,7 +102,7 @@ export interface AutoIndexStateInfo {
 export interface AutoIndexerDeps {
   context: vscode.ExtensionContext;
   log: Logger;
-  /** 工作区根路径；默认读 `vscode.workspace.workspaceFolders[0]`。 */
+  /** 工作区根路径；默认读 `getPrimaryRootPath()`（M7-4 · 多根工作区的主根）。 */
   workspaceRoot?: string;
   /** 文件存在性检查；默认走 fs.access。 */
   exists?: (path: string) => Promise<boolean>;
@@ -140,7 +142,7 @@ export async function maybeAutoReindex(deps: AutoIndexerDeps): Promise<AutoIndex
 
   // 1) 工作区守卫
   const workspaceRoot =
-    deps.workspaceRoot ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    deps.workspaceRoot ?? getPrimaryRootPath();
   if (!workspaceRoot) {
     log.debug('autoIndex: no workspace folder, skip');
     notify('no-workspace');
@@ -526,10 +528,11 @@ export async function defaultBuildEmbedder(
 
   if (provider === 'local-bert') {
     try {
-      // modelDir 传的是「父目录」，hfId 由 transformers.js 拼接。
-      // 真实模型路径：<ext>/models/Xenova/multilingual-e5-small/
+      // modelDir 传的是「父目录」，hfId 由档位表解析后传入（M7-6：单一事实源）。
+      // 真实模型路径：<ext>/models/<spec.subdir>/
       const modelDir = join(extensionPath, 'models');
-      return await WorkerEmbedder.create({ modelDir, extensionPath });
+      const params = localModelEmbedderParams(config.get<string>('codebaseIndex.localEmbeddingModel'));
+      return await WorkerEmbedder.create({ modelDir, extensionPath, ...params });
     } catch {
       return undefined;
     }

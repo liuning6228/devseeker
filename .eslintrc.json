@@ -25,8 +25,23 @@
     "no-empty": "warn",
     "no-control-regex": "off",
     "no-constant-condition": "warn",
-    "no-useless-escape": "warn"
+    "no-useless-escape": "warn",
+    "no-restricted-syntax": [
+      "error",
+      {
+        "selector": "MemberExpression[computed=true][object.type=\"MemberExpression\"][object.property.name=\"workspaceFolders\"][property.type=\"Literal\"][property.raw=\"0\"]",
+        "message": "M7-4：禁止直接取 workspaceFolders?.[0]（多根工作区会塌成首根）。统一走 src/core/workspace/roots.ts 的 getPrimaryRootPath() / getWorkspaceRoots()。"
+      }
+    ]
   },
+  "overrides": [
+    {
+      "files": ["src/core/workspace/roots.ts"],
+      "rules": {
+        "no-restricted-syntax": "off"
+      }
+    }
+  ],
   "ignorePatterns": [
     "out/",
     "dist/",

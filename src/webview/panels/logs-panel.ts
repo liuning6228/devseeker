@@ -29,6 +29,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
+import { getPrimaryRootPath } from '../../core/workspace/roots.js';
 import {
   renderBaseHtml,
   genPanelNonce,
@@ -117,7 +118,9 @@ export function parseNdjsonLine(line: string, source: 'runtime' | 'error'): LogE
   }
   const time = new Date(tsMs).toISOString();
 
-  const rawLevel = obj['level'];
+  // 主 logger 经 formatters.level 写字符串 lvl（并替换掉数字 level）；fallback logger 仍写数字 level。
+  // 优先取 lvl，回退到 level 以兼容两种来源。
+  const rawLevel = obj['lvl'] ?? obj['level'];
   let level: LogLevelName = 'info';
   if (typeof rawLevel === 'number' && LEVEL_MAP[rawLevel]) {
     level = LEVEL_MAP[rawLevel]!;
@@ -134,7 +137,7 @@ export function parseNdjsonLine(line: string, source: 'runtime' | 'error'): LogE
 
   const extra: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (k === 'time' || k === 'level' || k === 'module' || k === 'msg' || k === 'hostname' || k === 'pid' || k === 'v') continue;
+    if (k === 'time' || k === 'lvl' || k === 'level' || k === 'module' || k === 'msg' || k === 'hostname' || k === 'pid' || k === 'v') continue;
     extra[k] = v;
   }
 
@@ -305,15 +308,19 @@ ${header}
 ${filterBar}
 ${table}
 `;
+  // 内联脚本防护：JSON 中的 </ 可能提前终止 <script> 标签，必须转义为 <\/
+  const rowsDataJson = JSON.stringify(
+    input.entries.map((e) => ({
+      time: e.time,
+      level: e.level,
+      module: e.module,
+      msg: e.msg,
+      source: e.source,
+      extra: e.extra,
+    })),
+  ).replace(/<\//g, '<\\/');
   const script = `
-const rowsData = ${JSON.stringify(input.entries.map((e) => ({
-    time: e.time,
-    level: e.level,
-    module: e.module,
-    msg: e.msg,
-    source: e.source,
-    extra: e.extra,
-  })))};
+const rowsData = ${rowsDataJson};
 function applyFilter() {
   const levels = Array.from(document.querySelectorAll('input[data-level]:checked')).map((c) => c.getAttribute('data-level'));
   const mod = document.getElementById('f-module').value.toLowerCase().trim();
@@ -449,7 +456,7 @@ function renderTable(entries: readonly LogEntry[]): string {
 export async function openLogsPanel(
   context: vscode.ExtensionContext,
 ): Promise<vscode.WebviewPanel> {
-  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const workspaceRoot = getPrimaryRootPath();
   const panel = vscode.window.createWebviewPanel(
     'devSeeker.logsPanel',
     'DevSeeker · Logs',

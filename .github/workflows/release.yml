@@ -9,10 +9,32 @@ permissions:
 
 env:
   NODE_VERSION: 22
+  # M7-6 · 打包所带的本地嵌入模型档位（缓存 key 与下载都按模型名分档，换档自动重下）
+  DEVSEEKER_MODEL: e5-small
 
 jobs:
+  # ─── 发布前置门（M7-3）：e2e smoke + 原生依赖可加载性，任一红则不产包 ───
+  e2e-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Assert native deps loadable (packaging invariant)
+        run: node scripts/assert-native-deps.mjs
+      - name: xvfb e2e smoke
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libxkbcommon-x11.0 libnotify4 libnss3 libatk-bridge2.0-0 libgtk-3-0
+          xvfb-run -a npm run test:e2e
+
   # ─── Linux x64 + arm64 ───
   release-linux:
+    needs: e2e-gate
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -29,14 +51,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models/
-          key: models-${{ hashFiles('scripts/download-model.mjs') }}
+          key: models-${{ env.DEVSEEKER_MODEL }}-${{ hashFiles('scripts/download-model.mjs') }}
 
       - run: npm ci
         env:
           ONNXRUNTIME_NODE_DOWNLOAD_DISABLED: 1
 
       - if: steps.cache-model.outputs.cache-hit != 'true'
-        run: npm run download-model
+        run: npm run download-model -- --model ${{ env.DEVSEEKER_MODEL }}
 
       - run: npm run build
 
@@ -63,8 +85,16 @@ jobs:
         with:
           files: 'devseeker-*${{ matrix.target }}.vsix'
 
+      - name: Upload artifact for GitCode publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsix-${{ matrix.target }}
+          path: devseeker-*${{ matrix.target }}.vsix
+          retention-days: 1
+
   # ─── Windows x64 ───
   release-win32:
+    needs: e2e-gate
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -78,14 +108,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models/
-          key: models-${{ hashFiles('scripts/download-model.mjs') }}
+          key: models-${{ env.DEVSEEKER_MODEL }}-${{ hashFiles('scripts/download-model.mjs') }}
 
       - run: npm ci
         env:
           ONNXRUNTIME_NODE_DOWNLOAD_DISABLED: 1
 
       - if: steps.cache-model.outputs.cache-hit != 'true'
-        run: npm run download-model
+        run: npm run download-model -- --model ${{ env.DEVSEEKER_MODEL }}
 
       - run: npm run build
 
@@ -110,8 +140,16 @@ jobs:
         with:
           files: 'devseeker-*win32-x64.vsix'
 
+      - name: Upload artifact for GitCode publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsix-win32-x64
+          path: devseeker-*win32-x64.vsix
+          retention-days: 1
+
   # ─── macOS x64 + arm64 ───
   release-darwin-x64:
+    needs: e2e-gate
     runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
@@ -125,14 +163,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models/
-          key: models-${{ hashFiles('scripts/download-model.mjs') }}
+          key: models-${{ env.DEVSEEKER_MODEL }}-${{ hashFiles('scripts/download-model.mjs') }}
 
       - run: npm ci
         env:
           ONNXRUNTIME_NODE_DOWNLOAD_DISABLED: 1
 
       - if: steps.cache-model.outputs.cache-hit != 'true'
-        run: npm run download-model
+        run: npm run download-model -- --model ${{ env.DEVSEEKER_MODEL }}
 
       - run: npm run build
 
@@ -156,7 +194,15 @@ jobs:
         with:
           files: 'devseeker-*darwin-x64.vsix'
 
+      - name: Upload artifact for GitCode publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsix-darwin-x64
+          path: devseeker-*darwin-x64.vsix
+          retention-days: 1
+
   release-darwin-arm64:
+    needs: e2e-gate
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -170,14 +216,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models/
-          key: models-${{ hashFiles('scripts/download-model.mjs') }}
+          key: models-${{ env.DEVSEEKER_MODEL }}-${{ hashFiles('scripts/download-model.mjs') }}
 
       - run: npm ci
         env:
           ONNXRUNTIME_NODE_DOWNLOAD_DISABLED: 1
 
       - if: steps.cache-model.outputs.cache-hit != 'true'
-        run: npm run download-model
+        run: npm run download-model -- --model ${{ env.DEVSEEKER_MODEL }}
 
       - run: npm run build
 
@@ -200,3 +246,27 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: 'devseeker-*darwin-arm64.vsix'
+
+      - name: Upload artifact for GitCode publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsix-darwin-arm64
+          path: devseeker-*darwin-arm64.vsix
+          retention-days: 1
+
+  # ─── 发布到 GitCode Release（M7-9）：汇聚各平台产物，两段式 OBS 上传 + 回读校验 ───
+  publish-gitcode:
+    needs: [release-linux, release-win32, release-darwin-x64, release-darwin-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all VSIX artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: vsix-*
+          merge-multiple: true
+          path: .
+      - name: Publish to GitCode Release
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        run: npm run release:upload -- --tag "${GITHUB_REF_NAME}"

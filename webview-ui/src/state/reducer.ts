@@ -655,6 +655,19 @@ function reduceTaskEvent(state: AppState, ev: TaskEvent): AppState {
         },
       };
 
+    // M7-1 · 运行中 steering：用户输入已在本地入聊天流，这里只补状态标记
+    case 'steering_queued':
+      return fallbackAppendTextDelta(
+        state,
+        `\n\n🧭 [追加指令已入队（第 ${ev.queued} 条），将在下一轮生效]\n`,
+      );
+
+    case 'steering_applied':
+      return fallbackAppendTextDelta(
+        state,
+        `\n\n🧭 [追加指令已注入上下文（${ev.count} 条），本轮开始生效]\n`,
+      );
+
     case 'task_end': {
       // K3 终态收敛：任何结束时仍在 pending/running 的工具卡统一收敛，不留僵尸卡片。
       // （abort 检查在“每组工具开始前”，已声明未执行的调用永远没有 exec_end）

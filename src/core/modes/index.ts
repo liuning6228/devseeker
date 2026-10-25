@@ -120,6 +120,8 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set<string>([
   'get_terminal_output',
   'get_problems',
   'trace_error',
+  // 安全（M7-5 · L0 security-discipline 要求交接前必用，必须在档位内）
+  'security_scan',
   // 规划与委派
   'todo_write',
   'Agent',

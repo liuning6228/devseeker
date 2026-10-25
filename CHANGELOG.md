@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-10-25
+
+首个正式版本，汇总 M7 能力批次与全量代码评审加固。
+
+### Added
+
+- **M7-2 · 真实浏览器工具族**（`src/core/browser/` + `src/core/tools/browser.ts`）：经一条 CDP 连接驱动本机 headless 浏览器，提供 `navigate / evaluate / screenshot / console / click / type / wait_for`，让 Agent「看见自己产物的运行结果」；`safetyLevel='external'` 纳入审批门与 `approval-policy.yaml`
+- **M7-5 · `security_scan` 工具**（`src/core/security/`）：对「待提交内容（staged diff）+ 工作区跟踪文件」做本地安全扫描，输出 findings 表格（密钥 / 静态提示 / 依赖 CVE），只读不写不上传，`.devseekerignore` 控制噪声
+- **M7-6 · 本地嵌入模型档位与检索召回度量**（`src/core/index/model-tiers.ts`、`recall-metrics.ts`）：把散落硬编码的模型常量收敛为单一事实源档位表（worker-embedder / auto-indexer / panel / download 脚本统一取用）；新增 `hit@k` / `MRR` 召回回归指标
+- **M7-7 · i18n 引擎**（`src/infra/i18n.ts`）：纯函数、不 import vscode，中文为源语言、英文为覆盖层，core 层与单测可直接依赖
+- **M7-8 · 证据矩阵**（`src/core/verification/evidence-matrix.ts`）：按「任务改了什么」判定「什么才算合格证据」，纯判定模块，缺失证据的硬拦/指标/徽章副作用留在 TaskLoop 与验证门
+- **工作区多根支持**（`src/core/workspace/roots.ts`）：统一取主根路径，供面板与守卫复用
+- **基准测试装置**（`bench/` + `npm run bench` / `npm run bench:recall`）：召回与关键路径基准，产出 `docs/BENCH.md`
+
+### Changed
+
+- 移除 `src/core/router/vision-prober.ts`（能力并入既有路由/工具链，避免重复的视觉探测旁路）
+
+### Fixed
+
+- **全量代码评审加固（P2/P3）**：
+  - **webview 面板出口信任**（`git-panel` / `hooks-panel` / `rules-panel` / `preview-panel`）：面板此前直接采用前端回传的 `path` / `url` 去开文件 / 开外链，存在越权打开风险；分别加 `resolveInsideWorkspace` 工作区边界约束、渲染路径白名单、以及面板绑定 URL 比对守卫
+  - **logs-panel**：解析器读 `level` 但主 logger 经 `formatters.level` 写字符串 `lvl`（数字 `level` 被替换）→ 级别恒退化为 `info`；改为优先取 `lvl`、回退 `level` 兼容 fallback logger，并从 `extra` 剥离 `lvl`；内嵌脚本 JSON 的 `</` 转义为 `<\/`，防止提前闭合 `<script>`
+  - **markdown 解析**：剥白名单标签此前早于代码围栏抽取，会损坏 ``` 代码块内的合法 `<...>` 片段；改为仅在围栏外正文剥标签、围栏内原样保留
+  - **liteparse** 首次并发加载竞态：以单一 in-flight Promise 同时充当记忆化与并发共享
+  - **perf-probe** pending 映射无界增长：加 FIFO 上限淘汰最旧条目
+  - **inline-edit 历史** 异步读-改-写丢失更新：以 Promise 链串行化 record / clear
+  - **logger** 注释精确化（multistream 每流 level 为最低阈值而非区间上限）
+
 ## [0.9.9] - 2026-10-24
 
 ### Fixed

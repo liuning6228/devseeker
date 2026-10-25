@@ -10,7 +10,8 @@
  * 职责：
  * - 在 search_replace / write_file 执行前，从 CodebaseIndex 检索目标文件的
  *   符号声明信息和同级目录的导出列表
- * - 注入到 system prompt L2 层，帮助 LLM 写出正确的引用
+ * - 注入到最后一条 tool 结果的尾部（M7-0 缓存纪律），帮助 LLM 写出正确的引用。
+ *   动态内容绝不进 system —— system 逐轮逐字节冻结是前缀缓存命中的前提
  * - CodebaseIndex 不可用时返回空结果（不阻塞编辑流程）
  */
 

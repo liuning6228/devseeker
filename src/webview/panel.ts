@@ -119,8 +119,13 @@ import {
   TraceErrorTool,
   GrepCodeTool,
   GetRepoMapTool,
+  SecurityScanTool,
   TodoWriteTool,
 } from '../core/tools/index.js';
+// M7-5 · 交接门：push/publish/deploy 审批前置本地密钥扫描
+import { matchHandoffCommand } from '../core/security/handoff.js';
+import { scanDiff } from '../core/security/secret-scan.js';
+import { defaultGitRunner } from '../core/tools/git.js';
 import {
   AskUserQuestionTool,
   type AskUserQuestionResponse,
@@ -128,6 +133,7 @@ import {
 import { makeUnifiedDiff, truncateUnifiedDiff } from '../core/tools/diff-utils.js';
 import { VscodeTerminalManager, TerminalRegistry } from '../core/tools/vscode-terminal.js';
 import { GetTerminalOutputTool } from '../core/tools/get_terminal_output.js';
+import { BrowserController, createBrowserTools } from '../core/tools/browser.js';
 import {
   CodebaseIndex,
   Bm25CodebaseIndex,
@@ -136,6 +142,7 @@ import {
   OllamaEmbedder,
   OPENAI_DEFAULT_BASE,
   WorkerEmbedder,
+  localModelEmbedderParams,
   defaultIndexStorePath,
   defaultBm25IndexStorePath,
   hasIgnoredDirSegment,
@@ -225,8 +232,10 @@ import { getLogger } from '../infra/logger.js';
 import { perfProbe } from '../infra/perf-probe.js';
 import { getNickname as readNickname, updateNickname } from '../infra/nickname.js';
 import { isFirstRun as checkFirstRun, ONBOARDING_COMPLETED_KEY } from '../infra/onboarding.js';
+import { getLocale as readI18nLocale } from '../infra/i18n.js';
 import { AgentError, toAgentError, ErrorCodes, classifyErrorCode, FAILOVER_STRATEGY, type FailoverReason } from '../core/errors/index.js';
 import { InlineEditHistory } from '../core/inline-edit/history.js';
+import { getPrimaryRootPath } from '../core/workspace/roots.js';
 
 const log = getLogger('webview.panel');
 
@@ -308,6 +317,8 @@ export class DualMindChatPanel {
   private readonly usageStore: SqliteUsageStore;
   private sqliteDb: SqliteDatabaseLike;
   private readonly terminalManager: VscodeTerminalManager;
+  /** M7-2 · 懒建：首个 browser_* 调用才拉起受控浏览器；dispose 时回收 */
+  private browserController: BrowserController | undefined;
 
   private taskLoop: TaskLoop | null = null;
   /**
@@ -561,6 +572,11 @@ export class DualMindChatPanel {
     this.toolRegistry.register(
       new GetTerminalOutputTool({ terminalManager: this.terminalManager }),
     );
+    // M7-2 · 真实浏览器工具链（external 安全级，纳入审批门）。懒建 controller，
+    // 首个 browser_* 调用才拉起本机 headless 浏览器；探测不到则由工具回 capability-missing。
+    for (const tool of createBrowserTools(() => this.getBrowserController())) {
+      this.toolRegistry.register(tool);
+    }
     // search_codebase 工具注入闭包，以便动态获取当前索引
     // P3 · 融合搜索：优先走 FusionSearcher，降级到单路语义搜索
     // T1 · 提升为实例字段：search_codebase 工具与 <code_hints> 注入共用同一实例
@@ -615,6 +631,8 @@ export class DualMindChatPanel {
         getGraphIndex: () => this.getGraphIndex(),
       }),
     );
+    // M7-5 · security_scan 工具：本地只读安全扫描（密钥/静态提示/依赖 CVE），交接前置
+    this.toolRegistry.register(new SecurityScanTool());
     // W14.2 · search_knowledge 工具：懒加载私有知识库（.devseeker/knowledge/**/*.md）
     this.toolRegistry.register(
       new SearchKnowledgeTool({
@@ -656,7 +674,7 @@ export class DualMindChatPanel {
     // W14.3 · create_skill：把对话沉淀为 .devseeker/skills/<slug>/SKILL.md
     this.toolRegistry.register(
       new CreateSkillTool({
-        getWorkspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+        getWorkspaceRoot: () => getPrimaryRootPath(),
         onSkillCreated: (_absPath, _slug) => {
           // 刷新 SkillLoader 缓存，使下一次 skill 调用命中新创建的 skill
           this.skillLoader?.invalidate();
@@ -666,7 +684,7 @@ export class DualMindChatPanel {
     // W14.4 · create_agent：把对话沉淀为 .devseeker/agents/<slug>/AGENT.md
     this.toolRegistry.register(
       new CreateAgentTool({
-        getWorkspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+        getWorkspaceRoot: () => getPrimaryRootPath(),
         onAgentCreated: (_absPath, _slug) => {
           // 刷新 AgentLoader 缓存，使下一次 Agent 调用命中新创建的 agent
           this.agentLoader?.invalidate();
@@ -683,7 +701,7 @@ export class DualMindChatPanel {
     // create_plan 工具（W6b2）：Plan 模式下产出计划文档
     this.toolRegistry.register(
       new CreatePlanTool({
-        getWorkspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+        getWorkspaceRoot: () => getPrimaryRootPath(),
         getPlanDoc: () => this.modeManager.snapshot().planDoc,
         onPlanWritten: (absPath) => this.onPlanWritten(absPath),
       }),
@@ -691,7 +709,7 @@ export class DualMindChatPanel {
     // update_plan 工具（Phase 5 Phase A）：更新 plan 步骤状态
     this.toolRegistry.register(
       new UpdatePlanTool({
-        getWorkspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+        getWorkspaceRoot: () => getPrimaryRootPath(),
       }),
     );
     // W6b3 联网工具：search_web / fetch_content / read_url
@@ -854,7 +872,7 @@ export class DualMindChatPanel {
   private async initDb(): Promise<void> {
     try {
       const workspaceRootForSqlite =
-        vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ??
+        getPrimaryRootPath() ??
         this.context.globalStorageUri.fsPath;
       const dbPath = defaultSqlitePath(workspaceRootForSqlite);
 
@@ -915,6 +933,17 @@ export class DualMindChatPanel {
   /** 获取用户自定义昵称（内存快照，默认 "DevSeeker"） */
   private getNickname(): string {
     return readNickname();
+  }
+
+  /** M7-2 · 懒建浏览器 controller（executablePath 每次调用时读配置，设置变更即时生效） */
+  private getBrowserController(): BrowserController {
+    if (!this.browserController) {
+      this.browserController = new BrowserController({
+        executableOverride: () =>
+          vscode.workspace.getConfiguration('devSeeker').get<string>('browser.executablePath', '') || undefined,
+      });
+    }
+    return this.browserController;
   }
 
   /** 推送昵称到 webview */
@@ -1595,7 +1624,7 @@ export class DualMindChatPanel {
 
   /** 推送当前生效审批策略到 webview（设置页「审批」Tab 数据源：默认表 + bash 命令级规则） */
   private pushApprovalPolicyConfig(): void {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) {
       this.post({ type: 'approval_policy_config', payload: {
         fileExists: false,
@@ -1644,7 +1673,7 @@ export class DualMindChatPanel {
     bash_read?: boolean;
     bash_write?: boolean;
   }): Promise<void> {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) {
       log.warn({}, 'update_approval_policy ignored: no workspace folder open');
       this.pushApprovalPolicyConfig();
@@ -1775,7 +1804,7 @@ export class DualMindChatPanel {
   private async pushIndexStatus(): Promise<void> {
     try {
       const idx = await this.getCodebaseIndex();
-      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const workspaceRoot = getPrimaryRootPath();
       const ready = idx.size() > 0;
       // W7d3 · 读取上次 reindex 的 filesScanned；若为 0 且当前仍空 → 标记 scannedButEmpty
       const lastFilesScanned = this.context.workspaceState.get<number | undefined>(
@@ -1784,17 +1813,23 @@ export class DualMindChatPanel {
       );
       const scannedButEmpty = !ready && lastFilesScanned === 0;
       const fileCount = idx.listIndexedFiles().length;
+      // M7-6 · 判断当前是否具备向量召回：生效 provider 为 bm25 即无向量（降级态）
+      const effectiveProvider = resolveEffectiveEmbedProvider(vscode.workspace.getConfiguration('devSeeker'), {
+        localOnnx: probeLocalOnnx(this.context.extensionPath),
+      }).provider;
+      const vectorRecall: 'on' | 'off' = effectiveProvider === 'bm25' ? 'off' : 'on';
       const payload: IndexStatusPayload = {
         ready,
         fileCount,
         modelId: undefined,
+        vectorRecall,
         ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(scannedButEmpty ? { scannedButEmpty: true } : {}),
       };
       this.post({ type: 'index_status', payload });
       // B-1.0.1-D · 同步更新状态栏
       if (ready) {
-        setIndexStatusBar('ready', { fileCount });
+        setIndexStatusBar('ready', { fileCount, vectorRecall });
       } else if (scannedButEmpty) {
         setIndexStatusBar('empty', {
           fileCount: 0,
@@ -1828,6 +1863,7 @@ export class DualMindChatPanel {
         this.pushSessionList();
         this.pushIndexStatus();
         this.pushModeStatus();
+        this.pushLocale(); // M7-7 · 透传语言，webview 端固定文案据此本地化
         this.pushNickname(); // 推送用户自定义昵称
         // W7e4 · 恢复上次持久化的 todo 列表
         this.pushTodoList(this.getTodos());
@@ -1991,7 +2027,7 @@ export class DualMindChatPanel {
 
       case 'accept_diff': {
         // webview Accept 单文件 → 清除 inline diff 装饰与快照
-        const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        const wsRoot = getPrimaryRootPath();
         const absPath = resolveInsideWorkspace(wsRoot, msg.relPath);
         if (!absPath) {
           log.warn({ relPath: msg.relPath }, 'accept_diff rejected: path outside workspace');
@@ -2017,7 +2053,7 @@ export class DualMindChatPanel {
       case 'reject_diff': {
         // webview Reject 单文件 → 回滚该文件 + 清除 inline diff 装饰与快照
         // 卡片契约 K5：UI 声明（已拒绝）必须等于实际动作——成功/失败/无 checkpoint 都要回执
-        const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        const wsRoot = getPrimaryRootPath();
         const absPath = resolveInsideWorkspace(wsRoot, msg.relPath);
         if (!absPath) {
           this.post({ type: 'reject_result', relPath: String(msg.relPath), ok: false, message: '文件路径超出工作区范围' });
@@ -2074,7 +2110,7 @@ export class DualMindChatPanel {
 
       case 'reject_all_diffs': {
         // webview Reject All → 逐文件回滚 + 清除 inline diff 装饰与快照
-        const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        const wsRoot = getPrimaryRootPath();
         // M6-4 · D-12：空列表可能被前端发成 undefined，不能直接 for...of
         const files = Array.isArray(msg.files) ? msg.files : [];
         for (const file of files) {
@@ -2153,7 +2189,7 @@ export class DualMindChatPanel {
         {
           const cmd = msg.command;
           if (cmd) {
-            const cwd = msg.cwd ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+            const cwd = msg.cwd ?? getPrimaryRootPath() ?? '';
             // 语法完整性预检（与 bash 工具侧同源）：历史会话中的坏命令（未闭合引号/反引号，
             // 如 2026-09-29 实测案例）经「↪终端」重放会让用户终端卡在 PS2 续行等待，此处拦截。
             void checkCommandParseComplete(cmd).then((check) => {
@@ -2324,7 +2360,7 @@ export class DualMindChatPanel {
     // ── Phase 5 Phase D C2 · Plan 恢复 ──
     // 若 session 关联了 planId 且 plan 状态为 in_progress，自动加载并缓存
     if (s.planId) {
-      const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const wsRoot = getPrimaryRootPath();
       if (wsRoot) {
         try {
           const { getPlan } = await import('../core/task/plan-file-manager.js');
@@ -2385,7 +2421,7 @@ export class DualMindChatPanel {
    * 原实现调用未注册命令 'devSeeker.openMemory'（恒抛 command not found）。
    */
   private async handleOpenMemory(): Promise<void> {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) {
       void vscode.window.showWarningMessage('未打开工作区，无法浏览记忆。');
       return;
@@ -2499,6 +2535,19 @@ export class DualMindChatPanel {
             '未配置任何 Provider API Key。请在 VSCode 设置中搜索 "devSeeker" 并填入任一 Provider 的 apiKey。',
         },
       });
+      return;
+    }
+
+    // M7-1 · 运行中 steering：任务仍在跑时，纯文本输入 = 追加指令，入队而非打断。
+    // 已完成的检索/编辑不作废，指令在下一轮生效（UI 由 steering_queued/applied 标记）。
+    // 真正想停必须点 Stop（走 'abort' 分支）。带图片的输入队列不收，退回旧的"中止 + 重开"。
+    const activeLoop = this.taskLoop;
+    if (
+      activeLoop &&
+      shouldQueueAsSteering({ running: activeLoop.isRunning(), images, text: userInput })
+    ) {
+      log.info({ taskId: activeLoop.taskId }, '[M7-1] user input queued as steering, not an abort');
+      activeLoop.steerUser(userInput);
       return;
     }
 
@@ -2733,27 +2782,54 @@ export class DualMindChatPanel {
     const planPrefix = this.consumePlanDocPrefix();
     const effectiveUserInput = planPrefix ? planPrefix + userInput : userInput;
 
-    // Vision by SubAgent（方案 A）：由 panel 层自动派发 Vision SubAgent 获取图片文本描述，
-    // 将描述注入到 user message 后只传纯文本给 LLM，避免 deepseek 不支持 image_url。
-    // 不再依赖 LLM 主动调 Agent 工具传图——LLM 主线程只处理文本。
-    let finalUserContent: Message['content'];
+    // Vision 图片处理（按优先级三分支）：
+    //   1) 配置了具备 vision 能力的 VLLM → 自动派发 Vision SubAgent 把图转文本，
+    //      将描述注入 user message 后只传纯文本给主模型（方案 A，主模型可是不支持图像的 deepseek）。
+    //   2) 无 VLLM，但主模型自身具备 vision 能力 → 图片直接交给主模型（兑现设置页承诺）。
+    //   3) 两者都不支持 → 如实告知识别失败，绝不静默丢图后假装成功。
+    // 不再依赖 LLM 主动调 Agent 工具传图——LLM 主线程只处理文本（分支 1）。
+    let finalUserContent: Message['content'] | undefined;
     let effectiveImages: readonly string[] | undefined;
-    let visionSummary: string | undefined;
 
     if (hasImages && images && images.length > 0) {
-      // 1. 自动派发 Vision SubAgent
-      const visionInvocation: SubagentInvocation = {
-        subagent_type: 'Vision',
-        description: '图片分析',
-        prompt: `分析用户上传的图片。${userInput ? `用户提问：${userInput}` : '请详细描述图片内容。'}`,
-        images,
-        timeout: 60_000,
-      };
+      // clampImages 已在 buildUserContent 阶段两阶段降维，复用其结果（draftUserContent 里的
+      // image_url），避免把未降维的原始大图直接发给模型。
+      const clampedImageUrls: readonly string[] = Array.isArray(draftUserContent)
+        ? draftUserContent.flatMap((p) => (p.type === 'image_url' ? [p.image_url.url] : []))
+        : [];
+
       const visionDeps = this.buildSubagentRunnerDeps();
-      if (!visionDeps.visionProvider) {
-        log.warn({}, 'Vision SubAgent 未配置 VLLM Provider；使用占位符文本');
-        visionSummary = '[图片分析失败：未配置视觉模型 Provider]';
+      const mainModelHasVision = provider.capabilities.includes('vision');
+
+      if (!visionDeps.visionProvider && mainModelHasVision) {
+        // 无独立 VLLM，但主模型本身具备 vision → 图片直接交给主模型处理，
+        // 兑现视觉模型设置页"若未配置则使用 LLM 主模型处理图像"的承诺。
+        log.info(
+          { providerId: provider.id },
+          '[vision] no VLLM provider; sending image directly to vision-capable main model',
+        );
+        finalUserContent = undefined; // 交由 loop.send(effectiveUserInput, images) 组装 ContentPart
+        effectiveImages = clampedImageUrls;
+      } else if (!visionDeps.visionProvider) {
+        // 既无 VLLM、主模型也不支持图像 → 无法识别，如实告知（不静默丢图后假装成功）。
+        log.warn({ providerId: provider.id }, 'Vision: neither VLLM nor main model supports image input');
+        const note =
+          '[图片无法识别：未配置视觉模型（VLLM），且当前主模型不支持图像输入。请在设置 > 视觉模型中配置 VLLM，或改用支持视觉的主模型后重试。]';
+        const textParts: string[] = [];
+        if (userInput && userInput.length > 0) textParts.push(userInput);
+        textParts.push(`\n<vision_result>\n${note}\n</vision_result>`);
+        finalUserContent = textParts.join('\n\n');
+        effectiveImages = undefined;
       } else {
+        // 方案 A：自动派发 Vision SubAgent 用视觉模型把图转文本，主模型只收纯文本。
+        const visionInvocation: SubagentInvocation = {
+          subagent_type: 'Vision',
+          description: '图片分析',
+          prompt: `分析用户上传的图片。${userInput ? `用户提问：${userInput}` : '请详细描述图片内容。'}`,
+          images: clampedImageUrls,
+          timeout: 60_000,
+        };
+        let visionSummary: string | undefined;
         try {
           this.post({
             type: 'task_event',
@@ -2769,14 +2845,13 @@ export class DualMindChatPanel {
           log.warn({ err: msg }, 'Vision SubAgent failed, using fallback text');
           visionSummary = `[图片分析失败：${msg}]`;
         }
+        // 拼接最终 user content：用户文本 + VLM 描述
+        const textParts: string[] = [];
+        if (userInput && userInput.length > 0) textParts.push(userInput);
+        textParts.push(`\n<vision_result>\n${visionSummary ?? '[图片分析未返回结果]'}\n</vision_result>`);
+        finalUserContent = textParts.join('\n\n');
+        effectiveImages = undefined;
       }
-
-      // 2. 拼接最终 user content：用户文本 + VLM 描述
-      const textParts: string[] = [];
-      if (userInput && userInput.length > 0) textParts.push(userInput);
-      textParts.push(`\n<vision_result>\n${visionSummary ?? '[图片分析未返回结果]'}\n</vision_result>`);
-      finalUserContent = textParts.join('\n\n');
-      effectiveImages = undefined;
     } else {
       finalUserContent = stripImagesFromContent(draftUserContent);
       effectiveImages = images;
@@ -2805,7 +2880,7 @@ export class DualMindChatPanel {
     /** W15.5 · 若非 undefined，TaskLoop 生命周期内所有轮次强制走该模型 id（reasoner） */
     modelOverride?: string,
   ): Promise<void> {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     // W13.3-C · 历史图持续注入：
     // 轮证据标记
     this.debugModeEvidence = false;
@@ -3528,6 +3603,23 @@ export class DualMindChatPanel {
         log.info('runWithProvider finally: done');
       }
     }
+
+    // M7-1 · 收尾兜底：任务在追加指令还没轮到生效时就结束了（completed / max_turns / error），
+    // 队列里的指令绝不能静默丢弃 —— 用户已经说了话，就必须被处理。
+    // 用户主动 Stop 时不续跑：那正是他要的效果。
+    if (!fellBack) {
+      const leftover = loop.isAbortedByUser() ? [] : loop.takePendingSteering();
+      if (leftover.length > 0) {
+        log.info(
+          { count: leftover.length, taskId: loop.taskId },
+          '[M7-1] task ended with steering pending; continuing as new task',
+        );
+        void this.startTask(leftover.join('\n\n')).catch((e) => {
+          const err = toAgentError(e);
+          log.error({ code: err.code, msg: err.message }, 'startTask failed (steering follow-up)');
+        });
+      }
+    }
   }
 
   private async persistCurrentSession(loop: TaskLoop): Promise<void> {
@@ -3566,7 +3658,7 @@ export class DualMindChatPanel {
   /** 懒加载 / 初始化 LSP 桥接器（未打开工作区则返回 undefined） */
   private getLspBridge(): LspBridge | undefined {
     if (this.lspBridge) return this.lspBridge;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) return undefined;
     this.lspBridge = new VSCodeLspBridge({ workspaceRoot });
     return this.lspBridge;
@@ -3575,7 +3667,7 @@ export class DualMindChatPanel {
   /** 懒加载 / 初始化 Problems 桥接器（W7e1；未打开工作区则返回 undefined） */
   private getProblemsBridge(): ProblemsBridge | undefined {
     if (this.problemsBridge) return this.problemsBridge;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) return undefined;
     this.problemsBridge = new VSCodeProblemsBridge({ workspaceRoot });
     return this.problemsBridge;
@@ -3611,7 +3703,7 @@ export class DualMindChatPanel {
   /** 懒加载 / 初始化 MemoryManager（Phase 5 Phase A Step 3）+ PrefetchEngine（M4） */
   private getMemoryManager(): MemoryManager | undefined {
     if (this.memoryManager) return this.memoryManager;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     // P0 · 记忆自动提炼：创建 LLM 提炼器，复用当前 activeProvider 做轻量调用
     const extractor: MemoryExtractorFn = async (prompt: string, maxTokens: number): Promise<string> => {
       const providerId = this.activeProviderId;
@@ -3667,7 +3759,7 @@ export class DualMindChatPanel {
   /** 懒加载 / 初始化 RuleLoader（支持 global + workspace 两源；任一存在即创建） */
   private getRuleLoader(): RuleLoader | undefined {
     if (this.ruleLoader) return this.ruleLoader;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     // 即使没打开工作区，也允许加载 global 规则（~/.devseeker/rules/）
     this.ruleLoader = new RuleLoader({ workspaceRoot });
     return this.ruleLoader;
@@ -3676,7 +3768,7 @@ export class DualMindChatPanel {
   /** 懒加载 / 初始化 SkillLoader */
   private getSkillLoader(): SkillLoader | undefined {
     if (this.skillLoader) return this.skillLoader;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     // W8.7：即使未打开工作区也注入内置种子 skill；有工作区时同名的 workspace skill 会覆盖 builtin。
     this.skillLoader = new SkillLoader({ workspaceRoot, builtinSkills: BUILTIN_SKILLS });
     return this.skillLoader;
@@ -3685,7 +3777,7 @@ export class DualMindChatPanel {
   /** W14.4 · 懒加载 / 初始化 AgentLoader（自定义 agents） */
   private getAgentLoader(): AgentLoader | undefined {
     if (this.agentLoader) return this.agentLoader;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) return undefined;
     this.agentLoader = new AgentLoader({ workspaceRoot });
     return this.agentLoader;
@@ -3713,7 +3805,7 @@ export class DualMindChatPanel {
    */
   private async getHookManager(): Promise<HookManager | undefined> {
     if (this.hookManager) return this.hookManager;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) return undefined;
     const mgr = createDefaultManager({ workspaceRoot });
     try {
@@ -3868,7 +3960,7 @@ export class DualMindChatPanel {
    */
   private getCheckpointCoordinator(): CheckpointCoordinator | undefined {
     if (this.checkpointCoordinator) return this.checkpointCoordinator;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) return undefined;
     // v1.9.0: 使用 SQLite 存储（自动从 JSON 迁移）
     const store = new SqliteCheckpointStore({ workspaceRoot });
@@ -3904,6 +3996,14 @@ export class DualMindChatPanel {
     // 命令风险级别（影响 UI 默认按钮和风险图标）
     const riskLevel = commandSafety === 'safe' ? 'safe' : commandSafety === 'risky' ? 'risky' : undefined;
 
+    // M7-5 · 交接门：git push / vsce / publish / deploy 类命令 → 审批卡片内先展示
+    // 本地密钥扫描结果（只读、不上传、失败不阻塞——unavailable ≠ clean 由文案明示）
+    let securityFindings: string[] | undefined;
+    const handoff = tool.name === 'bash' || tool.name === 'run_in_terminal' ? matchHandoffCommand(command) : undefined;
+    if (handoff) {
+      securityFindings = await this.scanStagedForHandoff(ctx);
+    }
+
     // 构建 payload 并发送到 Webview（带 toolCallId 关联到已有的 ToolCard）
     const payload: ApprovalRequestPayload = {
       requestId,
@@ -3915,6 +4015,7 @@ export class DualMindChatPanel {
       command,
       argsPreview,
       allowRemember,
+      ...(securityFindings ? { securityFindings } : {}),
     };
     this.post({ type: 'approval_request', payload });
 
@@ -3938,6 +4039,31 @@ export class DualMindChatPanel {
       ctx.signal.addEventListener('abort', onAbort, { once: true });
     });
   };
+
+  /**
+   * M7-5 · 交接门前置扫描：对 staged diff 做本地密钥扫描，返回给审批卡片展示的
+   * findings 文案行（已掩码）。任何失败都不阻塞审批——如实返回 "unavailable" 行，
+   * 绝不伪装成 "clean"。
+   */
+  private async scanStagedForHandoff(ctx: { workspaceRoot: string | undefined; signal: AbortSignal }): Promise<string[]> {
+    if (!ctx.workspaceRoot) return ['⚠ 安全预扫描 unavailable：未打开工作区（不等同于无问题）'];
+    try {
+      const res = await defaultGitRunner(['diff', '--cached', '--unified=0'], {
+        cwd: ctx.workspaceRoot,
+        signal: ctx.signal,
+        timeoutMs: 8_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      if (res.code !== 0 && !res.stdout) {
+        return [`⚠ 安全预扫描 unavailable：git diff --cached 失败（不等同于无问题）`];
+      }
+      const findings = scanDiff(res.stdout);
+      if (findings.length === 0) return ['✓ staged 密钥扫描：0 findings（本地执行，未上传任何内容）'];
+      return findings.map((f) => `⚠ ${f.severity} · ${f.kind} @ ${f.file}${f.line > 0 ? `#L${f.line}` : ''} → ${f.excerpt}`);
+    } catch {
+      return ['⚠ 安全预扫描 unavailable：扫描异常（不等同于无问题）'];
+    }
+  }
 
   /**
    * 用户终端（终端运行）管理已移至 VscodeTerminalManager.runCommandOnUserTerminal。
@@ -4033,7 +4159,7 @@ export class DualMindChatPanel {
 
     // B-P1-11 · 自动采集 git 上下文（branch / 最近 commits / staged stat / status），
     // pending 优先（外部命令明确设置时覆盖默认采集）。
-    const workspaceRoot2 = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot2 = getPrimaryRootPath();
     let gitContext: string | undefined = this.pendingGitContext;
     if (gitContext === undefined && workspaceRoot2) {
       try {
@@ -4323,8 +4449,8 @@ export class DualMindChatPanel {
       attachments: {
         // B-P3-1 · EnvironmentProbe → L3 注入 `<environment>` 块
         environment: buildEnvironmentBlock({
-          ...(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
-            ? { workspaceRoot: vscode.workspace.workspaceFolders[0]!.uri.fsPath }
+          ...(getPrimaryRootPath()
+            ? { workspaceRoot: getPrimaryRootPath()! }
             : {}),
         }),
         // W13.3 · VLM OCR Policy（本次 turn 含图 → 注入；无图 → 零 token 成本）
@@ -4481,7 +4607,7 @@ export class DualMindChatPanel {
   }
 
   private async initKnowledgeIndex(): Promise<KnowledgeIndex> {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) {
       throw new AgentError({
         code: ErrorCodes.TOOL_EXEC_PERMISSION_DENIED,
@@ -4572,7 +4698,7 @@ export class DualMindChatPanel {
 
   /** P3 接线补全 · 全量构建执行体：文件集 → 逐个提取 → 跨文件解析 */
   private async runGraphBuild(): Promise<void> {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     const gIdx = this.graphIndex;
     if (!gIdx || !workspaceRoot || gIdx.size() > 0) return;
     // 本会话只尝试一次全量构建：空工作区 / 构建结果为空 / 失败都置位，
@@ -4618,7 +4744,7 @@ export class DualMindChatPanel {
   }
 
   private async initGraphIndex(): Promise<GraphIndex> {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) {
       throw new Error('未打开工作区，无法创建图索引');
     }
@@ -4628,7 +4754,7 @@ export class DualMindChatPanel {
   }
 
   private async initCodebaseIndex(): Promise<CodebaseIndexLike> {
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     if (!workspaceRoot) {
       throw new AgentError({
         code: ErrorCodes.TOOL_EXEC_PERMISSION_DENIED,
@@ -4726,8 +4852,8 @@ export class DualMindChatPanel {
       localOnnx: probeLocalOnnx(this.context.extensionPath),
     }).provider;
     if (provider === 'local-bert') {
-      // modelDir 传的是「父目录」，hfId 由 transformers.js 拼接。
-      // 真实模型路径：<ext>/models/Xenova/multilingual-e5-small/
+      // modelDir 传的是「父目录」，hfId/维度由 M7-6 档位表解析（单一事实源）。
+      // 真实模型路径：<ext>/models/<spec.subdir>/
       if (probeLocalOnnx(this.context.extensionPath)?.available === false) {
         // 本平台没原生库（如 darwin-x64）：直接失败，由 initCodebaseIndex 降级 bm25，
         // 不必先 fork worker 等 30s 超时
@@ -4737,7 +4863,12 @@ export class DualMindChatPanel {
         });
       }
       const modelDir = path.join(this.context.extensionPath, 'models');
-      const embedder = await WorkerEmbedder.create({ modelDir, extensionPath: this.context.extensionPath });
+      const tierParams = localModelEmbedderParams(config.get<string>('codebaseIndex.localEmbeddingModel'));
+      const embedder = await WorkerEmbedder.create({
+        modelDir,
+        extensionPath: this.context.extensionPath,
+        ...tierParams,
+      });
       this._embedderCache = embedder;
       return embedder;
     }
@@ -4855,6 +4986,11 @@ export class DualMindChatPanel {
     this.post({ type: 'mode_status', payload });
   }
 
+  /** M7-7 · 向 webview 透传当前界面语言（引擎已在 activate 解析 'auto' → 具体标签） */
+  private pushLocale(): void {
+    this.post({ type: 'locale', locale: readI18nLocale() });
+  }
+
   /** 用户从 Webview 下拉手动切 Mode */
   private handleSetModeFromUser(mode: Mode): void {
     if (mode === 'debug') {
@@ -4913,7 +5049,7 @@ export class DualMindChatPanel {
    *   用户点击按钮后才切回 Agent（参见 handleSwitchToAgentAfterPlan）
    */
   private async promptApprovePlan(absPath: string): Promise<PlanWrittenOutcome> {
-    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const wsRoot = getPrimaryRootPath();
     const rel = wsRoot ? vscode.workspace.asRelativePath(absPath) : absPath;
     const picked = await vscode.window.showInformationMessage(
       `${this.getNickname()} 已产出 Plan 文档：${rel}`,
@@ -5036,7 +5172,7 @@ export class DualMindChatPanel {
    * 并创建初始 spec 文件（包含用户原始需求作为 requirement 种子）。
    */
   private async activateSpecWorkflow(userInput: string): Promise<void> {
-    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const wsRoot = getPrimaryRootPath();
     if (!wsRoot) return;
   
     // 懒初始化 SpecManager
@@ -5122,7 +5258,7 @@ export class DualMindChatPanel {
     const snap = this.modeManager.snapshot();
     if (!snap.planDoc) return null;
     const planDoc = snap.planDoc;
-    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const wsRoot = getPrimaryRootPath();
     this.modeManager.setPlanDoc(undefined);
     this.pushModeStatus('plan_doc_consumed');
     // 异步读取 plan 文件生成 XML，供 PromptSnippetProvider 消费
@@ -5252,11 +5388,12 @@ export class DualMindChatPanel {
         message: '无可用 Provider，请先在 DevSeeker 设置中填入 API Key。',
       });
     }
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const workspaceRoot = getPrimaryRootPath();
     // v1.6.0 · 传入 contextWindow，让子代理 ContextManager 能正确压缩
     const contextWindow = (provider as any)?.contextWindow ?? undefined;
-    // Vision SubAgent 专用：从 vllm track 获取视觉模型 provider
-    const visionProvider = registry.getDefaultProvider('vllm');
+    // Vision SubAgent 专用：从 vllm 轨获取**真正具备 vision 能力**的视觉模型 provider
+    // （getVisionProvider 按 capabilities 硬过滤，不会返回不支持图像的占位 Provider）
+    const visionProvider = registry.getVisionProvider();
     // M3-H · 可写子代理：写动作必须走主会话同一审批门 + 同一 checkpoint 会话，
     // 否则就是“静默写入”（用户无法审批/回滚），属安全回退。
     const writeEnabled = vscode.workspace
@@ -5526,7 +5663,7 @@ export class DualMindChatPanel {
         };
         try {
           const stats = await idx.reindex();
-          const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '(未知)';
+          const workspaceRoot = getPrimaryRootPath() ?? '(未知)';
         // W7d3 · 持久化本次扫描到的文件数，供 pushIndexStatus / 黄条识别"空工作区"
         await this.context.workspaceState.update(
           LAST_REINDEX_FILES_SCANNED_KEY,
@@ -5586,7 +5723,7 @@ export class DualMindChatPanel {
     // 空图守卫在 flush 内（size()===0 跳过），全量构建由 getGraphIndex 后台触发。
     const graphWatcher = new IndexFileWatcher({
       getIndex: async () => {
-        const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        const root = getPrimaryRootPath();
         if (!root) return undefined;
         try {
           const gIdx = await this.getGraphIndex();
@@ -5636,7 +5773,7 @@ export class DualMindChatPanel {
     // 保留：onDidSaveTextDocument 用于 Rules/Skills/Hooks 的即时失效（需要内容同步），
     // 源码增量索引已走 fsWatcher 通路，此处不再重复调。
     const saveWatcher = vscode.workspace.onDidSaveTextDocument(async (doc) => {
-      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const workspaceRoot = getPrimaryRootPath();
       if (!workspaceRoot) return;
       const relPath = vscode.workspace.asRelativePath(doc.uri, false);
       if (!relPath) return;
@@ -5826,7 +5963,7 @@ export class DualMindChatPanel {
     if (!targetPath || typeof targetPath !== 'string') return;
     let absPath = targetPath;
     if (!path.isAbsolute(absPath)) {
-      const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const root = getPrimaryRootPath();
       if (!root) {
         log.warn({ targetPath }, 'open_file: no workspace root to resolve relative path');
         return;
@@ -5989,7 +6126,7 @@ export class DualMindChatPanel {
    */
   private async handleRevertHunk(relPath: string, hunkUnified: string, nonce: string): Promise<void> {
     try {
-      const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const wsRoot = getPrimaryRootPath();
       if (!wsRoot) {
         void vscode.window.showErrorMessage('未打开工作区，无法回滚 hunk');
         this.post({ type: 'revert_hunk_result', nonce, ok: false, message: '未打开工作区' });
@@ -6133,7 +6270,7 @@ export class DualMindChatPanel {
     // 捕获本次恢复的代数：await 期间若会话被切换/重置，代数递增 → 本次恢复中止
     const gen = this.restoreGeneration;
     try {
-      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const workspaceRoot = getPrimaryRootPath();
       if (!workspaceRoot) return;
 
       // CheckpointCoordinator 用于验证 checkpoint 系统可用性
@@ -6254,6 +6391,11 @@ export class DualMindChatPanel {
   dispose(): void {
     DualMindChatPanel.current = undefined;
     this.taskLoop?.abort();
+    // M7-2 · 回收受控浏览器（异步、不阻塞 dispose；终止子进程 + 关 CDP 连接）
+    if (this.browserController) {
+      void this.browserController.close().catch(() => undefined);
+      this.browserController = undefined;
+    }
     // M5-C1 · 释放事件节流器（flush 残留缓冲 + 清定时器）
     try {
       this.eventCoalescer?.dispose();
@@ -6483,6 +6625,26 @@ function stripImagesFromMessages(messages: Message[]): Message[] {
     if (!hasImage) return m;
     return { ...m, content: stripImagesFromContent(m.content) };
   });
+}
+
+// ─────────── M7-1 · steering 分流 ───────────
+
+/**
+ * 运行中收到的输入应否作为「追加指令（steering）」入队，而不是中止任务重开一轮。
+ *
+ * 判据（纯函数，白盒用例直接锁定）：
+ * - 任务仍在跑（`isRunning()`）—— 空闲时的输入是普通新任务；
+ * - 没有图片附件 —— steering 队列只收文本，带图的输入退回"中止 + 重开"旧语义；
+ * - 文本非空 —— 空输入不该进队列（也不该开新任务）。
+ *
+ * 用户想真正打断走 `abort` 消息分支，不经过这里。
+ */
+export function shouldQueueAsSteering(input: {
+  running: boolean;
+  images?: readonly string[];
+  text: string;
+}): boolean {
+  return input.running && (input.images?.length ?? 0) === 0 && input.text.trim().length > 0;
 }
 
 /**

@@ -54,6 +54,14 @@ export function ApprovalCard({ payload, onRespond, nickname }: ApprovalCardProps
             命令将在你同意后在终端中执行，执行中的输出会在上方实时显示。
           </div>
         )}
+        {payload.securityFindings && payload.securityFindings.length > 0 && (
+          <div className="approval-card__security" role="alert" style={{ marginTop: 8, padding: '6px 8px', border: '1px solid var(--vscode-input-border, #444)', borderRadius: 4 }}>
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>🔒 交接安全预扫描（本地执行，未上传）</div>
+            {payload.securityFindings.map((line, i) => (
+              <div key={i} style={{ fontFamily: 'var(--vscode-editor-font-family, monospace)', fontSize: '0.9em', whiteSpace: 'pre-wrap' }}>{line}</div>
+            ))}
+          </div>
+        )}
       </div>
       <div className="approval-card__actions">
         <button

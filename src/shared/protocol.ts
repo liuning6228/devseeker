@@ -184,6 +184,23 @@ export type TaskEvent =
       /** Step 4: 上下文中引用的文件/符号/记忆列表（可选） */
       items?: ContextItemEntry[];
     }
+  /**
+   * M7-1 · 运行中 steering：用户在新消息到达时任务仍在跑，指令入队而非打断。
+   * `queued` = 入队后队列长度，UI 据此显示"已入队（第 N 条），将在下一轮生效"。
+   */
+  | {
+      type: 'steering_queued';
+      taskId: string;
+      text: string;
+      queued: number;
+    }
+  /** M7-1 · 追加指令已写入 history，将在紧接着的这轮请求中生效 */
+  | {
+      type: 'steering_applied';
+      taskId: string;
+      count: number;
+      text: string;
+    }
   /** Phase 5 Phase D · 后台子代理完成事件 */
   | {
       type: 'subagent_completed';
@@ -582,6 +599,8 @@ export interface IndexStatusPayload {
   ready: boolean;
   fileCount: number;
   modelId?: string;
+  /** M7-6 · 当前是否具备向量召回（'off' = 已降级 BM25/graph 词法检索，面板需显式标注"当前无向量召回"） */
+  vectorRecall?: 'on' | 'off';
   /** W7d2 · 当前工作区绝对路径（用于 ready=false 时黄条展示，帮助用户诊断"扫到 0 files"） */
   workspaceRoot?: string;
   /** W7d3 · 已跑过 reindex 但扫到 0 源码文件 → 黄条改显"此工作区无源码"而非"未索引" */
@@ -663,6 +682,8 @@ export interface ApprovalRequestPayload {
   command?: string;
   argsPreview: string;
   allowRemember?: boolean;
+  /** M7-5 · 交接门（git push/vsce/publish/deploy）前置密钥扫描的 findings（markdown 表格行，已掩码） */
+  securityFindings?: string[];
 }
 
 // ─────────── W7b4b · Diff 预览 ───────────
@@ -702,6 +723,8 @@ export type WebviewOutboundMessage =
   | { type: 'reindex_progress'; payload: IndexProgressPayload }
   | { type: 'index_status'; payload: IndexStatusPayload }
   | { type: 'mode_status'; payload: ModeStatusPayload }
+  /** M7-7 · 用户可见文案语言透传（'auto' 已在扩展端解析为具体 locale 标签再下发） */
+  | { type: 'locale'; locale: string }
   /** W7b4b · 发起 ask_user_question */
   | { type: 'ask_question'; payload: AskQuestionPayload }
   /** 审批请求（Extension → Webview 内联卡片） */

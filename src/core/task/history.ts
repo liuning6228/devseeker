@@ -130,17 +130,20 @@ export class MessageHistory {
 
   /**
    * 在最后一条 tool role 消息的 content 末尾追加文本。
-   * 用于编辑后 LSP Diagnostics 注入（§8.13）。
-   * 若不存在 tool 消息则静默跳过。
+   * 用于编辑后 LSP Diagnostics 注入（§8.13）与编辑上下文注入（M7-0）。
+   *
+   * @returns 是否成功挂载。false = 历史里没有任何 tool 消息，
+   *          调用方必须自行退化并计数（M7-0 要求"不允许静默"）。
    */
-  appendToLastToolResult(appendix: string): void {
+  appendToLastToolResult(appendix: string): boolean {
     for (let i = this.messages.length - 1; i >= 0; i--) {
       const m = this.messages[i];
       if (m.role === 'tool') {
         (m as { content: string }).content += appendix;
-        return;
+        return true;
       }
     }
+    return false;
   }
 
   /**

@@ -27,6 +27,8 @@ export type IndexState = 'ready' | 'indexing' | 'empty' | 'no-workspace' | 'erro
 export interface IndexStateInfo {
   fileCount?: number;
   message?: string;
+  /** M7-6 · 向量召回状态；'off' 时在 tooltip 显式标注"当前无向量召回"（词法检索兜底） */
+  vectorRecall?: 'on' | 'off';
 }
 
 let item: vscode.StatusBarItem | undefined;
@@ -49,9 +51,14 @@ export function setIndexStatusBar(state: IndexState, info: IndexStateInfo = {}):
   switch (state) {
     case 'ready': {
       const n = info.fileCount ?? 0;
-      item.text = `$(database) 索引 ${n}`;
+      const noVector = info.vectorRecall === 'off';
+      item.text = noVector ? `$(database) 索引 ${n} · 无向量` : `$(database) 索引 ${n}`;
       item.tooltip = new vscode.MarkdownString(
-        `**DevSeeker 代码库索引：已就绪** 🟢\n\n已索引 **${n}** 个文件。\n\n点击重建索引。`,
+        `**DevSeeker 代码库索引：已就绪** 🟢\n\n已索引 **${n}** 个文件。` +
+          (noVector
+            ? `\n\n**⚠ 当前无向量召回**：平台缺少 ONNX 原生库或 embedding 服务不可用，已降级为 BM25 + graph 词法检索（可用但语义召回受限）。`
+            : '') +
+          `\n\n点击重建索引。`,
       );
       // 用 statusBarItem.color 无障碍属性保持默认（VSCode 主题友好）
       item.backgroundColor = undefined;

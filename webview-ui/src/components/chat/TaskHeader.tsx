@@ -1,4 +1,5 @@
 import { cn } from '../../lib/utils.js';
+import { t } from '../../i18n.js';
 import type { TodoItem } from '../../protocol';
 
 interface TaskHeaderProps {
@@ -47,7 +48,7 @@ export function TaskHeader({
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <span className="text-sm font-medium text-vscode-fg truncate">
-              {userMessage || '新会话'}
+              {userMessage || t('taskHeader.newSession')}
             </span>
             {isRunning && (
               <span className="inline-flex items-center shrink-0">

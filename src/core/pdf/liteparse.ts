@@ -52,28 +52,29 @@ export interface LiteParseModule {
   };
 }
 
-/** 模块缓存 + 尝试标记（null = 不可用，避免重复失败 import） */
-let liteparseModule: LiteParseModule | null = null;
-let liteparseLoadAttempted = false;
+/** 加载一次 + 结果缓存（成功/失败均缓存，避免重复失败 import）。并发调用共享同一 in-flight promise。 */
+let liteparseLoad: Promise<LiteParseModule | null> | null = null;
 
 /**
  * 尝试加载 @llamaindex/liteparse（ESM-only）。
  * 不可用（未安装 / native 绑定失败）时返回 null，且结果被缓存。
+ *
+ * 用单一 in-flight promise 做「加载一次」：并发首调时第二个调用复用同一 promise 并 await
+ * 真实结果，避免旧实现里 `attempted=true` 早于 `await import` 完成、第二个调用读到 null 而误判不可用。
  */
-export async function tryLoadLiteParse(): Promise<LiteParseModule | null> {
-  if (liteparseLoadAttempted) return liteparseModule;
-  liteparseLoadAttempted = true;
-  try {
-    const mod = (await import('@llamaindex/liteparse')) as unknown as LiteParseModule;
-    if (mod && typeof mod.LiteParse === 'function') {
-      liteparseModule = mod;
-      return mod;
-    }
-    return null;
-  } catch {
-    // 未安装或 native binding 不可用
-    return null;
+export function tryLoadLiteParse(): Promise<LiteParseModule | null> {
+  if (!liteparseLoad) {
+    liteparseLoad = (async () => {
+      try {
+        const mod = (await import('@llamaindex/liteparse')) as unknown as LiteParseModule;
+        return mod && typeof mod.LiteParse === 'function' ? mod : null;
+      } catch {
+        // 未安装或 native binding 不可用
+        return null;
+      }
+    })();
   }
+  return liteparseLoad;
 }
 
 /** 检测 LiteParse 是否可用 */

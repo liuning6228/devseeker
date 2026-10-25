@@ -111,6 +111,49 @@ describe('ProviderRegistry', () => {
     expect(p).toBeUndefined();
   });
 
+  it('getVisionProvider returns undefined when no vision-capable provider has a valid key', () => {
+    // 仅 deepseek LLM（无 vision）；vllm L1 未配置 → registry 会占位注册一个无 key 的 qwen。
+    registry.initFromConfig(mockConfig({
+      'models.llm.level1.apiKey': 'sk-llm',
+      'models.vllm.level1.provider': '',
+    }));
+    // 对比：getDefaultProvider('vllm') 会返回那个"占位但无凭证"的 Provider（truthy，
+    // 旧 BUG 根源——panel 用 !visionProvider 判空形同虚设，照发请求必然 401）；
+    // getVisionProvider 按「有可用凭证 + vision」硬过滤，此时必须返回 undefined。
+    const dflt = registry.getDefaultProvider('vllm');
+    expect(dflt).toBeDefined();
+    expect(registry.hasUsableCredentials(dflt!.id)).toBe(false);
+    expect(registry.getVisionProvider()).toBeUndefined();
+  });
+
+  it('getVisionProvider returns the vllm L1 vision provider with valid key', () => {
+    registry.initFromConfig(mockConfig({
+      'models.llm.level1.apiKey': 'sk-llm',
+      'models.vllm.level1.provider': 'qwen',
+      'models.vllm.level1.apiKey': 'sk-vl',
+      'models.vllm.level1.model': 'qwen-vl-max-latest',
+    }));
+    const p = registry.getVisionProvider();
+    expect(p).toBeDefined();
+    expect(p!.id).toContain(':vllm:L1');
+    expect(p!.capabilities.includes('vision')).toBe(true);
+  });
+
+  it('getVisionProvider falls back to a vision-capable provider on the llm track when vllm has no key', () => {
+    // 用户没配 vllm，但把支持 vision 的 openai 配在 llm L2。
+    registry.initFromConfig(mockConfig({
+      'models.llm.level1.provider': 'deepseek',
+      'models.llm.level1.apiKey': 'sk-l1',
+      'models.llm.level2.provider': 'openai',
+      'models.llm.level2.apiKey': 'sk-l2',
+      'models.vllm.level1.provider': '',
+    }));
+    const p = registry.getVisionProvider();
+    expect(p).toBeDefined();
+    expect(p!.id).toContain(':llm:L2');
+    expect(p!.capabilities.includes('vision')).toBe(true);
+  });
+
   it('getNextLevel returns next level provider', () => {
     registry.initFromConfig(mockConfig({
       'models.llm.level1.provider': 'deepseek',

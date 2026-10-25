@@ -27,6 +27,8 @@ import {
   type ParsedStatus,
   type GitLogEntry,
 } from '../../core/tools/git.js';
+import { getPrimaryRootPath } from '../../core/workspace/roots.js';
+import { resolveInsideWorkspace } from '../inbound-guard.js';
 import {
   renderBaseHtml,
   genPanelNonce,
@@ -416,7 +418,7 @@ function renderLogSection(entries: readonly GitLogEntry[]): string {
 // ─────────── 命令 ───────────
 
 export async function openGitPanel(context: vscode.ExtensionContext): Promise<vscode.WebviewPanel> {
-  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const workspaceRoot = getPrimaryRootPath();
   const panel = vscode.window.createWebviewPanel(
     'devSeeker.gitPanel',
     'DevSeeker · Git',
@@ -455,8 +457,13 @@ export async function openGitPanel(context: vscode.ExtensionContext): Promise<vs
       selectedStaged = !(m.staged === true);
       await rerender();
     } else if (m.type === 'openFile' && m.path && workspaceRoot) {
+      // webview 不可信：把回传路径约束到工作区内（拒绝 `..` 逃逸 / 工作区外绝对路径）
+      const abs = resolveInsideWorkspace(workspaceRoot, m.path);
+      if (abs === null) {
+        void vscode.window.showWarningMessage('路径不在工作区内，已拒绝打开');
+        return;
+      }
       try {
-        const abs = path.isAbsolute(m.path) ? m.path : path.join(workspaceRoot, m.path);
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(abs));
         await vscode.window.showTextDocument(doc, { preview: true, viewColumn: vscode.ViewColumn.One });
       } catch (e) {

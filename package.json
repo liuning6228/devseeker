@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "0.9.9",
+  "version": "1.0.0",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -890,6 +890,11 @@
           "maximum": 8,
           "description": "同一轮对话中最多并行的子代理（Agent 调用）数量（M3）。调高加快多子系统调研，但会同步抬高 provider 并发配额压力。"
         },
+        "devSeeker.provider.promptCaching": {
+          "type": "boolean",
+          "default": true,
+          "description": "Anthropic 系前缀缓存（M7）。开启后给 system 块与 tools 末元素打 cache_control: ephemeral 断点，多轮之间复用上行前缀，显著降低输入成本；兼容端点不接受该形状时会自动熔断关闭。设为 false 可显式禁用。"
+        },
         "devSeeker.verification.gate": {
           "type": "string",
           "enum": [
@@ -921,6 +926,21 @@
           "type": "boolean",
           "default": true,
           "description": "当变更文件没有对应的现有测试时，是否允许 Agent 新建最小测试用例（降级链 L2 补测级）。关闭则退回编译/类型检查验证。"
+        },
+        "devSeeker.locale": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "zh-cn",
+            "en"
+          ],
+          "enumDescriptions": [
+            "跟随 VS Code 界面语言（默认）",
+            "简体中文（源语言）",
+            "English"
+          ],
+          "default": "auto",
+          "markdownDescription": "用户可见文案语言（M7-7 i18n 收口，覆盖错误消息 / 设置说明等）。`auto` 跟随 VS Code 界面语言；其余为强制指定。中文为源语言，英文为覆盖层——未翻译的条目自动回退中文，不会因缺译崩界面。修改后需重载窗口生效。"
         },
         "devSeeker.logLevel": {
           "type": "string",
@@ -957,6 +977,16 @@
           ],
           "default": "local-bert",
           "description": "Embedding 引擎：local-bert（默认，离线，Xenova/multilingual-e5-small，384 维）/ dashscope（需 API Key，text-embedding-v3，1024 维）/ openai-compatible（任意 OpenAI 兼容 /embeddings 端点：OpenAI / MiniMax / 硅基流动 / 火山引擎等，密钥用 embedApiKey，端点用 embedBaseUrl）/ ollama（本地 Ollama 服务，nomic-embed-text，768 维，零成本）/ bm25（零模型 lexical 保底，无需下载模型，冷启动 <1s，适合低配置机器 / CI / 隐私场景）。切换后会重建索引（向量库与 BM25 快照互不干扰）。注意：本平台缺少 onnxruntime 原生库时（典型是 macOS Intel / darwin-x64，上游自 1.26 起不再提供），local-bert 会自动降级为 bm25 并提示一次，无需手动切换。"
+        },
+        "devSeeker.codebaseIndex.localEmbeddingModel": {
+          "type": "string",
+          "enum": [
+            "e5-small",
+            "bge-small-zh-v1.5",
+            "e5-base"
+          ],
+          "default": "e5-small",
+          "markdownDescription": "仅当 `embedProvider=local-bert` 时生效（M7-6 检索档位）。选择本地 ONNX 嵌入模型档位：`e5-small`（默认，multilingual-e5-small，384 维，冷启动最快、体积最小）/ `bge-small-zh-v1.5`（**中文召回更优**，bge-small-zh-v1.5，512 维，体积与 e5-small 相近）/ `e5-base`（multilingual-e5-base，768 维，更强但更慢、体积约翻倍）。切换会失效旧向量索引并触发重建；切换前需先运行 `npm run download-model -- --model <档位>` 拉取对应离线模型（VSIX 打包会自动带上所选档位）。本平台缺少 ONNX 原生库时无论选哪档都自动降级 bm25。"
         },
         "devSeeker.codebaseIndex.embedApiKey": {
           "type": "string",
@@ -1056,6 +1086,11 @@
           "minimum": 1,
           "description": "fetch_content QPS 限流（令牌桶每秒补充令牌数）（W8.10）"
         },
+        "devSeeker.browser.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "M7-2 · 受控浏览器的可执行文件绝对路径（Chrome/Edge/Chromium）。留空则自动探测本机常见安装路径；探测不到时 browser_* 工具降级为静态检查。"
+        },
         "devSeeker.pdf.visionOcr.enabled": {
           "type": "boolean",
           "default": true,
@@ -1111,9 +1146,15 @@
     "lint": "eslint src --ext .ts",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "vscode-test",
+    "bench": "tsc -p bench/tsconfig.json && vitest run -c vitest.bench.config.ts && node bench/report.mjs",
+    "bench:recall": "node scripts/bench-recall.mjs",
+    "i18n:scan": "node scripts/i18n-scan.mjs",
     "type-check": "tsc --noEmit && npm --prefix webview-ui run type-check",
     "download-model": "node scripts/download-model.mjs",
     "download-font": "node scripts/download-font.mjs",
+    "lock:fill-natives": "node scripts/lock-fill-natives.mjs",
+    "release:upload": "node scripts/release-upload.mjs",
     "package": "npm run download-model && npm run download-font && npm run build && node scripts/vsce-package.mjs"
   },
   "workspaces": [
@@ -1125,10 +1166,14 @@
     "@types/vscode": "^1.85.0",
     "@typescript-eslint/eslint-plugin": "^7.0.0",
     "@typescript-eslint/parser": "^7.0.0",
+    "@types/mocha": "^10.0.7",
+    "@vscode/test-cli": "^0.0.10",
+    "@vscode/test-electron": "^2.4.1",
     "@vscode/vsce": "^2.24.0",
     "adm-zip": "^0.5.17",
     "esbuild": "^0.28.0",
     "eslint": "^8.57.0",
+    "mocha": "^10.7.3",
     "pino-pretty": "^11.0.0",
     "rolldown": "^1.0.3",
     "typescript": "^5.4.0",
@@ -1149,7 +1194,8 @@
     "platform": "^1.3.6",
     "sql.js": "^1.14.1",
     "tree-sitter-wasms": "^0.1.13",
-    "web-tree-sitter": "^0.24.7"
+    "web-tree-sitter": "^0.24.7",
+    "ws": "^8.18.0"
   },
   "optionalDependencies": {
     "@llamaindex/liteparse": "^2.0.0",

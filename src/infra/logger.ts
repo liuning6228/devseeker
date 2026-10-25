@@ -9,8 +9,8 @@
  *
  * 规约（SPEC/error-model.md §9）：
  * - 所有 error 日志必须含：ts / lvl / module / code / msg / context / traceId / subagentId
- * - error/fatal 进 .devseeker/logs/error.log
- * - warn/info 进 .devseeker/logs/runtime.log
+ * - runtime.log（阈值 info，即 info 及以上全量）：info / warn / error / fatal
+ * - error.log（阈值 error）：仅 error / fatal 的聚焦副本（错误同时也在 runtime.log 中）
  * - 子代理额外进 .devseeker/logs/subagents/<id>.jsonl（由 M8 实现注入）
  * - 滚动：单文件 10MB，保留 5 份（由 pino.transport 处理）
  *
@@ -80,10 +80,10 @@ export function initLogger(config: LoggerConfig): Logger {
     },
   };
 
-  // 组合多目的地输出
-  // - runtime.log: info+warn
-  // - error.log:   error+fatal
-  // - stdout (dev): pretty 输出所有
+  // 组合多目的地输出（multistream 每流的 level 是「最低阈值」，非区间上限）：
+  // - runtime.log（阈值 info）：info 及以上 —— info / warn / error / fatal
+  // - error.log  （阈值 error）：error / fatal（错误也会同时进 runtime.log）
+  // - stdout (dev): pretty 输出配置 level 及以上的全部日志
   const streams: Array<{ level: LogLevel; stream: DestinationStream }> = [
     {
       level: 'info',

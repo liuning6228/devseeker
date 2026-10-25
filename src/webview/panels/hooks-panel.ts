@@ -27,6 +27,8 @@ import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { loadHookConfig } from '../../core/hooks/index.js';
 import type { HookSpec, HookEvent } from '../../core/hooks/types.js';
+import { getPrimaryRootPath } from '../../core/workspace/roots.js';
+import { resolveInsideWorkspace } from '../inbound-guard.js';
 import {
   renderBaseHtml,
   genPanelNonce,
@@ -308,7 +310,7 @@ export async function openHooksPanel(
   context: vscode.ExtensionContext,
   getRuntimeHooks?: () => Promise<HookSpec[]> | HookSpec[],
 ): Promise<vscode.WebviewPanel> {
-  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const workspaceRoot = getPrimaryRootPath();
   const panel = vscode.window.createWebviewPanel(
     'devSeeker.hooksPanel',
     'DevSeeker · Hooks',
@@ -333,7 +335,13 @@ export async function openHooksPanel(
     if (m.type === 'refresh') {
       await rerender();
     } else if (m.type === 'openFile' && m.path) {
-      await openOrCreate(m.path);
+      // webview 不可信：openOrCreate 具备写盘能力，须把回传路径约束到工作区内
+      const safe = resolveInsideWorkspace(workspaceRoot, m.path);
+      if (safe === null) {
+        void vscode.window.showWarningMessage('路径不在工作区内，已拒绝打开');
+        return;
+      }
+      await openOrCreate(safe);
       await rerender();
     } else if (m.type === 'createConfig') {
       if (!workspaceRoot) {

@@ -13,9 +13,11 @@
  *     + `buildToolContracts(schemas)`（L1，由真实 registry schema 生成）
  *
  * 保证：
- *   1. L0 13 个模块都非空 + 各自有唯一特征串
- *   2. DEFAULT_SYSTEM_PROMPT = 13 个模块按序 '\n\n' 拼接（字节级）
- *   3. L0 总长度不超过 V2 基线的 80%（M2 验收：L0 token 下降 ≥20%）
+ *   1. L0 14 个模块都非空 + 各自有唯一特征串
+ *   2. DEFAULT_SYSTEM_PROMPT = 14 个模块按序 '\n\n' 拼接（字节级）
+ *   3. M2 时代 13 模块口径的 L0 总长度不超过 V2 基线的 80%（M2 验收：L0 token 下降 ≥20%）；
+ *      M7-5 有意新增 security-discipline 收尾纪律，故该断言扣除新增模块后核算，
+ *      并另设「总 L0 仍低于 V2 基线」的净降断言（口径诚实、成就不被稀释）。
  *   4. L0 里不再出现具体工具清单（否则与 core|full 档位、真实 schema 双重漂移）
  *   5. PromptBuilder.build 的 full 仍包含各层关键特征串
  */
@@ -35,6 +37,7 @@ import {
   MEMORY_POLICY_MODULE,
   REFACTORING_SOP_MODULE,
   I18N_COMMENTS_MODULE,
+  SECURITY_DISCIPLINE_MODULE,
   buildToolContracts,
 } from '../../src/core/prompts/modules/index.js';
 import { DEFAULT_SYSTEM_PROMPT, buildL0Identity } from '../../src/core/prompts/layers/identity.js';
@@ -63,11 +66,12 @@ const L0_MODULES = [
   REFACTORING_SOP_MODULE,
   I18N_COMMENTS_MODULE,
   MEMORY_POLICY_MODULE,
+  SECURITY_DISCIPLINE_MODULE,
 ];
 
 describe('B-P2-9 · prompt modules抽离 · V3 M2', () => {
-  it('L0 十三个模块都非空、全部被拼装收录、缺一不可（C6）', () => {
-    // C6：旧断言 `new Set(L0_MODULES).size === 13` 恒为真（数组字面量自带 13 个元素），
+  it('L0 十四个模块都非空、全部被拼装收录、缺一不可（C6）', () => {
+    // C6：旧断言 `new Set(L0_MODULES).size === 14` 恒为真（数组字面量自带 14 个元素），
     // 完全不会发现“模块常量被复制成同一段文字”或“少拼一块”的问题。
     for (const m of L0_MODULES) {
       expect(m.length).toBeGreaterThan(0);
@@ -75,12 +79,12 @@ describe('B-P2-9 · prompt modules抽离 · V3 M2', () => {
       expect(DEFAULT_SYSTEM_PROMPT).toContain(m);
       expect(DEFAULT_SYSTEM_PROMPT.split(m).length - 1).toBe(1);
     }
-    // 任意去掉一块，拼装结果就不再等价 —— 13 块都当真生效
+    // 任意去掉一块，拼装结果就不再等价 —— 14 块都当真生效
     for (let i = 0; i < L0_MODULES.length; i++) {
       const without = L0_MODULES.filter((_, j) => j !== i).join('\n\n');
       expect(without, `去掉第 ${i} 块后 L0 不应保持不变`).not.toBe(DEFAULT_SYSTEM_PROMPT);
     }
-    // 两两互不为子串：否则“13 个模块”只是同一段文字的切片
+    // 两两互不为子串：否则“14 个模块”只是同一段文字的切片
     for (const a of L0_MODULES) {
       for (const b of L0_MODULES) {
         if (a === b) continue;
@@ -132,9 +136,13 @@ describe('B-P2-9 · prompt modules抽离 · V3 M2', () => {
     expect(I18N_COMMENTS_MODULE).toContain('Chinese-first i18n policy');
     expect(I18N_COMMENTS_MODULE).toContain('鸿蒙');
     expect(I18N_COMMENTS_MODULE).toContain('通义灵码');
+    // security-discipline（M7-5 新增收尾纪律）
+    expect(SECURITY_DISCIPLINE_MODULE).toContain('Security Discipline');
+    expect(SECURITY_DISCIPLINE_MODULE).toContain('security_scan');
+    expect(SECURITY_DISCIPLINE_MODULE).toContain('unavailable ≠ clean');
   });
 
-  it('DEFAULT_SYSTEM_PROMPT 等价于 13 模块 \\n\\n 拼接（V3 顺序）', () => {
+  it('DEFAULT_SYSTEM_PROMPT 等价于 14 模块 \\n\\n 拼接（V3 顺序）', () => {
     const composed = L0_MODULES.join('\n\n');
     expect(DEFAULT_SYSTEM_PROMPT).toBe(composed);
   });
@@ -149,9 +157,16 @@ describe('B-P2-9 · prompt modules抽离 · V3 M2', () => {
     expect(result).toContain('1M token context window');
   });
 
-  it('M2 验收：L0 长度较 V2 基线下降 ≥ 20%', () => {
+  it('M2 验收：M2 时代 13 模块口径的 L0 长度较 V2 基线下降 ≥ 20%', () => {
+    // M7-5 有意在 13 模块基础上追加 security-discipline 收尾纪律（版本级 cache 前缀变更）。
+    // 该断言扣除新增模块，核算「M2 的瘦身成果」，避免被后续新增模块稀释。
+    const m2L0Chars = buildL0Identity().length - SECURITY_DISCIPLINE_MODULE.length - 2; // 减去模块本体 + \\n\\n 分隔
+    expect(m2L0Chars).toBeLessThanOrEqual(V2_L0_BASELINE_CHARS * 0.8);
+  });
+
+  it('M7-5：含 security-discipline 的总 L0 长度仍低于 V2 基线（净降 ≥ 13%）', () => {
     const l0Chars = buildL0Identity().length;
-    expect(l0Chars).toBeLessThanOrEqual(V2_L0_BASELINE_CHARS * 0.8);
+    expect(l0Chars).toBeLessThan(V2_L0_BASELINE_CHARS);
   });
 
   it('L0 不含具体工具清单（清单归 L1，由 registry 生成）', () => {

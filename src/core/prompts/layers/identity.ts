@@ -46,6 +46,7 @@ import {
   REFACTORING_SOP_MODULE,
   I18N_COMMENTS_MODULE,
   MEMORY_POLICY_MODULE,
+  SECURITY_DISCIPLINE_MODULE,
   buildAgentIdentityModule,
 } from '../modules/index.js';
 import { getVariantL0Suffix } from '../variants/index.js';
@@ -66,12 +67,13 @@ import { getVariantL0Suffix } from '../variants/index.js';
  *  11. refactoring-sop        —— 跨文件重构原则
  *  12. i18n-comments          —— 中文注释/文档规范
  *  13. memory-policy          —— 记忆策略
- *  14. [variant l0Suffix]     —— 模型专属后缀（按 modelId 注入，generic 时空）
- *  15. web-research           —— 联网纪律
+ *  14. security-discipline    —— 交接前安全扫描纪律（M7-5 新增）
+ *  15. [variant l0Suffix]     —— 模型专属后缀（按 modelId 注入，generic 时空）
+ *  16. web-research           —— 联网纪律
  *
  * 排序原则：身份塑造 → 思考引导 → 检索/证据/失败/收敛四道纪律 → 输出风格
- * → 行为约束 → 后置策略 → 模型专属 → 联网。第 1-6 段是「塑造模型怎么想」，
- * 第 7-13 段是「约束模型怎么做」。
+ * → 行为约束 → 后置策略 → 安全纪律 → 模型专属 → 联网。第 1-6 段是「塑造模型怎么想」，
+ * 第 7-14 段是「约束模型怎么做」。
  */
 export const BASE_L0_MODULES = [
   AGENT_IDENTITY_MODULE,
@@ -87,6 +89,7 @@ export const BASE_L0_MODULES = [
   REFACTORING_SOP_MODULE,
   I18N_COMMENTS_MODULE,
   MEMORY_POLICY_MODULE,
+  SECURITY_DISCIPLINE_MODULE,
 ];
 
 /** 基础 L0（不含 variant 后缀和 web-research），用于测试断言 */

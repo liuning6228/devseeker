@@ -68,6 +68,27 @@ export interface AgentRunMetrics {
   repeatBlocked?: number;
   /** M5-O1 · 本轮自动检索提示（codeHints）成功送达的次数 */
   codeHintsHit?: number;
+  /**
+   * M7-0 · `<edit_context>` 无处挂载而退化为 user 消息的次数。
+   *
+   * 前缀缓存纪律的"漏风计数"：正常应为 0；持续非零说明有轮次没产生 tool 结果，
+   * 需要回看该任务的工具序列，而不是放任缓存纪律静默退化。
+   */
+  editContextFallback?: number;
+  /**
+   * M7-1 · 运行中追加指令（steering）生效的条数。
+   *
+   * 这是"用户中途改主意"的频度计量：长期为 0 说明打断式交互还没被真正替代掉，
+   * 需要回看 UI 是否把输入送进了队列。
+   */
+  steeringApplied?: number;
+  /**
+   * M7-8 · 本次收尾是否给出了任务形态要求的合格证据。
+   * false = 以"未验证"收尾（证据缺失，已被如实标注，不得伪装成"已完成"）。
+   */
+  evidenceProvided?: boolean;
+  /** M7-8 · 缺失的证据类型（逗号分隔，如 "browser-verify"）；evidenceProvided=false 时有值 */
+  evidenceMissingKind?: string;
 }
 
 /** metrics.jsonl 相对 workspace 的路径 */
@@ -91,6 +112,10 @@ export class AgentRunMetricsAccumulator {
   private historyPeak = 0;
   private repeatBlocked = 0;
   private codeHintsHit = 0;
+  private editContextFallback = 0;
+  private steeringApplied = 0;
+  private evidenceProvided = true;
+  private evidenceMissingKind: string | undefined;
   private readonly startedAt = Date.now();
 
   /** 一轮 LLM 调用完成 */
@@ -154,6 +179,29 @@ export class AgentRunMetricsAccumulator {
     if (times > 0) this.codeHintsHit += times;
   }
 
+  /** M7-0 · 编辑上下文退化为 user 消息一次（缓存纪律漏风） */
+  recordEditContextFallback(times = 1): void {
+    if (times > 0) this.editContextFallback += times;
+  }
+
+  /** M7-1 · 一批追加指令进入上下文（按条数累加，不是按批次） */
+  recordSteering(times = 1): void {
+    if (times > 0) this.steeringApplied += times;
+  }
+
+  /**
+   * M7-8 · 记一次证据缺口：收尾仍存在任务形态要求的、未补齐的合格证据。
+   * 多次调用只保留"是否缺证"的或结果，并累积缺失类型集合。
+   */
+  recordEvidenceGap(missingKinds: readonly string[]): void {
+    if (missingKinds.length === 0) return;
+    this.evidenceProvided = false;
+    const set = new Set(
+      [...(this.evidenceMissingKind ? this.evidenceMissingKind.split(',') : []), ...missingKinds],
+    );
+    this.evidenceMissingKind = [...set].join(',');
+  }
+
   /** 收尾快照 */
   snapshot(taskId: string, ok: boolean, errorCode?: string): AgentRunMetrics {
     return {
@@ -178,6 +226,10 @@ export class AgentRunMetricsAccumulator {
       durationMs: Date.now() - this.startedAt,
       repeatBlocked: this.repeatBlocked,
       codeHintsHit: this.codeHintsHit,
+      editContextFallback: this.editContextFallback,
+      steeringApplied: this.steeringApplied,
+      evidenceProvided: this.evidenceProvided,
+      ...(this.evidenceMissingKind ? { evidenceMissingKind: this.evidenceMissingKind } : {}),
     };
   }
 }
@@ -214,6 +266,12 @@ export interface AgentMetricsSummary {
   totalRepeatBlocked: number;
   /** M5-O1 · 累计自动检索提示送达次数 */
   totalCodeHintsHit: number;
+  /** M7-0 · 累计编辑上下文退化次数（缓存纪律漏风，正常为 0） */
+  totalEditContextFallback: number;
+  /** M7-1 · 累计运行中追加指令生效条数 */
+  totalSteeringApplied: number;
+  /** M7-8 · 以"未验证"收尾（缺合格证据）的次数 */
+  unverifiedCompletions: number;
 }
 
 /** 对指标记录做聚合 */
@@ -231,6 +289,9 @@ export function summarizeRunMetrics(records: readonly AgentRunMetrics[]): AgentM
       maxHistoryPeak: 0,
       totalRepeatBlocked: 0,
       totalCodeHintsHit: 0,
+      totalEditContextFallback: 0,
+      totalSteeringApplied: 0,
+      unverifiedCompletions: 0,
     };
   }
   const sum = (pick: (r: AgentRunMetrics) => number): number =>
@@ -253,8 +314,11 @@ export function summarizeRunMetrics(records: readonly AgentRunMetrics[]): AgentM
       promptTokens > 0 ? Number((sum((r) => r.cachedTokens) / promptTokens).toFixed(3)) : 0,
     avgDurationMs: Math.round(sum((r) => r.durationMs) / records.length),
     maxHistoryPeak: Math.max(...records.map((r) => r.historyPeak)),
-    // 旧记录没有这两个字段 → 按 0 计，不影响其余聚合
+    // 旧记录没有这些字段 → 按 0 计，不影响其余聚合
     totalRepeatBlocked: sum((r) => r.repeatBlocked ?? 0),
     totalCodeHintsHit: sum((r) => r.codeHintsHit ?? 0),
+    totalEditContextFallback: sum((r) => r.editContextFallback ?? 0),
+    totalSteeringApplied: sum((r) => r.steeringApplied ?? 0),
+    unverifiedCompletions: records.filter((r) => r.evidenceProvided === false).length,
   };
 }

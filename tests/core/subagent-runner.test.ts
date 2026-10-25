@@ -21,6 +21,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { runSubagent } from '../../src/core/subagent/index.js';
+import { BROWSER_DEFINITION } from '../../src/core/subagent/definitions.js';
 import type { SubagentDefinition, SubagentRegistry } from '../../src/core/subagent/index.js';
 import { ToolRegistry, type ITool, type ToolResult } from '../../src/core/tools/index.js';
 import type { IProvider } from '../../src/providers/base.js';
@@ -239,8 +240,10 @@ describe('runSubagent - tool filtering', () => {
     const names = tools.map((t) => t.function.name);
     // 白名单内的工具可见
     expect(names).toContain('search_web');
-    // read_file 不在 Browser 白名单 → 不可见
-    expect(names).not.toContain('read_file');
+    // M7-2：read_file 纳入 Browser 白名单（读本地 HTML/截图产物）→ 可见
+    expect(names).toContain('read_file');
+    // bash 不在 Browser 白名单 → 不可见（验证过滤仍生效）
+    expect(names).not.toContain('bash');
     expect(names).not.toContain('Agent');
   });
 
@@ -446,8 +449,9 @@ describe('runSubagent - failure modes', () => {
   it('max_turns → 降级回传部分成果（partial=true），不再硬失败丢成果', async () => {
     const provider = new ScriptedProvider();
     // 脚本上始终请求 tool_use，让 TaskLoop 达到 maxTurns
-    // Browser.maxTurns = 15，推 20 份脚本让其耗尽；第 14 轮带一段正文模拟"已产出的部分成果"
-    for (let i = 0; i < 20; i++) {
+    // 推 (Browser.maxTurns + 5) 份脚本确保耗尽轮次预算；第 14 轮带一段正文模拟"已产出的部分成果"
+    const scriptCount = BROWSER_DEFINITION.maxTurns + 5;
+    for (let i = 0; i < scriptCount; i++) {
       const evs: StreamEvent[] = [
         { type: 'tool_start', id: `c${i}`, name: 'search_web' },
         { type: 'tool_args_delta', id: `c${i}`, partial: '{}' },
@@ -475,7 +479,7 @@ describe('runSubagent - failure modes', () => {
 
   it('max_turns 且无正文 → 降级 summary 提示拆分任务（含工具调用数）', async () => {
     const provider = new ScriptedProvider();
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < BROWSER_DEFINITION.maxTurns + 5; i++) {
       provider.push([
         { type: 'tool_start', id: `c${i}`, name: 'search_web' },
         { type: 'tool_args_delta', id: `c${i}`, partial: '{}' },

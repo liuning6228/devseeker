@@ -17,6 +17,9 @@
  * 注意：
  * - 不做动态指标采集（留给 M12）；失败记忆仅限当前进程
  * - pick 是纯函数；副作用在 recordFailure
+ * - 聊天含图主链路不走这里的 needsVision 过滤：panel.startTask 恒选 llm 轨并把图片交给
+ *   Vision SubAgent（有 VLLM）或直连支持 vision 的主模型（无 VLLM）；本类的 needsVision
+ *   仅在 panel 兜底 defaultProvider 缺失而调用 router.pick 时才参与过滤。
  */
 
 import type { IProvider } from '../../providers/base.js';

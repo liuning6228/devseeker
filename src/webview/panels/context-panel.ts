@@ -36,6 +36,7 @@ import { SkillLoader, BUILTIN_SKILLS, type Skill } from '../../core/skills/index
 import { MemoryStore } from '../../core/memory/index.js';
 import type { MemoryRecord } from '../../core/memory/types.js';
 import type { Mode } from '../../core/modes/index.js';
+import { getPrimaryRootPath } from '../../core/workspace/roots.js';
 import {
   renderBaseHtml,
   openSimplePanel,
@@ -387,7 +388,7 @@ export async function openContextPanel(
   context: vscode.ExtensionContext,
   getMode: () => Mode,
 ): Promise<vscode.WebviewPanel> {
-  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const workspaceRoot = getPrimaryRootPath();
 
   const panel = vscode.window.createWebviewPanel(
     'devSeeker.contextPanel',

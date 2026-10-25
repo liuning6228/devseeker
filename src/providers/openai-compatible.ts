@@ -34,7 +34,7 @@ import type {
   StreamEvent,
   ToolCall,
 } from './types.js';
-import { StreamParser, parseSSEStream } from './stream-parser.js';
+import { StreamParser, parseSSEStream, extractCachedTokens, type SSEChunkUsage } from './stream-parser.js';
 import { AgentError, ErrorCodes, toAgentError, isSocketError } from '../core/errors/index.js';
 import { computeBackoff, shouldRetry, sleepWithAbort, parseRetryAfter } from '../core/retry/backoff.js';
 import { ReasoningCache } from '../core/cache/reasoning-cache.js';
@@ -600,11 +600,12 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
     }
 
     // usage
-    const usage = json.usage as Record<string, unknown> | undefined;
+    const usage = json.usage as SSEChunkUsage | undefined;
     if (usage) {
       const promptTokens = (usage.prompt_tokens as number) ?? 0;
       const completionTokens = (usage.completion_tokens as number) ?? 0;
-      const cachedTokens = usage.prompt_cache_hit_tokens as number | undefined;
+      // M7-0 · 命中数取值链（DeepSeek 的 prompt_cache_hit_tokens 与标准 cached_tokens 都要认）
+      const cachedTokens = extractCachedTokens(usage);
       yield {
         type: 'usage',
         promptTokens,

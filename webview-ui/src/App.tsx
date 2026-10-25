@@ -27,6 +27,7 @@ import { QuestionCard } from './components/QuestionCard';
 import { ApprovalCard } from './components/ApprovalCard';
 import { PreviewBanner } from './components/PreviewBanner';
 import { TaskHeader } from './components/chat/TaskHeader.js';
+import { setLocale as setWebviewLocale } from './i18n.js';
 import { ChangeSummary, aggregateChangedFiles } from './components/ChangeSummary';
 import type { GearMenuAction } from './components/GearMenu';
 import { ModelConfigPanel } from './components/ModelConfigPanel';
@@ -352,6 +353,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [modelConfig, setModelConfig] = useState<ModelConfigPayload | null>(null);
   // Step 6: 模式切换通知 banner
   const [modeSwitchBanner, setModeSwitchBanner] = useState<{ from: string; to: string; reason: string; suggestion?: string } | null>(null);
+  // M7-7 · locale 变更后 bump，触发依赖 t() 的组件重渲染
+  const [, bumpLocale] = useState(0);
   const modeSwitchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 组件卸载时清除 banner 定时器
   useEffect(() => {
@@ -481,6 +484,11 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             if (modeSwitchTimerRef.current) clearTimeout(modeSwitchTimerRef.current);
             modeSwitchTimerRef.current = setTimeout(() => setModeSwitchBanner(null), 8000);
           }
+          break;
+        case 'locale':
+          // M7-7 · 扩展端透传语言标签：注入 webview i18n 引擎并触发重渲染
+          setWebviewLocale(msg.locale as string);
+          bumpLocale((n) => n + 1);
           break;
         case 'ask_question':
           // 故意不在此处理：ask_user_question 弹窗由 AppWithNav 持有（useState + QuestionCard），

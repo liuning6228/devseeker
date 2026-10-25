@@ -35,6 +35,18 @@ export {
 export { LocalBertEmbedder, type LocalBertEmbedderConfig } from './local-bert-embedder.js';
 export { WorkerEmbedder, type WorkerEmbedderConfig } from './worker-embedder.js';
 export {
+  LOCAL_MODEL_TIERS,
+  LOCAL_MODEL_TIER_IDS,
+  DEFAULT_LOCAL_MODEL_TIER,
+  isLocalModelTierId,
+  resolveLocalModelTier,
+  localModelEmbedderParams,
+  localModelDownloadFiles,
+  localModelTierEnum,
+  type LocalEmbeddingModelTier,
+  type LocalModelTierSpec,
+} from './model-tiers.js';
+export {
   InMemoryVectorStore,
   type VectorRecord,
   type SearchHit,
@@ -69,6 +81,17 @@ export {
   type Bm25Snapshot,
   type Bm25IndexOptions,
 } from './bm25-index.js';
+export {
+  evaluateRecall,
+  firstRelevantRank,
+  pathMatches,
+  normalizePath,
+  formatRecallMarkdown,
+  type RecallQuery,
+  type QueryRetrieval,
+  type RecallSummary,
+  type PerQueryScore,
+} from './recall-metrics.js';
 export {
   FusionSearcher,
   reciprocalRankFusion,

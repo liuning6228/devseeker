@@ -19,6 +19,7 @@
 import { fork, type ChildProcess } from 'node:child_process';
 import * as path from 'node:path';
 import type { Embedder, EmbedOptions, EmbedResult } from './embedder.js';
+import { LOCAL_MODEL_TIERS, DEFAULT_LOCAL_MODEL_TIER } from './model-tiers.js';
 import { AgentError, ErrorCodes } from '../errors/index.js';
 import { getLogger } from '../../infra/logger.js';
 
@@ -35,8 +36,8 @@ export interface WorkerEmbedderConfig {
   dimension?: number;
 }
 
-const DEFAULT_HF_ID = 'Xenova/multilingual-e5-small';
-const DEFAULT_DIM = 384;
+const DEFAULT_HF_ID = LOCAL_MODEL_TIERS[DEFAULT_LOCAL_MODEL_TIER].hfId;
+const DEFAULT_DIM = LOCAL_MODEL_TIERS[DEFAULT_LOCAL_MODEL_TIER].dimension;
 const INIT_TIMEOUT_MS = 30_000;  // 首次加载模型可能较慢
 const EMBED_TIMEOUT_MS = 60_000;
 /** 意外退出后的最大自动重启次数（防崩溃循环） */
