@@ -257,4 +257,107 @@ describe('security_scan 工具（注入 git runner + tmp 工作区）', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('M8-3 worktree：taint 命中 + SBOM 交叉核对 + 总体风险 rollup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ds-sec3-'));
+    try {
+      mkdirSync(join(dir, 'src'), { recursive: true });
+      writeFileSync(join(dir, 'src/vuln.ts'), 'const cmd = "rm -rf " + userInput;\nchild.exec("rm -rf " + userInput);\n');
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { lodash: '^4.17.20' } }));
+      const gitRunner = async (): Promise<GitRunResult> => ({ stdout: 'src/vuln.ts\npackage.json\n', stderr: '', code: 0 });
+      const auditJson = JSON.stringify({
+        vulnerabilities: {
+          lodash: { severity: 'high', range: '<4.17.21', fixAvailable: '4.17.21', via: [{ title: 'prototype pollution', severity: 'high', cve: 'CVE-2020-8203' }] },
+        },
+      });
+      const tool = new SecurityScanTool({ gitRunner, auditRunner: async () => ({ stdout: auditJson, code: 0 }) });
+      const res = await tool.execute({ scope: 'worktree', targets: ['taint', 'sbom'] }, makeCtx(dir));
+      expect(res.ok).toBe(true);
+      // 污点段命中命令注入（critical）
+      expect(res.content).toContain('污点/注入分析');
+      expect(res.content).toContain('command-injection');
+      // SBOM 段列出组件并交叉核对到 lodash 漏洞
+      expect(res.content).toContain('软件物料清单 SBOM');
+      expect(res.content).toContain('pkg:npm/lodash@^4.17.20');
+      expect(res.content).toContain('带已知漏洞组件 1 个');
+      // 总体风险归并为 CRITICAL（command-injection=critical）
+      expect(res.content).toContain('总体风险：CRITICAL');
+      expect((res.display as Record<string, unknown>)?.overall).toBe('critical');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('M8-3 净代码 + 无漏洞审计 → 总体风险 NONE（无 high/critical 信号）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ds-sec4-'));
+    try {
+      mkdirSync(join(dir, 'src'), { recursive: true });
+      writeFileSync(join(dir, 'src/clean.ts'), 'export const a = execFile("ls", ["-la"]);\n');
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { lodash: '^4.17.21' } }));
+      const gitRunner = async (): Promise<GitRunResult> => ({ stdout: 'src/clean.ts\npackage.json\n', stderr: '', code: 0 });
+      const tool = new SecurityScanTool({ gitRunner, auditRunner: async () => ({ stdout: '{}', code: 0 }) });
+      const res = await tool.execute({ scope: 'worktree', targets: ['taint', 'sbom'] }, makeCtx(dir));
+      expect(res.ok).toBe(true);
+      expect(res.content).toContain('Taint analysis: 0 findings');
+      expect((res.display as Record<string, unknown>)?.overall).toBe('none');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // ─────────── codeview review-fix 回归 ───────────
+
+  it('review-fix#4 staged + 默认 targets：静态提示如实披露"不适用"，绝不假干净 0 findings', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ds-sec5-'));
+    try {
+      const gitRunner = async (): Promise<GitRunResult> => ({ stdout: 'diff --git a/x.ts b/x.ts\n+++ b/x.ts\n@@ -0,0 +1,1 @@\n+export const a = 1;\n', stderr: '', code: 0 });
+      const tool = new SecurityScanTool({ gitRunner, auditRunner: async () => ({ stdout: '{}', code: 0 }) });
+      const res = await tool.execute({ scope: 'staged' }, makeCtx(dir));
+      expect(res.ok).toBe(true);
+      expect(res.content).toContain('静态提示：不适用');
+      expect(res.content).not.toContain('静态提示（0 findings）');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('review-fix#5 taint-only 组合也必须输出独立覆盖度段（少扫披露不随 secrets 丢失）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ds-sec6-'));
+    try {
+      writeFileSync(join(dir, 'src-a.ts'), 'export const a = 1;\n');
+      const gitRunner = async (): Promise<GitRunResult> => ({ stdout: 'src-a.ts\n', stderr: '', code: 0 });
+      const tool = new SecurityScanTool({ gitRunner, auditRunner: async () => ({ stdout: '{}', code: 0 }) });
+      const res = await tool.execute({ scope: 'worktree', targets: ['taint'] }, makeCtx(dir));
+      expect(res.ok).toBe(true);
+      expect(res.content).toContain('## 覆盖度');
+      expect(res.content).toContain('实际检查 1 个文件');
+      expect(res.content).not.toContain('密钥/凭证');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('review-fix#6 sbom-only + 传递依赖 critical 漏洞：未命中声明组件仍计入总体风险 CRITICAL', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ds-sec7-'));
+    try {
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { lodash: '^4.17.21' } }));
+      const auditJson = JSON.stringify({
+        vulnerabilities: {
+          'evil-transitive': { severity: 'critical', range: '<2', fixAvailable: '2', via: [{ title: 'RCE', severity: 'critical', cve: 'CVE-2026-0001' }] },
+        },
+      });
+      const tool = new SecurityScanTool({
+        gitRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+        auditRunner: async () => ({ stdout: auditJson, code: 0 }),
+      });
+      const res = await tool.execute({ scope: 'worktree', targets: ['sbom'] }, makeCtx(dir));
+      expect(res.ok).toBe(true);
+      // SBOM 声明组件不命中（传递依赖），但必须披露而不是安抚，且总体风险吃到 audit 信号
+      expect(res.content).toContain('均未命中声明级组件');
+      expect(res.content).not.toContain('无组件命中当前 npm audit 漏洞');
+      expect((res.display as Record<string, unknown>)?.overall).toBe('critical');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -68,6 +68,11 @@ export {
   type Bm25CodebaseIndexOptions,
 } from './bm25-codebase-index.js';
 export {
+  HybridLexicalController,
+  type HybridLexicalDeps,
+  type HybridLexicalWatcherTarget,
+} from './hybrid-lexical.js';
+export {
   keywordRerank,
   extractKeywords,
   type Rankable,

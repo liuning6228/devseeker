@@ -5,7 +5,28 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-10-25
+
+M8 能力批次：BM25 词法融合、命令安全去绕过、security_scan 污点/SBOM 增强、检索召回增益基线，及批次代码评审收口。
+
+### Added
+
+- **M8-1 · BM25 词法融合路接线**（`src/core/index/hybrid-lexical.ts` + `panel.ts`）：新增 `HybridLexicalController` 维护一份独立 BM25 索引，作为 `FusionSearcher` 的 `bm25` 融合源与向量主索引互补（精确标识符/符号名召回 + 语义漂移兜底）。此前 BM25 只是向量不可用时的**替代**（`resolveEffectiveEmbedProvider` 二选一），二者从不同时参与 RRF；本轮把「语义 + 词法」真正混合起来。主索引已是 bm25（无向量档）时词法分量自动**让路**（size=0），避免重复命中。懒建 + 并发共享 building、空库首用 auto-reindex、fsWatcher 增量转发、配置切换 invalidate 重建。能力补齐路线图见 `docs/capability-roadmap.md`
+- **M8-2 · 命令安全去绕过**（`src/core/tools/safety-classifier.ts`）：`classifyCommand` 从「整条命令串正则邻接匹配」升级为**整串规则 + 分段（引号感知 shell 控制符）+ token/标志归一化**双层取最坏，关闭系统性漏判：长选项 `rm --recursive --force`、非相邻标志 `rm --no-preserve-root -rf`、包装前缀 `command/env/nohup rm -rf`、`find -delete` 批量删除、fork bomb `:(){ :|:& };:`、组合命令藏危险段。token 层只新增判定绝不削弱既有结论（先跑整串黑名单，历史正/负例全保留）。新增只读命令白名单 `READ_ONLY_COMMANDS` + `looksReadOnly`（双层设计第一层，供消费者/审计引用）。分类器是 bash/审批门/审批策略/终端池的单一事实源，一处加固全链路受益
+- **M8-3 · `security_scan` 增强**（`src/core/security/taint-rules.ts`、`sbom.ts` + `security_scan.ts`）：新增 **semgrep 风格污点规则引擎**（source→sink 行内共现，数据驱动 `TAINT_RULES`），覆盖 SQL/命令注入、XSS、不安全反序列化、路径穿越五类，统一 critical/high/medium/low 分级（命令注入=critical）；新增 **CycloneDX 1.5 SBOM 生成**（从 `package.json` 声明依赖出组件清单 + purl，与 `npm audit` 结果按包名交叉核对标出带漏洞组件）。二者接入 `security_scan` 为 `targets='taint'/'sbom'`，并把各检查器（密钥/静态/污点/依赖/SBOM）严重度**归并为总体风险头**（`总体风险：CRITICAL/HIGH/…`）并入报告与 `display.overall`，供交接门禁消费。全程本地只读、零网络、runner 注入、纯逻辑可白盒测试（新增 `security-taint` / `security-sbom` 测试 + 工具集成用例）
+- **M8-4 · 检索召回增益基线**（`src/core/index/recall-metrics.ts` + `scripts/bench-recall.mjs`）：把 M8-1 的混合召回红利**可度量**——新增 `compareRecall` / `evaluateRecallComparison` / `formatRecallComparisonMarkdown`，对同一查询集计算「基线 vs 候选」的 Δhit@k、ΔMRR 与逐查询首个命中名次的**改善/退化/不变**计数（含 miss→hit 新进入前 k、hit→miss 跌出前 k）。runner 加 `--compare <基线dump> <候选dump> --baseline-label vector --candidate-label bm25+vector` 模式，产出增益表写入 `docs/BENCH.md`；TS 与 mjs 双实现交叉断言防漂移。延续「无 dump 不伪造指标」口径，仅对真实检索结果打分。能力补齐路线图（`docs/capability-roadmap.md`）M8-1～M8-4 全部落地
+
+### Fixed
+
+- **M8 批次代码评审收口**（codeview，11 项发现中 10 项修复、1 项核实为误报）：
+  - **M8-1 运行期降级双写**（`panel.ts`）：embedder 构造失败降级 BM25 时 `isVectorEmbedPrimary` 仍按配置报向量档，词法分量会建第二份 BM25 与主索引**共用同一 storePath**（交错写撕裂快照 + RRF 同源双票扭曲排序）；改为按 `initCodebaseIndex` 实际产出类型门控并在降级分支 invalidate 分量
+  - **M8-2 过度拦截**（`safety-classifier.ts`）：`collectFlags` 把 PowerShell 单连字符长选项逐字母展开，`-Force`/`-Confirm:$false`/`-ErrorAction` 拆出 `r` 把 `del -Force report.txt` 等合法单文件删除**新判为 blacklisted**（用户不可批准）；改为长选项名白名单整体入集，短簇（`-rf`/`-Rfs`/`/s`）照旧逐字符展开，拦截面不缩水
+  - **M8-2 只读契约**：`looksReadOnly` 补「动词×改写标志」否决（`sed -i` 原地改写 / `find -exec` 执行任意命令 / `git branch -D` 删分支不再判只读）；裸 `env` 不再因包装器跳过逻辑与白名单自相矛盾
+  - **M8-3 假干净**（`security_scan.ts`）：staged 范围静态提示此前恒输出「0 findings」→ 改为如实披露「不适用（≠ 0 findings）」；覆盖度少扫披露（实际检查 N 文件/跳过大文件/800 上限截断）从仅密钥段提升为独立 `## 覆盖度` 段，任何 target 组合不丢失；SBOM 交叉核对三态化（audit 不可用 / 仅传递依赖漏洞未命中声明组件 / 真无漏洞）三种文案互不混用，且 sbom-only 组合也把 audit 严重度并入总体风险
+  - **M8-3 杂项**：SBOM deps/devDeps 同名去重键由 bomRef 改为包名（版本范围冲突不再留双条目虚高计数）；`tsql-string-concat` 正则 `(:?` typo 修正为 `(?:`；`maxSeverityOf` JSDoc 与实现（空集返回 undefined）对齐
+  - **M8-1 竞态**（`hybrid-lexical.ts`）：`invalidate()` 加 epoch 守卫——在途构建完成时纪元已变则结果作废（不回填 index、不清新轮 building），杜绝旧构建污染新状态
+  - 评审项「watcher 空库守卫注释不成立」经核实为**误报**（`watcher.ts` `flush` 确有 `size()===0` 即返回），注释已改写为精确指向该守卫
+- 回归测试 +15（分类器过度拦截/只读否决、SBOM 三态与去重、security_scan 覆盖度与总体风险集成、hybrid epoch 竞态），全量 vitest 3336 passed；四道门禁（type-check / lint 0 errors / vitest / bench `codeview-fix-1.0.1`）全绿
 
 ## [1.0.0] - 2026-10-25
 

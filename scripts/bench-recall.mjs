@@ -61,6 +61,57 @@ export function evaluateRecallMjs(queries, retrievals, k = 10) {
   };
 }
 
+// ── M8-4 · 基线 vs 候选召回增益对比（口径与 recall-metrics.ts compareRecall 一致）──
+function rankBetter(candidate, baseline) {
+  if (candidate === baseline) return false;
+  if (candidate === null) return false;
+  if (baseline === null) return true;
+  return candidate < baseline;
+}
+export function compareRecallMjs(baseline, candidate) {
+  const baseById = new Map(baseline.perQuery.map((p) => [p.id, p]));
+  const candById = new Map(candidate.perQuery.map((p) => [p.id, p]));
+  const ids = candidate.perQuery.map((p) => p.id);
+  const round4 = (x) => Math.round(x * 10_000) / 10_000;
+  let improved = 0;
+  let regressed = 0;
+  let unchanged = 0;
+  const newlyHit = [];
+  const newlyMissed = [];
+  const perQuery = [];
+  for (const id of ids) {
+    const b = baseById.get(id);
+    const c = candById.get(id);
+    const bRank = b?.firstRank ?? null;
+    const cRank = c?.firstRank ?? null;
+    perQuery.push({ id, baseline: bRank, candidate: cRank });
+    if (bRank === cRank) unchanged++;
+    else if (rankBetter(cRank, bRank)) improved++;
+    else regressed++;
+    const bHit = b?.hit ?? 0;
+    const cHit = c?.hit ?? 0;
+    if (bHit === 0 && cHit === 1) newlyHit.push(id);
+    else if (bHit === 1 && cHit === 0) newlyMissed.push(id);
+  }
+  return {
+    k: candidate.k,
+    n: ids.length,
+    hitAtK: round4(candidate.hitAtK - baseline.hitAtK),
+    mrr: round4(candidate.mrr - baseline.mrr),
+    improved,
+    regressed,
+    unchanged,
+    newlyHit,
+    newlyMissed,
+    perQuery,
+  };
+}
+export function evaluateRecallComparisonMjs(queries, baselineRetrievals, candidateRetrievals, k = 10) {
+  const baseline = evaluateRecallMjs(queries, baselineRetrievals, k);
+  const candidate = evaluateRecallMjs(queries, candidateRetrievals, k);
+  return { baseline, candidate, delta: compareRecallMjs(baseline, candidate) };
+}
+
 // ── 内置离线词法检索（自测用，确定性、零模型） ──
 // 简单 bag-of-chars 重合打分：对中文按 2-gram、对 ASCII 按小写词，与查询 token 集合求交叠。
 function lexicalScore(query, doc) {
@@ -88,13 +139,25 @@ function selftestRetrieval(queries) {
 }
 
 function parseArgs(argv) {
-  const args = { label: 'unknown', out: join(ROOT, 'docs', 'BENCH.md'), retrieval: undefined, selftest: false };
+  const args = {
+    label: 'unknown',
+    out: join(ROOT, 'docs', 'BENCH.md'),
+    retrieval: undefined,
+    selftest: false,
+    compare: undefined, // { baseline, candidate, baselineLabel, candidateLabel }
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--retrieval') args.retrieval = argv[++i];
     else if (a === '--label') args.label = argv[++i];
     else if (a === '--out') args.out = argv[++i];
     else if (a === '--selftest') args.selftest = true;
+    else if (a === '--compare') {
+      const baseline = argv[++i];
+      const candidate = argv[++i];
+      args.compare = { baseline, candidate, baselineLabel: 'baseline', candidateLabel: 'candidate' };
+    } else if (a === '--baseline-label' && args.compare) args.compare.baselineLabel = argv[++i];
+    else if (a === '--candidate-label' && args.compare) args.compare.candidateLabel = argv[++i];
   }
   return args;
 }
@@ -112,8 +175,25 @@ function formatMd(label, s) {
   return lines.join('\n');
 }
 
-function appendToBench(outPath, md) {
-  const header = '## 检索召回（M7-6 · hit@k / MRR）';
+function formatCompareMd(baseLabel, candLabel, d) {
+  const signed = (x, digits) => {
+    const s = x.toFixed(digits);
+    return x > 0 ? `+${s}` : s;
+  };
+  const lines = [
+    `### 检索召回增益 · 基线「${baseLabel}」→ 候选「${candLabel}」`,
+    '',
+    `- 查询数：${d.n}（截断位次 k=${d.k}）`,
+    `- **Δhit@${d.k}**：${signed(d.hitAtK * 100, 1)}pp`,
+    `- **ΔMRR**：${signed(d.mrr, 4)}`,
+    `- 逐查询首个命中名次：改善 ${d.improved} / 退化 ${d.regressed} / 不变 ${d.unchanged}`,
+  ];
+  if (d.newlyHit.length > 0) lines.push('', `新进入前 k（miss→hit，${d.newlyHit.length}）：${d.newlyHit.join(', ')}`);
+  if (d.newlyMissed.length > 0) lines.push('', `跌出前 k（hit→miss，${d.newlyMissed.length}）：${d.newlyMissed.join(', ')}`);
+  return lines.join('\n');
+}
+
+function appendToBench(outPath, md, header = '## 检索召回（M7-6 · hit@k / MRR）') {
   let text = existsSync(outPath) ? readFileSync(outPath, 'utf8') : '# Bench 报告\n';
   const idx = text.indexOf(header);
   if (idx === -1) {
@@ -139,6 +219,31 @@ function main() {
   const queries = JSON.parse(readFileSync(QUERIES_PATH, 'utf8'));
   const k = queries.k ?? 10;
 
+  // ── M8-4 · 基线 vs 候选增益对比 ──
+  if (args.compare) {
+    const { baseline: bPath, candidate: cPath, baselineLabel, candidateLabel } = args.compare;
+    for (const p of [bPath, cPath]) {
+      if (!existsSync(p)) {
+        console.error('[recall] FAILED: 检索 dump 不存在:', p);
+        process.exit(1);
+      }
+    }
+    const baseRet = JSON.parse(readFileSync(resolve(bPath), 'utf8'));
+    const candRet = JSON.parse(readFileSync(resolve(cPath), 'utf8'));
+    const { baseline, candidate, delta } = evaluateRecallComparisonMjs(queries.queries, baseRet, candRet, k);
+    const md = [
+      formatMd(`${baselineLabel}（基线）`, baseline),
+      '',
+      formatMd(`${candidateLabel}（候选）`, candidate),
+      '',
+      formatCompareMd(baselineLabel, candidateLabel, delta),
+    ].join('\n');
+    console.log(md);
+    appendToBench(args.out, md, '## 检索召回增益（M8-4 · 基线 vs 候选）');
+    console.log(`\n[recall] 已写入 ${args.out}（对比 ${baselineLabel} → ${candidateLabel}）`);
+    return;
+  }
+
   let retrievals;
   if (args.selftest) {
     retrievals = selftestRetrieval(queries);
@@ -154,6 +259,8 @@ function main() {
       '[recall] 未提供检索结果 dump —— 不伪造指标。\n' +
         '  产出 dump：对目标工作区建索引后逐查询检索，写出 [{id, rankedPaths}] 到 JSON，\n' +
         '  再运行：node scripts/bench-recall.mjs --retrieval <dump.json> --label <档位>\n' +
+        '  A/B 增益：node scripts/bench-recall.mjs --compare <基线dump.json> <候选dump.json> \\\n' +
+        '            --baseline-label vector --candidate-label bm25+vector\n' +
         '  离线自检度量管线可加 --selftest。',
     );
     return;

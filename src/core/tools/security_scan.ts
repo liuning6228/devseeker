@@ -24,13 +24,15 @@ import { defaultGitRunner, type GitRunner } from './git.js';
 import { createIgnoreMatcher, DEVSEEKERIGNORE_FILE, isIgnoredPath } from '../security/ignore-rules.js';
 import { formatFindingsTable, scanDiff, scanFileContent, type SecretFinding } from '../security/secret-scan.js';
 import { formatHintsTable, scanFileHints, type StaticHint } from '../security/static-hints.js';
-import { runDependencyAudit, formatAuditTable, type AuditRunner } from '../security/dependency-audit.js';
+import { runDependencyAudit, formatAuditTable, type AuditRunner, type AuditResult } from '../security/dependency-audit.js';
+import { formatTaintTable, scanFileTaint, scanTaintDiff, type TaintFinding } from '../security/taint-rules.js';
+import { buildSbom, formatSbom } from '../security/sbom.js';
 
 export interface SecurityScanArgs {
   /** 扫描范围：staged=待提交 diff（默认）；worktree=工作区跟踪文件 */
   scope?: 'staged' | 'worktree';
-  /** 要跑的检查器，缺省 = secrets + static + deps 全跑 */
-  targets?: Array<'secrets' | 'static' | 'deps'>;
+  /** 要跑的检查器，缺省 = secrets + static + taint + deps + sbom 全跑 */
+  targets?: Array<'secrets' | 'static' | 'taint' | 'deps' | 'sbom'>;
 }
 
 export interface SecurityScanDeps {
@@ -50,8 +52,9 @@ const parameters = {
     },
     targets: {
       type: 'array',
-      items: { type: 'string', enum: ['secrets', 'static', 'deps'] },
-      description: '检查器子集：secrets=密钥凭证；static=代码注入/误删提示；deps=npm audit CVE。缺省全跑。',
+      items: { type: 'string', enum: ['secrets', 'static', 'taint', 'deps', 'sbom'] },
+      description:
+        '检查器子集：secrets=密钥凭证；static=代码注入/误删提示；taint=污点(source→sink)五类注入/越权漏洞分级；deps=npm audit CVE；sbom=CycloneDX 组件清单+漏洞交叉核对。缺省全跑。',
     },
   },
   required: [],
@@ -70,10 +73,30 @@ function hasCodeExt(p: string): boolean {
   return dot >= 0 && CODE_EXT.has(p.slice(dot).toLowerCase());
 }
 
+/**
+ * 总体严重度归并：把各检查器异构的分级词（taint=critical/high/medium/low、
+ * deps=critical/high/moderate/low、secrets=high/medium/info、static=hint/medium）
+ * 折算到统一档位，取最坏，用于交接门禁的总体风险头。
+ */
+type CoarseSev = 'critical' | 'high' | 'medium' | 'low' | 'none';
+const COARSE_RANK: Record<string, number> = {
+  critical: 4, high: 3, moderate: 2, medium: 2, low: 1, hint: 1, info: 1,
+};
+const COARSE_LABEL: Record<number, CoarseSev> = { 4: 'critical', 3: 'high', 2: 'medium', 1: 'low', 0: 'none' };
+
+function coarseWorst(...severities: readonly string[]): CoarseSev {
+  let top = 0;
+  for (const s of severities) {
+    const r = COARSE_RANK[s.toLowerCase()] ?? 0;
+    if (r > top) top = r;
+  }
+  return COARSE_LABEL[top] ?? 'none';
+}
+
 export class SecurityScanTool implements ITool<SecurityScanArgs, ToolResult> {
   readonly name = 'security_scan';
   readonly description =
-    'Local security scan (read-only, never uploads): detects secrets/credentials (private keys, AWS/Aliyun AK, PAT/JWT, .env), static risk hints (command concat, eval, unguarded recursive rm) and npm audit CVEs. scope="staged" checks the to-be-committed diff, scope="worktree" the tracked files. Output is a findings table — run this BEFORE commit/push/publish/release handoffs and report findings verbatim.';
+    'Local security scan (read-only, never uploads): detects secrets/credentials (private keys, AWS/Aliyun AK, PAT/JWT, .env), static risk hints (command concat, eval, unguarded recursive rm), taint/source-to-sink injections (SQL/command injection, XSS, unsafe deserialization, path traversal) with unified severity, npm audit CVEs, and a CycloneDX SBOM cross-checked against those CVEs. scope="staged" checks the to-be-committed diff, scope="worktree" the tracked files. Output includes an overall risk rollup — run this BEFORE commit/push/publish/release handoffs and report findings verbatim.';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'read_only';
 
@@ -91,7 +114,7 @@ export class SecurityScanTool implements ITool<SecurityScanArgs, ToolResult> {
       return { ok: false, content: 'Error: 未打开工作区，security_scan 无法执行。', errorCode: ErrorCodes.TOOL_ARGS_INVALID };
     }
     const scope = args.scope ?? 'staged';
-    const targets = new Set(args.targets?.length ? args.targets : ['secrets', 'static', 'deps']);
+    const targets = new Set(args.targets?.length ? args.targets : ['secrets', 'static', 'taint', 'deps', 'sbom']);
 
     // 忽略规则：内置默认 + .devseekerignore（存在才叠加）
     let ignoreContent = '';
@@ -105,10 +128,14 @@ export class SecurityScanTool implements ITool<SecurityScanArgs, ToolResult> {
     const sections: string[] = [];
     const header = `security_scan（scope=${scope}, 本地执行·不上传任何内容）`;
 
-    // ── 密钥 + 静态提示 ──
-    if (targets.has('secrets') || targets.has('static')) {
+    // 各检查器严重度收集，末尾归并成总体风险头（供交接门禁判定）
+    const severitySignals: string[] = [];
+
+    // ── 密钥 / 静态提示 / 污点（共用一次 diff 或文件遍历）──
+    if (targets.has('secrets') || targets.has('static') || targets.has('taint')) {
       const secretFindings: SecretFinding[] = [];
       const staticHints: StaticHint[] = [];
+      const taintFindings: TaintFinding[] = [];
       let scannedFiles = 0;
       let skippedBig = 0;
       let truncatedByCount = false;
@@ -124,6 +151,7 @@ export class SecurityScanTool implements ITool<SecurityScanArgs, ToolResult> {
           return { ok: false, content: `Error: git diff --cached 失败：${diff.stderr.slice(0, 200)}`, errorCode: ErrorCodes.TOOL_EXEC_FAILED };
         }
         if (targets.has('secrets')) secretFindings.push(...scanDiff(diff.stdout));
+        if (targets.has('taint')) taintFindings.push(...scanTaintDiff(diff.stdout));
         scannedFiles = (diff.stdout.match(/^diff --git /gm) ?? []).length;
       } else {
         const ls = await this.gitRunner(['ls-files'], { cwd: root, signal: ctx.signal, timeoutMs: 20_000 });
@@ -154,37 +182,75 @@ export class SecurityScanTool implements ITool<SecurityScanArgs, ToolResult> {
           scannedFiles++;
           if (targets.has('secrets')) secretFindings.push(...scanFileContent(content, rel, matcher));
           if (targets.has('static') && hasCodeExt(rel)) staticHints.push(...scanFileHints(content, rel, matcher));
+          if (targets.has('taint') && hasCodeExt(rel)) taintFindings.push(...scanFileTaint(content, rel, matcher));
         }
       }
 
-      const notes = [`范围：${scope}，实际检查 ${scannedFiles} 个文件`
+      // review-fix#5 · 覆盖度披露独立成段：任何 target 组合都必须可见（少扫/截断不得静默）
+      sections.push(`## 覆盖度\n\n范围：${scope}，实际检查 ${scannedFiles} 个文件`
         + (skippedBig > 0 ? `，跳过 ${skippedBig} 个超大文件（>${MAX_FILE_BYTES / 1024}KB，仅保留文件名提醒）` : '')
         + (truncatedByCount ? `，超出 ${MAX_SCANNED_FILES} 文件上限后截断` : '')
-        + '。'];
+        + '。');
+
       if (targets.has('secrets')) {
-        sections.push(`## 密钥/凭证（${secretFindings.length} findings）\n\n${notes.join('')}\n\n${formatFindingsTable(secretFindings)}`);
+        sections.push(`## 密钥/凭证（${secretFindings.length} findings）\n\n${formatFindingsTable(secretFindings)}`);
+        severitySignals.push(...secretFindings.map((f) => f.severity));
       }
       if (targets.has('static')) {
-        sections.push(`## 静态提示（${staticHints.length} findings）\n\n${formatHintsTable(staticHints)}`);
+        if (scope === 'worktree') {
+          sections.push(`## 静态提示（${staticHints.length} findings）\n\n${formatHintsTable(staticHints)}`);
+          severitySignals.push(...staticHints.map((h) => h.severity));
+        } else {
+          // review-fix#4 · staged 范围没有静态提示的 diff 级扫描：如实披露，绝不输出假干净的 0 findings
+          sections.push('## 静态提示：不适用\n\nstaged 范围不支持静态提示扫描（≠ 0 findings）；需要请使用 scope="worktree"。');
+        }
+      }
+      if (targets.has('taint')) {
+        sections.push(`## 污点/注入分析（${taintFindings.length} findings）\n\n${formatTaintTable(taintFindings)}`);
+        severitySignals.push(...taintFindings.map((f) => f.severity));
       }
     }
 
-    // ── 依赖 CVE ──
-    if (targets.has('deps')) {
-      const audit = await runDependencyAudit({
+    // ── 依赖 CVE（audit 结果复用给 SBOM 交叉核对，避免二次 npm audit）──
+    let audit: AuditResult | undefined;
+    if (targets.has('deps') || targets.has('sbom')) {
+      audit = await runDependencyAudit({
         workspaceRoot: root,
         signal: ctx.signal,
         ...(this.auditRunner ? { runner: this.auditRunner } : {}),
       });
+    }
+    if (targets.has('deps') && audit) {
       sections.push(`## 依赖漏洞\n\n${formatAuditTable(audit)}`);
+      if (audit.status === 'ok') severitySignals.push(...audit.vulnerabilities.map((v) => v.severity));
     }
 
+    // ── SBOM（CycloneDX 组件清单 + 漏洞交叉核对）──
+    if (targets.has('sbom')) {
+      let packageJsonRaw = '';
+      try {
+        packageJsonRaw = await readFile(pathJoin(root, 'package.json'), 'utf8');
+      } catch {
+        /* 缺失 → buildSbom 返回 unavailable */
+      }
+      // review-fix#6 · 仅 audit 成功时传入交叉核对；unavailable 必须在 SBOM 段如实披露
+      const sbom = buildSbom({ packageJsonRaw, ...(audit && audit.status === 'ok' ? { audit } : {}) });
+      sections.push(`## 软件物料清单 SBOM\n\n${formatSbom(sbom)}`);
+      if (sbom.status === 'ok' && sbom.vulnerableCount > 0) severitySignals.push('high');
+      // sbom-only 组合也要吃 audit 严重度（deps 段缺席时其信号不能丢；含传递依赖漏洞）
+      if (audit && audit.status === 'ok' && !targets.has('deps')) {
+        severitySignals.push(...audit.vulnerabilities.map((v) => v.severity));
+      }
+    }
+
+    const overall = coarseWorst(...severitySignals);
     const total = sections.length;
-    const body = `${header}\n\n${sections.join('\n\n')}\n\n边界口径：扫描全程本地执行；云端扫描（若另行使用）不会上传 .env/密钥/证书，凭证类文件默认排除。`;
+    const rollup = `总体风险：${overall.toUpperCase()}（归并 密钥/静态/污点/依赖/SBOM 全部命中项）`;
+    const body = `${header}\n\n${rollup}\n\n${sections.join('\n\n')}\n\n边界口径：扫描全程本地执行；云端扫描（若另行使用）不会上传 .env/密钥/证书，凭证类文件默认排除。`;
     return {
       ok: true,
       content: body,
-      display: { scope, sections: total },
+      display: { scope, sections: total, overall },
     };
   }
 }

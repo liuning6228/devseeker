@@ -137,6 +137,7 @@ import { BrowserController, createBrowserTools } from '../core/tools/browser.js'
 import {
   CodebaseIndex,
   Bm25CodebaseIndex,
+  HybridLexicalController,
   DashScopeEmbedder,
   OpenAICompatibleEmbedder,
   OllamaEmbedder,
@@ -376,6 +377,8 @@ export class DualMindChatPanel {
   /** W14.1 · 私有知识库索引（懒加载；与 codebase 分库） */
   private knowledgeIndex: KnowledgeIndex | undefined;
   private knowledgeIndexPromise: Promise<KnowledgeIndex> | undefined;
+  /** M8-1 · BM25 词法融合分量（懒建；主索引为向量档时启用与 codebase 互补） */
+  private hybridLexical: HybridLexicalController | undefined;
   /** P3 补齐 · GraphIndex 实例（懒加载，与 codebase 共用同一 SQLite 文件） */
   private graphIndex: GraphIndex | undefined;
   private graphIndexPromise: Promise<GraphIndex> | undefined;
@@ -616,6 +619,14 @@ export class DualMindChatPanel {
       },
       size: () => this.knowledgeIndex?.size() ?? 0,
     });
+    // M8-1 · 注册 bm25 词法融合源：主索引为向量档时，独立 BM25 索引与 codebase
+    // 语义路互补（精确标识符/符号名召回 + 语义漂移兜底）；主索引已是 bm25（无向量档）
+    // 时让路（size=0），避免与 codebase 源重复命中、重复计入 RRF。
+    this.hybridLexical = new HybridLexicalController({
+      isVectorPrimary: () => this.isVectorEmbedPrimary(),
+      buildIndex: () => this.buildHybridLexicalIndex(),
+    });
+    this.fusionSearcher.registerSource(this.hybridLexical.asSource());
     this.toolRegistry.register(
       new SearchCodebaseTool({
         getIndex: () => this.codebaseIndex,
@@ -833,6 +844,9 @@ export class DualMindChatPanel {
           // provider/旧 key 做记忆向量化与检索；MemoryStore 写盘即时，重建无数据丢失
           this.memoryManager = undefined;
           this.prefetchEngine = undefined;
+          // M8-1 · 嵌入档切换可能改主档类别（向量↔bm25）：失效词法融合分量，
+          // 下次使用按最新 isVectorPrimary 重新决定启用/让路并按需重建。
+          this.hybridLexical?.invalidate();
           this.pushEmbedConfig();
           if (embedReindexTimer) clearTimeout(embedReindexTimer);
           embedReindexTimer = setTimeout(() => {
@@ -4543,6 +4557,9 @@ export class DualMindChatPanel {
     this.codebaseIndexPromise = undefined;
     // M2 · 索引就绪后异步预热一次检索栈（把 e5-small 冷启动挪离首轮实时请求）
     this.warmupFusionOnce();
+    // M8-1 · 后台预热词法融合分量：非向量主档时 ensure 内部直接让路（不建库），
+    // 向量主档时把 BM25 冷建成本挪离首轮实时检索，使 bm25 源尽快 size>0 参与融合。
+    this.hybridLexical?.warmup();
     return this.codebaseIndex;
   }
 
@@ -4783,6 +4800,7 @@ export class DualMindChatPanel {
     // W13.4-C · BM25 provider 走 lexical 路径，完全绕过 embedder。
     if (provider === 'bm25') {
       if (resolved.fallbackFrom) this.announceEmbedFallback(resolved.fallbackFrom);
+      this._codebaseIndexIsLexical = true;
       return createBm25();
     }
     let embedder: Embedder;
@@ -4796,6 +4814,11 @@ export class DualMindChatPanel {
         'codebaseIndex: embedder 不可用，降级为 BM25 索引',
       );
       this.announceEmbedFallback(provider);
+      // review-fix#1 · 运行期降级同样是词法主档：必须记录实际类型，否则
+      // isVectorEmbedPrimary 仍报 true → 词法分量重复建第二份 BM25（同 storePath 双写 + RRF 同源双票）
+      this._codebaseIndexIsLexical = true;
+      // 双保险：若分量此前已建（配置向量→运行期才降级），立即失效杜绝残留
+      this.hybridLexical?.invalidate();
       return createBm25();
     }
     const idx = await CodebaseIndex.create({
@@ -4811,7 +4834,48 @@ export class DualMindChatPanel {
         }
       },
     });
+    this._codebaseIndexIsLexical = false;
     return idx;
+  }
+
+  /**
+   * review-fix#1（M8-1）· 主索引**实际**是否为词法档（BM25）。
+   * initCodebaseIndex 三条出口都会写此标志：配置 bm25 / embedder 运行期降级 → true；
+   * 向量档建成 → false。未初始化时保守为 false（与配置判据一致，由 ensure() 内实时门控兜底）。
+   */
+  private _codebaseIndexIsLexical = false;
+
+  /**
+   * M8-1 · 主 codebase 索引是否走向量档（单一事实源，与 initCodebaseIndex 实际产出对齐）。
+   * 配置解析为 bm25 **或** 主索引已实际降级为 BM25 → false（词法分量让路，避免重复）。
+   */
+  private isVectorEmbedPrimary(): boolean {
+    if (this._codebaseIndexIsLexical) return false;
+    const config = vscode.workspace.getConfiguration('devSeeker');
+    return resolveEffectiveEmbedProvider(config, {
+      localOnnx: probeLocalOnnx(this.context.extensionPath),
+    }).provider !== 'bm25';
+  }
+
+  /**
+   * M8-1 · 构建融合检索的词法分量（独立 BM25 索引）。
+   * 落盘沿用 `defaultBm25IndexStorePath`：仅当主索引为向量档时被本分量使用，
+   * 与主索引为 bm25 的替代路径互斥（由 isVectorEmbedPrimary 门控），故不冲突。
+   */
+  private buildHybridLexicalIndex(): Promise<CodebaseIndexLike> {
+    const workspaceRoot = getPrimaryRootPath();
+    if (!workspaceRoot) {
+      return Promise.reject(
+        new AgentError({
+          code: ErrorCodes.TOOL_EXEC_PERMISSION_DENIED,
+          message: '未打开工作区，无法创建词法融合索引',
+        }),
+      );
+    }
+    return Bm25CodebaseIndex.create({
+      workspaceRoot,
+      storePath: defaultBm25IndexStorePath(workspaceRoot),
+    });
   }
 
   /**
@@ -5739,6 +5803,16 @@ export class DualMindChatPanel {
     });
     this.disposables.push({ dispose: () => graphWatcher.dispose() });
 
+    // M8-1 · 词法融合分量的增量更新：与 codebase 同款 watcher，getIndex 返回 hybrid façade。
+    // 非向量主档 → façade undefined（跳过）；未建/空库 → size=0 由 flush 空库守卫跳过（不冷建）。
+    const hybridWatcher = new IndexFileWatcher({
+      getIndex: async () => this.hybridLexical?.watcherTarget(),
+      isCodeFile,
+      onError: makeDedupedWatcherErrorHandler('HybridLexicalWatcher'),
+      debounceMs: 2000,
+    });
+    this.disposables.push({ dispose: () => hybridWatcher.dispose() });
+
     // 全工作区文件监听（包含外部改动）
     const fsWatcher = vscode.workspace.createFileSystemWatcher('**/*');
     const toRel = (uri: vscode.Uri): string | undefined => {
@@ -5752,6 +5826,7 @@ export class DualMindChatPanel {
         if (rel) {
           indexWatcher.schedule(rel, 'update');
           graphWatcher.schedule(rel, 'update');
+          hybridWatcher.schedule(rel, 'update');
         }
       }),
       fsWatcher.onDidChange((uri) => {
@@ -5759,6 +5834,7 @@ export class DualMindChatPanel {
         if (rel) {
           indexWatcher.schedule(rel, 'update');
           graphWatcher.schedule(rel, 'update');
+          hybridWatcher.schedule(rel, 'update');
         }
       }),
       fsWatcher.onDidDelete((uri) => {
@@ -5766,6 +5842,7 @@ export class DualMindChatPanel {
         if (rel) {
           indexWatcher.schedule(rel, 'remove');
           graphWatcher.schedule(rel, 'remove');
+          hybridWatcher.schedule(rel, 'remove');
         }
       }),
     );

@@ -24,8 +24,12 @@ import {
   pathMatches,
   normalizePath,
   formatRecallMarkdown,
+  compareRecall,
+  evaluateRecallComparison,
+  formatRecallComparisonMarkdown,
   type RecallQuery,
   type QueryRetrieval,
+  type RecallSummary,
 } from '../../src/core/index/recall-metrics';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -39,6 +43,19 @@ function mjsEvaluate(queries: unknown, retrievals: unknown, k: number) {
     `${JSON.stringify(queries)}, ${JSON.stringify(retrievals)}, ${k}))))`;
   const out = execFileSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
   return JSON.parse(out) as { hitAtK: number; mrr: number; perQuery: Array<{ firstRank: number | null }> };
+}
+
+/** spawn 干净 node 跑 mjs 侧 compareRecallMjs（喂入 TS 产出的两份 summary，交叉核对差值口径） */
+function mjsCompare(baseline: unknown, candidate: unknown) {
+  const code =
+    `import(${JSON.stringify(pathToFileURL(BENCH_RECALL_SCRIPT).href)}).then(m=>` +
+    `process.stdout.write(JSON.stringify(m.compareRecallMjs(` +
+    `${JSON.stringify(baseline)}, ${JSON.stringify(candidate)}))))`;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+  return JSON.parse(out) as {
+    hitAtK: number; mrr: number; improved: number; regressed: number; unchanged: number;
+    newlyHit: string[]; newlyMissed: string[]; perQuery: Array<{ id: string; baseline: number | null; candidate: number | null }>;
+  };
 }
 
 describe('recall-metrics · hit@k / MRR 手算', () => {
@@ -151,5 +168,101 @@ describe('queries.json 夹具契约', () => {
     const md = formatRecallMarkdown('e5-small', evaluateRecall(fixture.queries, [], 10));
     expect(md).toContain('hit@10');
     expect(md).toContain('MRR');
+  });
+});
+
+// ─────────── M8-4 · 基线 vs 候选召回增益对比 ───────────
+
+describe('recall-metrics · M8-4 compareRecall 手算', () => {
+  const queries: RecallQuery[] = [
+    { id: 'a', query: '甲', relevantPaths: ['src/a.ts'] },
+    { id: 'b', query: '乙', relevantPaths: ['src/b.ts'] },
+    { id: 'c', query: '丙', relevantPaths: ['src/c.ts'] },
+    { id: 'd', query: '丁', relevantPaths: ['src/d.ts'] },
+  ];
+  // 基线（纯语义）：a 名次2、b 全 miss、c 名次1、d 名次12（前10不命中）
+  const baselineRet: QueryRetrieval[] = [
+    { id: 'a', rankedPaths: ['no1', 'src/a.ts', 'no2'] },
+    { id: 'b', rankedPaths: ['no1', 'no2', 'no3'] },
+    { id: 'c', rankedPaths: ['src/c.ts', 'x'] },
+    { id: 'd', rankedPaths: [...Array.from({ length: 11 }, (_, i) => `n${i}`), 'src/d.ts'] },
+  ];
+  // 候选（BM25+vector 混合）：四条全部名次1 命中
+  const candidateRet: QueryRetrieval[] = [
+    { id: 'a', rankedPaths: ['src/a.ts'] },
+    { id: 'b', rankedPaths: ['src/b.ts', 'no'] },
+    { id: 'c', rankedPaths: ['src/c.ts'] },
+    { id: 'd', rankedPaths: ['src/d.ts'] },
+  ];
+
+  it('Δhit@k / ΔMRR / 改善退化计数正确', () => {
+    const cmp = evaluateRecallComparison(queries, baselineRet, candidateRet, 10);
+    const { delta } = cmp;
+    expect(cmp.baseline.hitAtK).toBeCloseTo(0.5, 6); // a、c 命中
+    expect(cmp.candidate.hitAtK).toBe(1);
+    expect(delta.hitAtK).toBeCloseTo(0.5, 6);
+    expect(delta.mrr).toBeCloseTo(cmp.candidate.mrr - cmp.baseline.mrr, 6);
+    // 逐查询：a(2→1)↑ b(null→1)↑ c(1→1)= d(12→1)↑ → 改善3 退化0 不变1
+    expect(delta.improved).toBe(3);
+    expect(delta.regressed).toBe(0);
+    expect(delta.unchanged).toBe(1);
+    expect(delta.newlyHit).toEqual(['b', 'd']); // 前 k：miss→hit
+    expect(delta.newlyMissed).toEqual([]);
+    expect(delta.perQuery.find((p) => p.id === 'b')).toEqual({ id: 'b', baseline: null, candidate: 1 });
+  });
+
+  it('候选更差 → 计退化为负 Δ', () => {
+    const worse: QueryRetrieval[] = [
+      { id: 'a', rankedPaths: ['no1', 'no2', 'src/a.ts'] }, // 2→3 退化
+      { id: 'b', rankedPaths: [] },
+      { id: 'c', rankedPaths: ['no', 'src/c.ts'] }, // 1→2 退化
+      { id: 'd', rankedPaths: ['src/d.ts'] }, // 12→1 改善
+    ];
+    const { delta } = evaluateRecallComparison(queries, baselineRet, worse, 10);
+    expect(delta.regressed).toBe(2); // a、c
+    expect(delta.improved).toBe(1); // d
+    expect(delta.newlyHit).toEqual(['d']);
+  });
+
+  it('相同结果 → 全 Δ 为 0、不变', () => {
+    const { delta } = evaluateRecallComparison(queries, baselineRet, baselineRet, 10);
+    expect(delta.hitAtK).toBe(0);
+    expect(delta.mrr).toBe(0);
+    expect(delta.improved).toBe(0);
+    expect(delta.regressed).toBe(0);
+    expect(delta.unchanged).toBe(4);
+  });
+
+  it('compareRecall 直接对两份 summary 计算', () => {
+    const b = evaluateRecall(queries, baselineRet, 10);
+    const c = evaluateRecall(queries, candidateRet, 10);
+    const d = compareRecall(b as RecallSummary, c as RecallSummary);
+    expect(d.n).toBe(4);
+    expect(d.k).toBe(10);
+  });
+
+  it('formatRecallComparisonMarkdown 输出含 Δhit / ΔMRR / 改善', () => {
+    const { delta } = evaluateRecallComparison(queries, baselineRet, candidateRet, 10);
+    const md = formatRecallComparisonMarkdown('vector', 'bm25+vector', delta);
+    expect(md).toContain('Δhit@10');
+    expect(md).toContain('ΔMRR');
+    expect(md).toContain('改善 3');
+    expect(md).toContain('+'); // 正增益带 + 号
+  });
+
+  it('TS 与 mjs compare 口径一致（防漂移）', () => {
+    const b = evaluateRecall(queries, baselineRet, 10);
+    const c = evaluateRecall(queries, candidateRet, 10);
+    const ts = compareRecall(b, c);
+    const mjs = mjsCompare(b, c);
+    expect(mjs.hitAtK).toBe(ts.hitAtK);
+    expect(mjs.mrr).toBe(ts.mrr);
+    expect(mjs.improved).toBe(ts.improved);
+    expect(mjs.regressed).toBe(ts.regressed);
+    expect(mjs.unchanged).toBe(ts.unchanged);
+    expect(mjs.newlyHit).toEqual(ts.newlyHit);
+    expect(mjs.perQuery.map((p) => [p.id, p.baseline, p.candidate])).toEqual(
+      ts.perQuery.map((p) => [p.id, p.baseline, p.candidate]),
+    );
   });
 });

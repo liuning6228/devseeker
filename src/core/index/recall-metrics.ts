@@ -149,3 +149,120 @@ export function formatRecallMarkdown(label: string, summary: RecallSummary): str
   }
   return lines.join('\n');
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// M8-4 · 基线 vs 候选的召回增益对比（度量 BM25+vector 相对纯语义的增益）
+// ─────────────────────────────────────────────────────────────────────────
+
+/** 两份同查询集召回结果的逐查询增益归并。 */
+export interface RecallDelta {
+  /** 截断位次（与两侧一致） */
+  k: number;
+  /** 查询数 */
+  n: number;
+  /** hit@k 差值（candidate - baseline，正=候选更好） */
+  hitAtK: number;
+  /** MRR 差值（candidate - baseline） */
+  mrr: number;
+  /** 首个命中名次改善的查询数（含 miss→hit） */
+  improved: number;
+  /** 排序退化的查询数（含 hit→miss、名次后移） */
+  regressed: number;
+  /** 名次不变的查询数 */
+  unchanged: number;
+  /** 由「前 k 未命中」变「命中」的 id */
+  newlyHit: string[];
+  /** 由「前 k 命中」变「未命中」的 id */
+  newlyMissed: string[];
+  /** 逐查询首个命中名次对比（供深挖） */
+  perQuery: Array<{ id: string; baseline: number | null; candidate: number | null }>;
+}
+
+/** 首个命中名次的优劣：null（全 miss）视为最差（+∞）。返回 true 表示 b 优于 a。 */
+function rankBetter(candidate: number | null, baseline: number | null): boolean {
+  if (candidate === baseline) return false;
+  if (candidate === null) return false; // 候选 miss，不可能优于任何
+  if (baseline === null) return true; // 基线 miss、候选命中 → 改善
+  return candidate < baseline; // 都命中，名次越靠前越好
+}
+
+/**
+ * 对比两份召回结果（须来自同一查询集，按 id 对齐）。
+ * 差值口径：hit@k / MRR 取「candidate - baseline」；逐查询按首个命中名次判改善/退化/不变。
+ */
+export function compareRecall(baseline: RecallSummary, candidate: RecallSummary): RecallDelta {
+  const baseById = new Map(baseline.perQuery.map((p) => [p.id, p] as const));
+  const candById = new Map(candidate.perQuery.map((p) => [p.id, p] as const));
+  const ids = candidate.perQuery.map((p) => p.id); // 以候选集顺序为准（同源查询集）
+
+  let improved = 0;
+  let regressed = 0;
+  let unchanged = 0;
+  const newlyHit: string[] = [];
+  const newlyMissed: string[] = [];
+  const perQuery: RecallDelta['perQuery'] = [];
+
+  for (const id of ids) {
+    const b = baseById.get(id);
+    const c = candById.get(id);
+    const bRank = b?.firstRank ?? null;
+    const cRank = c?.firstRank ?? null;
+    perQuery.push({ id, baseline: bRank, candidate: cRank });
+    if (bRank === cRank) unchanged++;
+    else if (rankBetter(cRank, bRank)) improved++;
+    else regressed++;
+    const bHit = b?.hit ?? 0;
+    const cHit = c?.hit ?? 0;
+    if (bHit === 0 && cHit === 1) newlyHit.push(id);
+    else if (bHit === 1 && cHit === 0) newlyMissed.push(id);
+  }
+
+  return {
+    k: candidate.k,
+    n: ids.length,
+    hitAtK: round4(candidate.hitAtK - baseline.hitAtK),
+    mrr: round4(candidate.mrr - baseline.mrr),
+    improved,
+    regressed,
+    unchanged,
+    newlyHit,
+    newlyMissed,
+    perQuery,
+  };
+}
+
+/** 一步产出「基线 vs 候选」两份打分与增益对比（bench/CI 主入口）。 */
+export function evaluateRecallComparison(
+  queries: readonly RecallQuery[],
+  baselineRetrievals: readonly QueryRetrieval[],
+  candidateRetrievals: readonly QueryRetrieval[],
+  k = 10,
+): { baseline: RecallSummary; candidate: RecallSummary; delta: RecallDelta } {
+  const baseline = evaluateRecall(queries, baselineRetrievals, k);
+  const candidate = evaluateRecall(queries, candidateRetrievals, k);
+  return { baseline, candidate, delta: compareRecall(baseline, candidate) };
+}
+
+function signed(x: number, digits: number): string {
+  const s = x.toFixed(digits);
+  return x > 0 ? `+${s}` : s;
+}
+
+/** 「基线 vs 候选」增益 markdown（写进 docs/BENCH.md，量化混合召回相对纯语义的增益）。 */
+export function formatRecallComparisonMarkdown(
+  baselineLabel: string,
+  candidateLabel: string,
+  delta: RecallDelta,
+): string {
+  const lines = [
+    `### 检索召回增益 · 基线「${baselineLabel}」→ 候选「${candidateLabel}」`,
+    '',
+    `- 查询数：${delta.n}（k=${delta.k}）`,
+    `- **Δhit@${delta.k}**：${signed(delta.hitAtK * 100, 1)}pp`,
+    `- **ΔMRR**：${signed(delta.mrr, 4)}`,
+    `- 逐查询首个命中名次：改善 ${delta.improved} / 退化 ${delta.regressed} / 不变 ${delta.unchanged}`,
+  ];
+  if (delta.newlyHit.length > 0) lines.push('', `新进入前 k（miss→hit，${delta.newlyHit.length}）：${delta.newlyHit.join(', ')}`);
+  if (delta.newlyMissed.length > 0) lines.push('', `跌出前 k（hit→miss，${delta.newlyMissed.length}）：${delta.newlyMissed.join(', ')}`);
+  return lines.join('\n');
+}

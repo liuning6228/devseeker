@@ -39,8 +39,10 @@ export {
   classifyCommand,
   findBlacklistReason,
   findRiskyReason,
+  looksReadOnly,
   BLACKLIST_RULES,
   RISKY_RULES,
+  READ_ONLY_COMMANDS,
   type CommandSafety,
 } from './safety-classifier.js';
 export {
