@@ -3,6 +3,15 @@
 src/**
 out/**/*.map
 
+# esbuild 只产出 out/extension.js 与 out/embedding-worker.js（out/webview 是 vite 产物，保留）。
+# 其余目录是早期 `tsc` 直编下来的陈旧副本（已被 bundle 包含），入包只会带上过期代码和 1MB+ 体积。
+out/core/**
+out/infra/**
+out/providers/**
+out/services/**
+out/shared/**
+out/ui/**
+
 # ─── node_modules 默认排除，再按需保留 ───
 node_modules/**
 
