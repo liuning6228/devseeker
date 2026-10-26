@@ -96,6 +96,16 @@ describe.skipIf(isWin)('GrepCodeTool · 真实子进程集成', () => {
     expect(r.content).toContain('flags.ts');
   });
 
+  it('query 含 shell 元字符 → 按字面量搜索，不被解释（本机 POSIX；Windows 分支见 grep-code-spawn-plan.test.ts）', async () => {
+    const metaFile = join(tmpDir, 'meta.ts');
+    writeFileSync(metaFile, `const s = '${UNIQ}a&b|c>d<e^f';
+`);
+    const tool = new GrepCodeTool();
+    const r = await tool.execute({ query: `${UNIQ}a&b|c>d<e^f` }, ctx());
+    expect(r.ok).toBe(true);
+    expect(r.content).toContain('meta.ts');
+  });
+
   it('query 为空 → 参数错误', async () => {
     const tool = new GrepCodeTool();
     const r = await tool.execute({ query: '   ' }, ctx());

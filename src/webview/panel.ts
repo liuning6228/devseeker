@@ -55,7 +55,8 @@ import {
 import { ModelRouter, shouldKeepVisionPolicy, hasVisionContent } from '../core/router/router.js';
 import { detectReasoningNeed, detectDebugNeed, detectDebugNeedSemantic } from '../core/router/reasoning-probe.js';
 import type { DebugTier } from '../core/router/reasoning-probe.js';
-import { CostTracker } from '../core/cost/tracker.js';
+import { getCostTrackerRef, type CostTrackerRef } from '../core/cost/shared.js';
+import { applyGeneralPref, readGeneralPrefs, pickConfigTarget } from '../ui/general-prefs.js';
 import { UsageJsonlStore } from '../core/cost/usage-store.js';
 import { createOnce } from '../core/util/once.js';
 import {
@@ -314,10 +315,12 @@ export class DualMindChatPanel {
   private readonly disposables: vscode.Disposable[] = [];
   private readonly toolRegistry: ToolRegistry;
   private readonly router: ModelRouter;
-  private readonly costTracker: CostTracker;
+  private readonly costTracker: CostTrackerRef;
   private readonly sessionStore: SqliteSessionStore;
   private readonly usageStore: SqliteUsageStore;
   private sqliteDb: SqliteDatabaseLike;
+  /** initDb() 失败后的降级标记：会话库不可用，历史/成本不落盘（P1-2 可见化） */
+  private storageDegraded = false;
   private readonly terminalManager: VscodeTerminalManager;
   /** M7-2 · 懒建：首个 browser_* 调用才拉起受控浏览器；dispose 时回收 */
   private browserController: BrowserController | undefined;
@@ -803,10 +806,10 @@ export class DualMindChatPanel {
     this.sqliteDb = new InMemoryDb();
     this.sessionStore = new SqliteSessionStore({ db: this.sqliteDb });
     this.usageStore = new SqliteUsageStore({ db: this.sqliteDb, dbPath: '' });
-    this.costTracker = new CostTracker({
-      initialTotalByProvider: [],
-      sink: this.usageStore,
-    });
+    // A′ · 全局门面：initDb() 用 `carryOver()` 替换内部实例（并**继承当前累计**），
+    // 不再强写 readonly 字段。这里刻意**不做** swap：面板开启前补全/Wiki 摘要已经
+    // 记过账（那段没有 sink，DB 里查不回来），一 swap 就全丢了。
+    this.costTracker = getCostTrackerRef();
     // 异步回填今日用量移至 initDb() 中
     this.router = new ModelRouter({
       providers: registry.list(),
@@ -907,9 +910,9 @@ export class DualMindChatPanel {
       (this as any).sessionStore = new SqliteSessionStore({ db: this.sqliteDb });
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (this as any).usageStore = new SqliteUsageStore({ db: this.sqliteDb, dbPath });
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (this as any).costTracker = new CostTracker({
-        initialTotalByProvider: this.sessionStore.loadTotalCost(),
+      // 继承面板开启前的累计：这些记录当时没有 sink，只能靠合并进 initialTotal 保留。
+      const carried = this.costTracker.carryOver({
+        base: this.sessionStore.loadTotalCost(),
         sink: this.usageStore,
       });
 
@@ -923,13 +926,21 @@ export class DualMindChatPanel {
       });
 
       // 异步回填今日用量
-      void this.usageStore.readAll().then((records) => {
-        void this.costTracker.hydrateTodayFrom(records);
+      void this.usageStore.readAll().then(async (records) => {
+        await this.costTracker.hydrateTodayFrom(records);
+        // hydrate 会先把 today 清零再按 DB 记录重算，面板开启前的基准要补回来
+        this.costTracker.addToday(carried.today);
         this.pushCostSummary();
       });
     } catch (err) {
-      // DB 初始化失败不崩溃，保留 InMemoryDb（功能受限但 UI 可用）
+      // DB 初始化失败不崩溃，保留 InMemoryDb（功能受限但 UI 可用）。
+      // 但降级必须**可见**：不提示的话用户只会看到「历史会话没了 / 成本归零」（P1-2）。
+      this.storageDegraded = true;
       log.error({ err: String(err) }, 'SQLite initDb failed, staying with InMemoryDb');
+      vscode.window.setStatusBarMessage(
+        '$(warning) DevSeeker：会话库不可用，本次会话的历史与成本不会保存',
+        10_000,
+      );
     }
   }
 
@@ -1076,6 +1087,24 @@ export class DualMindChatPanel {
     });
   }
 
+  // ─────────── 设置 → 通用 →「能力开关」 ───────────
+  // 逻辑全在 `ui/general-prefs.ts`（panel 已 6800+ 行，不再堆新逻辑）
+
+  private pushGeneralPrefs(): void {
+    const config = vscode.workspace.getConfiguration('devSeeker');
+    this.post({ type: 'general_prefs', payload: readGeneralPrefs(config) });
+  }
+
+  private async handleUpdateGeneralPref(field: unknown, value: unknown): Promise<void> {
+    const config = vscode.workspace.getConfiguration('devSeeker');
+    const res = await applyGeneralPref({ field, value }, config);
+    if (!res.ok) {
+      log.warn({ field: String(field), err: res.error }, 'update_general_pref rejected');
+    }
+    // 不论成败都回推当前真值：webview 的 Switch 只信任这里（不做乐观 UI）
+    this.post({ type: 'general_prefs', payload: res.prefs });
+  }
+
   private pushCostSummary(): void {
     const s = this.costTracker.summary();
     const today = this.costTracker.todayCost();
@@ -1086,6 +1115,13 @@ export class DualMindChatPanel {
       byProvider: s.byProvider.map((x) => ({ ...x })),
     };
     this.post({ type: 'cost_summary', payload });
+    if (this.storageDegraded) {
+      // 一次性警告：本期数字不落盘，避免用户把「归零」当成真实消耗
+      this.post({
+        type: 'cost_persist_warning',
+        message: '会话库不可用：本次会话的成本与历史不会保存',
+      });
+    }
   }
 
   // ─────────── 模型配置读写 ───────────
@@ -1172,10 +1208,8 @@ export class DualMindChatPanel {
    * 表现为「改了设置但读回来还是旧值」。因此若该键已在工作区层配置，就写回同一层。
    */
   private pickConfigTarget(config: vscode.WorkspaceConfiguration, key: string): vscode.ConfigurationTarget {
-    const info = config.inspect(key);
-    if (info?.workspaceFolderValue !== undefined) return vscode.ConfigurationTarget.WorkspaceFolder;
-    if (info?.workspaceValue !== undefined) return vscode.ConfigurationTarget.Workspace;
-    return vscode.ConfigurationTarget.Global;
+    // 规则已抽到 `ui/general-prefs.ts`（设置开关与模型配置共用同一套 scope 判定）
+    return pickConfigTarget(config, key);
   }
 
   /**
@@ -1882,6 +1916,7 @@ export class DualMindChatPanel {
         this.pushModeStatus();
         this.pushLocale(); // M7-7 · 透传语言，webview 端固定文案据此本地化
         this.pushNickname(); // 推送用户自定义昵称
+        this.pushGeneralPrefs(); // 设置 → 通用 →「能力开关」初值
         // W7e4 · 恢复上次持久化的 todo 列表
         this.pushTodoList(this.getTodos());
         // K4 可达性：重放等待中的审批/提问（webview 重载后 pending 状态已丢，卡片消失）
@@ -1919,7 +1954,12 @@ export class DualMindChatPanel {
         break;
 
       case 'open_settings':
+        this.pushGeneralPrefs();
         vscode.commands.executeCommand('workbench.action.openSettings', 'devSeeker');
+        break;
+
+      case 'update_general_pref':
+        void this.handleUpdateGeneralPref(msg.field, msg.value);
         break;
 
       case 'open_model_config':
@@ -1927,6 +1967,7 @@ export class DualMindChatPanel {
         this.pushSearchConfig();
         this.pushEmbedConfig();
         this.pushApprovalPolicyConfig();
+        this.pushGeneralPrefs(); // 进入设置页时一并回推「能力开关」（webview 请求的这个消息）
         break;
 
       case 'update_model_config':
@@ -4709,6 +4750,31 @@ export class DualMindChatPanel {
       void this.ensureGraphBuilt();
     }
     return this.graphIndex;
+  }
+
+  /**
+   * Repo Wiki 专用：等图索引**真正就绪**（含首次全量构建）。
+   *
+   * `getGraphIndex()` 是懒的：首次调用会立即返回一个 `size() === 0` 的实例，
+   * 并在后台 `ensureGraphBuilt()` 里建图。Wiki 是"一次性全量产出"，空图直接生成
+   * 会写出一份空 OVERVIEW（用户看到的是"已生成 0 个模块"），所以这里等后台构建
+   * 结束后再返回；超时也照样返回，由调用方自己按 `size()` 决定提示语。
+   */
+  async awaitGraphIndex(timeoutMs = 60_000): Promise<GraphIndex | undefined> {
+    const idx = await this.getGraphIndex();
+    if (!idx || idx.size() > 0) return idx;
+    const building = this.graphBuildPromise;
+    if (!building) return idx;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, timeoutMs));
+    });
+    try {
+      await Promise.race([building, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return idx;
   }
 
   /**

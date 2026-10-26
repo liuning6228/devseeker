@@ -5,10 +5,11 @@ import { ViewHeader } from '../common/ViewHeader.js';
 import { Separator } from '../ui/separator.js';
 import { ProviderConfigPanel } from './providers/ProviderConfigPanel.js';
 import { AutoApproveBar } from './AutoApproveBar.js';
+import { Switch } from '../ui/switch.js';
 import { Tab } from '../common/Tab.js';
 import { PROVIDER_DEFAULTS } from '../../providers.js';
 import { postToHost } from '../../vscode-api.js';
-import type { ModelConfigPayload, ModelLevelConfigPayload, SearchConfigPayload, EmbedConfigPayload, ApprovalPolicyConfigPayload } from '../../protocol.js';
+import type { ModelConfigPayload, ModelLevelConfigPayload, SearchConfigPayload, EmbedConfigPayload, ApprovalPolicyConfigPayload, GeneralPrefsPayload, GeneralPrefKey } from '../../protocol.js';
 
 type SettingsViewProps = {
   /** 从 extension host 推送的当前模型配置 */
@@ -19,6 +20,11 @@ type SettingsViewProps = {
   embedConfig?: EmbedConfigPayload | null;
   /** 从 extension host 推送的审批策略配置 */
   approvalConfig?: ApprovalPolicyConfigPayload | null;
+  /**
+   * 设置 → 通用 →「能力开关」当前值，**只来自宿主回推**（不做乐观 UI）。
+   * null = 尚未收到推送，此时开关一律置灰显示关，避免把「没读到」画成「已关闭」。
+   */
+  generalPrefs?: GeneralPrefsPayload | null;
   /** 当前助手昵称（从 extension host 推送） */
   nickname?: string;
   onBack?: () => void;
@@ -54,6 +60,34 @@ const ECHO_GUARD_MS = 2000;
 const DEFAULT_NICKNAME = 'DevSeeker';
 const MAX_NICKNAME_LENGTH = 24;
 
+// ─── 能力开关：宿主回推超时兜底（毫秒） ───
+// 正常路径下宿主写盘后立即回推、pending 即刻清空；这是「宿主异常未回推」时的
+// 解禁保险——超时后仍然显示旧真值（不改成用户拨的方向），所以不构成乐观 UI。
+const PREF_PENDING_TIMEOUT_MS = 3000;
+
+/** 「能力开关」区三行：field 与 shared/protocol.ts 的 GeneralPrefKey 一一对应 */
+const GENERAL_PREF_ROWS: ReadonlyArray<{
+  field: GeneralPrefKey;
+  label: string;
+  description: string;
+}> = [
+  {
+    field: 'completions',
+    label: '行内补全',
+    description: '编辑器内以灰色幽灵文本给出补全建议；关闭时不注册补全引擎（零开销）',
+  },
+  {
+    field: 'wikiLlmSummary',
+    label: 'Wiki 模块摘要（LLM）',
+    description: '生成仓库 Wiki 时用模型概括模块职责（仅 Top 10 模块，会产生 token 成本）；关闭时纯结构生成',
+  },
+  {
+    field: 'telemetry',
+    label: '匿名使用统计',
+    description: '发送不含代码内容的匿名使用统计以改进产品',
+  },
+];
+
 /** 单级配置的本地编辑态。apiKey 只存用户新输入的明文，apiKeySet 表示宿主已保存 */
 type LevelState = {
   provider: string;
@@ -83,7 +117,7 @@ type EmbedState = {
 
 const INITIAL_EMBED: EmbedState = { provider: 'local-bert', apiKey: '', baseUrl: '', model: '', dimension: '', batchSize: '', timeoutMs: '' };
 
-export function SettingsView({ config, searchConfig, embedConfig, approvalConfig, nickname, onBack, className }: SettingsViewProps) {
+export function SettingsView({ config, searchConfig, embedConfig, approvalConfig, generalPrefs, nickname, onBack, className }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState('llm');
   // Step 21: 配置搜索
   const [searchQuery, setSearchQuery] = useState('');
@@ -276,6 +310,29 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
 
   /** 当前草稿是否非默认名（决定「恢复默认」按钮是否展示） */
   const nicknameIsCustom = (nicknameDraft.trim() || DEFAULT_NICKNAME) !== DEFAULT_NICKNAME;
+
+  // ─── 能力开关（设置 → 通用）：只信任宿主回推，不做乐观 UI ───
+  // 点击后本地**不改 checked**，只把该行置 pending（disable）并发出 `update_general_pref`；
+  // 宿主无论写盘成功还是失败都会回推 `general_prefs`，收到新值即清空 pending。
+  const [pendingPrefs, setPendingPrefs] = useState<GeneralPrefKey[]>([]);
+  useEffect(() => {
+    setPendingPrefs([]);
+  }, [generalPrefs]);
+  useEffect(() => {
+    if (pendingPrefs.length === 0) return;
+    const timer = window.setTimeout(() => setPendingPrefs([]), PREF_PENDING_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [pendingPrefs]);
+
+  /** 拨动一个开关：只发消息，值由宿主决定并回推 */
+  const toggleGeneralPref = useCallback(
+    (field: GeneralPrefKey) => {
+      if (!generalPrefs || pendingPrefs.includes(field)) return;
+      setPendingPrefs((prev) => [...prev, field]);
+      postToHost({ type: 'update_general_pref', field, value: !generalPrefs[field] });
+    },
+    [generalPrefs, pendingPrefs],
+  );
 
   // ─── 索引配置：本地态 + 宿主回推同步（ECHO_GUARD 防覆盖）+ 按字段防抖持久化 ───
   const [embedState, setEmbedState] = useState<EmbedState>(INITIAL_EMBED);
@@ -892,6 +949,33 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
                   className="w-20 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border"
                 />
               </SettingRow>
+            </Section>
+
+            <Separator />
+
+            {/*
+              能力开关：三个键与 VS Code 设置「DevSeeker · 通用」完全同源，
+              任一处修改另一处下次读 config 即一致（命令与 UI 同源，不做内存镜像）。
+            */}
+            <Section title="能力开关">
+              {GENERAL_PREF_ROWS.map((row, i) => (
+                <React.Fragment key={row.field}>
+                  {i > 0 && <Separator />}
+                  <SettingRow label={row.label} description={row.description}>
+                    <Switch
+                      checked={generalPrefs ? generalPrefs[row.field] : false}
+                      disabled={!generalPrefs || pendingPrefs.includes(row.field)}
+                      aria-label={row.label}
+                      onCheckedChange={() => toggleGeneralPref(row.field)}
+                    />
+                  </SettingRow>
+                </React.Fragment>
+              ))}
+              <p className="text-xs text-vscode-fg/40 py-1">
+                {generalPrefs
+                  ? '与 VS Code 设置 → 扩展 → DevSeeker · 通用 是同一批配置键；开关只显示宿主已落盘的真值。'
+                  : '正在读取配置…'}
+              </p>
             </Section>
           </div>
         )}

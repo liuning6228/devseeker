@@ -88,9 +88,9 @@ jobs:
 
       - name: Run e2e smoke (Ubuntu under xvfb: all 3)
         if: matrix.os == 'ubuntu-latest'
-        run: DISPLAY=:99 npm run test:e2e
+        run: DISPLAY=:99 npm run test:e2e -- --forbid-pending
 
       # Windows 先跑 smoke ①②（activate + provider round），③ checkpoint 依赖 SQLite 原生在 CI 偶发不稳定，仍纳入
       - name: Run e2e smoke (Windows)
         if: matrix.os == 'windows-latest'
-        run: npm run test:e2e
+        run: npm run test:e2e -- --forbid-pending

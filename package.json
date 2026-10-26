@@ -139,9 +139,30 @@
         "command": "devSeeker.showPreview",
         "title": "Show Preview Panel",
         "category": "DevSeeker"
+      },
+      {
+        "command": "devSeeker.completion.toggle",
+        "title": "切换行内补全",
+        "category": "DevSeeker"
+      },
+      {
+        "command": "devSeeker.wiki.generate",
+        "title": "生成仓库 Wiki",
+        "category": "DevSeeker"
+      },
+      {
+        "command": "devSeeker.wiki.open",
+        "title": "打开仓库 Wiki 面板",
+        "category": "DevSeeker"
       }
     ],
     "keybindings": [
+      {
+        "command": "devSeeker.completion.toggle",
+        "key": "ctrl+alt+\\",
+        "mac": "cmd+alt+\\",
+        "when": "editorTextFocus"
+      },
       {
         "command": "devSeeker.inlineEdit",
         "key": "ctrl+shift+i",
@@ -169,7 +190,81 @@
         }
       ]
     },
-    "configuration": {
+    "configuration": [
+      {
+        "id": "general",
+        "title": "DevSeeker · 通用",
+        "order": 0,
+        "properties": {
+          "devSeeker.general.completions": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "启用编辑器行内代码补全（灰色提示，Tab 接受）。也可在 DevSeeker 面板 → 设置 → 通用 →「能力开关」切换，或按 `Ctrl+Alt+\\`。关闭时补全 Provider **完全不注册**，不产生任何请求。v1.3.0 默认关闭。",
+            "scope": "application"
+          },
+          "devSeeker.general.wikiLlmSummary": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "生成 Repo Wiki 时允许对热度 TOP 10 的模块调用一次模型生成「这个模块是干什么的」摘要。默认关闭，只生成纯结构文档（不消耗 token）。也可在 DevSeeker 面板 → 设置 → 通用 →「能力开关」切换。",
+            "scope": "application"
+          }
+        }
+      },
+      {
+        "id": "completion",
+        "title": "DevSeeker · 行内补全",
+        "order": 10,
+        "properties": {
+          "devSeeker.completion.modelLevel": {
+            "type": "integer",
+            "default": 2,
+            "minimum": 1,
+            "maximum": 3,
+            "markdownDescription": "补全使用哪一级 LLM 配置。默认 2（备用档），避免补全抢占主力档配额；该级未配置时自动降级到默认 Provider。"
+          },
+          "devSeeker.completion.maxTokens": {
+            "type": "integer",
+            "default": 128,
+            "minimum": 16,
+            "maximum": 1024,
+            "description": "单次补全的最大输出 tokens。开启多行补全时建议 256。"
+          },
+          "devSeeker.completion.debounceMs": {
+            "type": "integer",
+            "default": 300,
+            "minimum": 0,
+            "maximum": 2000,
+            "description": "自动触发补全的防抖窗口（毫秒）。窗口内的多次请求只保留最后一次，避免一次输入连打多次 API。"
+          },
+          "devSeeker.completion.timeoutMs": {
+            "type": "integer",
+            "default": 1500,
+            "minimum": 200,
+            "maximum": 10000,
+            "description": "单次补全的超时（毫秒）。超时静默丢弃本次结果，不弹窗。"
+          },
+          "devSeeker.completion.multiLine": {
+            "type": "boolean",
+            "default": false,
+            "description": "允许补全返回多行。关闭时只取首个非空行。"
+          },
+          "devSeeker.completion.maxPrefixLines": {
+            "type": "integer",
+            "default": 60,
+            "minimum": 5,
+            "maximum": 400,
+            "description": "送给模型的「光标前」上下文最多包含多少行。"
+          },
+          "devSeeker.completion.maxSuffixLines": {
+            "type": "integer",
+            "default": 20,
+            "minimum": 0,
+            "maximum": 200,
+            "description": "送给模型的「光标后」上下文最多包含多少行。"
+          }
+        }
+      },
+      {
       "title": "DevSeeker",
       "properties": {
         "devSeeker.models.llm.level1.provider": {
@@ -1142,7 +1237,8 @@
           "scope": "application"
         }
       }
-    }
+      }
+    ]
   },
   "scripts": {
     "build": "npm run build:webview && npm run build:ext",
@@ -1169,15 +1265,15 @@
   ],
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
+    "@types/mocha": "^10.0.7",
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
     "@typescript-eslint/eslint-plugin": "^7.0.0",
     "@typescript-eslint/parser": "^7.0.0",
-    "@types/mocha": "^10.0.7",
     "@vscode/test-cli": "^0.0.10",
     "@vscode/test-electron": "^2.4.1",
     "@vscode/vsce": "^2.24.0",
-    "adm-zip": "^0.5.17",
+    "adm-zip": "^0.6.1",
     "esbuild": "^0.28.0",
     "eslint": "^8.57.0",
     "mocha": "^10.7.3",
@@ -1207,5 +1303,9 @@
   "optionalDependencies": {
     "@llamaindex/liteparse": "^2.0.0",
     "onnxruntime-node": "^1.26.0"
+  },
+  "overrides": {
+    "adm-zip": "^0.6.1",
+    "sharp": "^0.35.5"
   }
 }

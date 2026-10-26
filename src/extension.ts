@@ -54,6 +54,10 @@ import { DIFF_VIEW_URI_SCHEME } from './ui/streaming-diff-view.js';
 import { openSqliteDatabase, defaultSqlitePath } from './core/storage/sqlite-db.js';
 import { SqliteCheckpointStore } from './core/storage/sqlite-checkpoint-store.js';
 import { getPrimaryRootPath } from './core/workspace/roots.js';
+import { registerE2eSeams, shouldRegisterE2eSeams } from './test-seams/e2e-seams.js';
+import { registerInlineCompletion } from './ui/inline-completion.js';
+import { registerWikiCommands } from './ui/wiki-commands.js';
+import { initTelemetry, disposeTelemetry, TELEMETRY_CONFIG_KEY } from './infra/telemetry.js';
 
 let statusBarItem: vscode.StatusBarItem | undefined;
 /** 存储 process 全局监听器引用，deactivate 时移除防止泄漏 */
@@ -806,6 +810,46 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     onStateChange: (state, info) => setIndexStatusBar(state, info),
   });
 
+  // e2e test seam：只在 ExtensionMode.Test 宿主里挂载（vscode-test 拉起时成立）。
+  // 用 extensionMode 而不是配置开关——开关用户可随手打开，等于把可编程入口带进生产。
+  if (shouldRegisterE2eSeams(context.extensionMode)) {
+    context.subscriptions.push(registerE2eSeams(context));
+    log.info('e2e seams registered (ExtensionMode.Test)');
+  }
+
+  // 方案 A · 行内补全（默认关）。provider 由 `registerInlineCompletion` 按开关
+  // 注册/注销：关着时**根本不注册**，而不是注册后在回调里 return（那样每次输入仍有调用开销）。
+  context.subscriptions.push(registerInlineCompletion(context));
+  log.info('inline completion wired (provider registered only when enabled)');
+
+  // 「设置 → 通用」的“匿名使用统计”开关：`initTelemetry` 原先全仓零调用，
+  // 导致面板上那个 Switch 写盘后没有任何效果（拨了没反应）。这里接上：
+  // 启动时按真值初始化，变更时重建 reporter（关闭即 NoopReporter）。
+  const telemetryConfig = vscode.workspace.getConfiguration('devSeeker');
+  initTelemetry(
+    telemetryConfig.get<boolean>('telemetry.enabled', false),
+    String(context.extension.packageJSON?.version ?? '0.0.0'),
+  );
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!e.affectsConfiguration(TELEMETRY_CONFIG_KEY)) return;
+      const enabled = vscode.workspace.getConfiguration('devSeeker').get<boolean>('telemetry.enabled', false);
+      initTelemetry(enabled, String(context.extension.packageJSON?.version ?? '0.0.0'));
+    }),
+  );
+
+  // 方案 C · Repo Wiki（`devSeeker.wiki.generate` / `devSeeker.wiki.open`）。
+  // 图索引挂在面板实例上，而面板是懒创建的：没开过面板时 `current` 为 undefined。
+  // 这里先确保面板存在再取图——否则命令拿到空图（已由 `runGenerate` 拦下报错，
+  // 但用户体验是“让我去 reindex”，而实际上只需要把面板开起来）。
+  context.subscriptions.push(
+    registerWikiCommands(context, async () => {
+      if (!DualMindChatPanel.current) await DualMindChatPanel.createOrShow(context);
+      return DualMindChatPanel.current?.awaitGraphIndex();
+    }),
+  );
+  log.info('repo wiki commands registered');
+
   log.info('DevSeeker activated successfully');
 }
 
@@ -825,6 +869,32 @@ export async function deactivate(): Promise<void> {
 
   statusBarItem?.dispose();
   statusBarItem = undefined;
+
+  // 先释放面板再关共享库：面板可能仍在跑一轮任务，直接 close 会让后续写库
+  // 抛 “The database connection is not open”（最后一个会话快照/用量丢失）。
+  try {
+    DualMindChatPanel.current?.dispose();
+  } catch (err) {
+    log.warn({ err: String(err) }, 'panel dispose during deactivate failed');
+  }
+
+  // v1.3.0 · 扩展持有的共享会话库必在此关闭：它在 activate 阶段打开（`:797-802`），
+  // 而唯一的使用者是面板——面板没开过就没人 close，better-sqlite3 的 WAL 会残留
+  // `-wal`/`-shm` 文件。关闭失败不阻断停用流程。
+  try {
+    DualMindChatPanel.sharedSqliteDb?.close();
+  } catch (err) {
+    log.warn({ err: String(err) }, 'sharedSqliteDb close failed');
+  }
+  DualMindChatPanel.sharedSqliteDb = undefined;
+
+  // 遥测句柄（若本会话开启过）也在此释放
+  try {
+    await disposeTelemetry();
+  } catch (err) {
+    log.warn({ err: String(err) }, 'telemetry dispose failed');
+  }
+
   await closeLogger();
 }
 

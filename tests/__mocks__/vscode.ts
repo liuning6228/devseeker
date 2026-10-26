@@ -34,6 +34,13 @@ export const StatusBarAlignment = {
   Right: 2,
 } as const;
 
+/** 配置写入 scope（与真实枚举取值一致） */
+export const ConfigurationTarget = {
+  Global: 1,
+  Workspace: 2,
+  WorkspaceFolder: 3,
+} as const;
+
 export const TreeItemCollapsibleState = {
   None: 0,
   Collapsed: 1,
@@ -119,16 +126,72 @@ export const TextEditorRevealType = {
   AtTop: 3,
 } as const;
 
+/** 配置覆盖表（默认空 = 行为与旧版一致：`get` 一律返回 undefined） */
+let configValues: Record<string, unknown> = {};
+
+/** 单测辅助：设定 `workspace.getConfiguration().get()` 的读值（beforeEach 后可覆盖） */
+export function __setConfiguration(values: Record<string, unknown>): void {
+  configValues = { ...values };
+}
+
+/** 单测辅助：清空配置覆盖表 */
+export function __resetConfiguration(): void {
+  configValues = {};
+}
+
+/** 配置变更监听器（单测可经 __fireConfigurationChange 触发） */
+const configListeners: Array<(e: { affectsConfiguration(s: string): boolean }) => void> = [];
+
 export const workspace = {
-  getConfiguration: () => ({
-    get: <T>(_k: string): T | undefined => undefined,
+  getConfiguration: (_section?: string) => ({
+    // 注意：不认 defaultValue（与旧行为一致），未覆盖的键仍返回 undefined，
+    // 避免改变存量用例对“读不到”的假设。
+    get: <T>(k: string, _dflt?: T): T | undefined =>
+      k in configValues ? (configValues[k] as T) : undefined,
+    inspect: (k: string) => ({ key: k }),
+    update: async (_k: string, _v: unknown, _t?: unknown) => undefined,
   }),
   openTextDocument: async () => ({}),
   workspaceFolders: undefined as Array<{ uri: { fsPath: string } }> | undefined,
+  onDidChangeConfiguration: (cb: (e: { affectsConfiguration(s: string): boolean }) => void) => {
+    configListeners.push(cb);
+    return {
+      dispose: () => {
+        const i = configListeners.indexOf(cb);
+        if (i >= 0) configListeners.splice(i, 1);
+      },
+    };
+  },
 };
 
+/** 单测辅助：触发 onDidChangeConfiguration（affected 为被改动的配置键） */
+export function __fireConfigurationChange(affected: string): void {
+  for (const cb of [...configListeners]) cb({ affectsConfiguration: (s: string) => s === affected });
+}
+
+/** 已注册命令 id（按注册顺序）。供「注册了什么 / 注销是否生效」这类断言使用 */
+const registeredCommands: string[] = [];
+
+/** 单测辅助：读取当前已注册命令 id */
+export function __getRegisteredCommands(): string[] {
+  return [...registeredCommands];
+}
+
+/** 单测辅助：清空命令登记表（beforeEach 调用，避免用例间互相污染） */
+export function __resetRegisteredCommands(): void {
+  registeredCommands.length = 0;
+}
+
 export const commands = {
-  registerCommand: () => ({ dispose: () => undefined }),
+  registerCommand: (id: string, _cb?: unknown) => {
+    registeredCommands.push(id);
+    return {
+      dispose: () => {
+        const i = registeredCommands.indexOf(id);
+        if (i >= 0) registeredCommands.splice(i, 1);
+      },
+    };
+  },
   executeCommand: async () => undefined,
 };
 
@@ -192,4 +255,49 @@ export class EventEmitter<T> {
     this.listeners = [];
   }
 }
+
+// ───────────── 行内补全（方案 A） ─────────────
+
+/** 与真实取值一致：`Invoke = 0`、`Automatic = 1` */
+export const InlineCompletionTriggerKind = {
+  Invoke: 0,
+  Automatic: 1,
+} as const;
+
+export class InlineCompletionItem {
+  constructor(
+    public insertText: unknown,
+    public range?: unknown,
+  ) {}
+}
+
+export class InlineCompletionList {
+  constructor(public items: unknown[]) {}
+}
+
+/** 已注册的行内补全 provider（顺序即注册顺序） */
+const inlineCompletionProviders: Array<{ selector: unknown; provider: unknown }> = [];
+
+/** 单测辅助：读取已注册的补全 provider */
+export function __getInlineCompletionProviders(): Array<{ selector: unknown; provider: unknown }> {
+  return [...inlineCompletionProviders];
+}
+
+/** 单测辅助：清空补全 provider 登记表（beforeEach 调用） */
+export function __resetInlineCompletionProviders(): void {
+  inlineCompletionProviders.length = 0;
+}
+
+export const languages = {
+  registerInlineCompletionItemProvider: (selector: unknown, provider: unknown) => {
+    const entry = { selector, provider };
+    inlineCompletionProviders.push(entry);
+    return {
+      dispose: () => {
+        const i = inlineCompletionProviders.indexOf(entry);
+        if (i >= 0) inlineCompletionProviders.splice(i, 1);
+      },
+    };
+  },
+};
 

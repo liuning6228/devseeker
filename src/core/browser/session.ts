@@ -42,6 +42,11 @@ export function buildBrowserWsEndpoint(port: number, wsPath: string): string {
 export interface LaunchArgs {
   executable: string;
   userDataDir: string;
+  /**
+   * 追加到参数末尾的额外 flag。默认为空——**生产路径一字不变**。
+   * 仅供 e2e seam 在容器内补 `--no-sandbox`（root 下 Chrome 不加会直接退出）。
+   */
+  extraArgs?: string[];
 }
 
 /** 组装 headless 启动参数：--headless=new、port=0（随机可用端口）、独立 user-data-dir */
@@ -54,6 +59,7 @@ export function buildLaunchArgs(args: LaunchArgs): string[] {
     '--no-default-browser-check',
     '--disable-gpu',
     'about:blank',
+    ...(args.extraArgs ?? []),
   ];
 }
 
@@ -76,6 +82,11 @@ export interface BrowserSessionDeps {
   portPollTimeoutMs?: number;
   /** 延时注入 */
   delay?: (ms: number) => Promise<void>;
+  /**
+   * 启动参数追加器（默认 undefined = 不追加）。
+   * 生产路径不注入；只有 e2e seam 在容器内返回 `['--no-sandbox']`。
+   */
+  extraArgs?: () => string[];
 }
 
 const defaultDelay = (ms: number): Promise<void> =>
@@ -281,10 +292,14 @@ export class BrowserSession {
 
     const userDataDir = await makeDir();
     this.userDataDir = userDataDir;
-    const proc = spawn(executable, buildLaunchArgs({ executable, userDataDir }), {
-      detached: process.platform !== 'win32',
-      stdio: 'ignore',
-    });
+    const proc = spawn(
+      executable,
+      buildLaunchArgs({ executable, userDataDir, extraArgs: this.deps.extraArgs?.() }),
+      {
+        detached: process.platform !== 'win32',
+        stdio: 'ignore',
+      },
+    );
     this.proc = proc;
 
     // 轮询 DevToolsActivePort 出现（对齐"端口可连才就绪、不用固定 sleep"教训）

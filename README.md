@@ -120,7 +120,9 @@ DevSeeker 是一款**自主 AI 编码 Agent**，不满足于"自动补全"——
 #### 更多能力
 
 - **Hooks 引擎**：pre_tool / post_tool / pre_commit / post_turn / post_error 五事件
-- **成本追踪**：LLM / Embedding / 搜索 统一计费
+- **行内补全**：编辑器内 ghost text（默认**关闭**，面板「设置 → 通用」或 `devSeeker.general.completions` 开启；关闭时 provider 根本不注册，零开销）
+- **Repo Wiki**：由代码图生成模块级 Wiki（`.devseeker/knowledge/wiki/`），不调模型也能出页面，且**自动进入 `search_knowledge` 检索范围**
+- **成本追踪**：LLM / Embedding / 搜索 / 补全 / Wiki 统一计费
 - **会话持久化**：关窗重开完整恢复，支持 Markdown / JSON 导出
 - **Inline Edit**：选中代码 `Ctrl+Shift+I`，零对话直接改写
 - **Prompt Cache**：四层稳定区排序，token 命中率 ≥ 60%
@@ -218,6 +220,9 @@ code --install-extension devseeker-0.1.0-win32-x64.vsix
 | `DevSeeker: Show Cost Panel` | 查看今日用量 |
 | `DevSeeker: Show Rules Panel` | 查看当前生效的 Rules |
 | `DevSeeker: Show Hooks Panel` | 查看 Hooks 状态 |
+| `DevSeeker: 生成仓库 Wiki` | 由代码图生成/增量更新模块 Wiki |
+| `DevSeeker: 打开仓库 Wiki 面板` | 查看 Wiki 摘要与产物目录 |
+| `DevSeeker: 切换行内补全` | 与设置页开关写同一个键 |
 
 ### 快捷键
 
@@ -262,6 +267,8 @@ DevSeeker is an **autonomous AI coding agent** for VSCode. It understands your e
 - **Checkpoints & Revert**: Auto snapshot before every write, 3-level rollback
 - **Rules System**: Markdown-defined behavioral rules with glob matching
 - **Skills System**: Reusable workflow commands (`/commit`, `/review`, etc.)
+- **Inline Completions**: Editor ghost text (**off by default**; enable via Settings → General or `devSeeker.general.completions` — when off, the provider is not registered at all)
+- **Repo Wiki**: Module-level wiki generated from the code graph into `.devseeker/knowledge/wiki/`; searchable by `search_knowledge` with zero extra wiring
 - **Prompt Cache**: 4-layer stable zone ordering, ≥60% cache hit rate
 
 ### Quick Start

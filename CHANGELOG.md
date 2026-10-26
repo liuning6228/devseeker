@@ -5,6 +5,96 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+三项补强（B8 / B9 / B10）+ 四项前置。依据 `docs/plans/three-gaps-plan.md`；路线原则不变：**一律带开关、默认值 = 现状行为、无证据不宣称变强**。版本号待发布时按计划 §5-6 定为 1.3.0（B8+B9）与 1.4.0（B10）。
+
+### Added
+
+- **B9 · 行内补全（ghost text）**（`src/ui/inline-completion.ts`、`src/ui/general-prefs.ts`、`src/extension.ts`、`webview-ui/src/components/settings/SettingsView.tsx`）：
+  首次注册 `InlineCompletionItemProvider`（此前 `grep` 全仓 0 命中）。**默认关闭**：`devSeeker.general.completions=false` 时
+  **provider 根本不注册**（零开销，而不是在回调里 `return` 空数组）。provider 走 `level2` 档并在未配置时显式降级到默认 provider
+  （`readRawLevelSettings` 不 trim，必须自己 `.trim()`；`llm:L2` 未配置时该 id 不注册，只能用 `getDefaultProvider('llm')`），
+  凭据不可用时静默停用。计费新增 `UsageOperation='completion'`，且**只在请求成功聚合出文本后**才 `record`——缓存命中直接返回、取消/超时返回 `undefined`，两者都不计费。
+- **B9 · 「设置 → 通用」开关框架**（`package.json`、`webview-ui/src/protocol.ts`、`src/ui/general-prefs.ts`、`SettingsView.tsx`）：
+  `contributes.configuration` 由**单对象改为数组**，新增 `id: general` / `title: "DevSeeker · 通用"` / `order: 0` 分组
+  （机制依据：`configurationExtensionPoint.ts:495-497` 支持数组，`settingsTree.ts:508-514` 每个元素生成一个分组）。
+  面板与 VS Code 设置**写同一个键**；`applyGeneralPref` 走 `pickConfigTarget()` 决定 Global/Workspace（直写 Global 会被 workspace 值遮蔽，
+  即“拨了没反应”），且**不做乐观 UI**：Switch 的 `checked` 只来自宿主回推。
+- **B10 · Repo Wiki**（`src/core/wiki/{types,build,render,store,summarize,generate}.ts`、`src/webview/panels/wiki-panel.ts`、`src/ui/wiki-commands.ts`）：
+  由代码图生成模块级 Wiki，落 `<ws>/.devseeker/knowledge/wiki/`。该路径是刻意的：`defaultKnowledgeRoot()` 是单一固定路径、
+  `KnowledgeIndex` 只扫其下 `**/*.md`，因此产物**零代码改动**即进入 `search_knowledge`；`manifest.json` 非 `.md`，不会被当成文档收录。
+  build / render 是纯函数（依赖注入 graph、now、root），**时间戳只进 manifest**——三个 `.md` 是模型的纯函数，字节级可复现，否则增量恒失败。
+  增量按**渲染后内容 sha1** 比对（见下方「与方案的偏离」）；陈旧模块页会被删除，避免检索命中过期内容。
+  `WikiModel.topSymbols` 是相对方案接口的**新增字段**：`SYMBOLS.md` 需要全局 TOP 200，而单模块 `maxSymbolsPerModule=20`
+  截断后拿不到。命令：`devSeeker.wiki.generate` / `devSeeker.wiki.open`。
+- **B10 · 可选 LLM 模块摘要**（`src/core/wiki/summarize.ts`）：`devSeeker.general.wikiLlmSummary` 默认 **false**（纯结构生成）；
+  开启时只对 TOP 10 模块各调一次，`maxTokens:300`、`temperature:0`，并**显式** `thinking:'off'` + `reasoningEffort:'low'`
+  （否则 reasoner 档会把预算烧在思考上）；单模块失败静默跳过，不影响整份 Wiki 产出。摘要改变页面内容，因此**必须带摘要重建模型**，
+  否则写盘内容与 hash 不一致、`written===0` 的增量语义被破坏。
+- **B8 · 真机 E2E 回归链**（`src/test-seams/e2e-seams.ts`、`test/e2e/*.test.js`、`.github/workflows/ci.yml`）：
+  新增 5 条 seam 命令（`echoRound` / `checkpointRound` / `browserRound` / `completionProbe` / `wikiGenerate`），
+  **仅 `ExtensionMode.Test` 挂载**——`plan §7` 明确禁止在生产路径加测试分支。原先 `this.skip()` 的两条 smoke 改为**真跑**，
+  并补 `browser-cdp` 真机用例；CI 两侧（ubuntu+xvfb / windows）加 `--forbid-pending`，**skip 从此等于失败**。
+
+### Changed
+
+- **`CostTrackerRef` 稳定 façade**（`src/core/cost/shared.ts`）：`CostTracker` 无单例，且 `panel.ts` 原先用
+  `(this as any).costTracker = new CostTracker(...)` 强写 `readonly` 字段做“异步替换”——initDb 完成后换实例，早先的引用全部指向旧对象。
+  改为 `getCostTrackerRef()`：记账方（面板、补全、Wiki）持 façade，`initDb` 只 `swap()` 内部目标。
+- **`deactivate` 关闭共享 SQLite**：此前进程退出不主动 `close()`，WAL 文件可能残留（测试与 CI 上是 flaky 温床）。
+- **`initDb` 失败可见化**：此前初始化异常被吞成“功能静默不可用”，现在写日志并上抛到面板可见的错误。
+- **`buildLaunchArgs` / `extraArgs` 注入点**：CDP 真机用例需要附加参数，但**默认参数集不变**（关沙箱不进生产路径）。
+- **`getHotSymbols` 之外新增 `GraphIndex.listFiles()`**：图里只有 `graph_symbols` / `graph_calls` / `graph_imports` 三张表，
+  没有文件表，Wiki 需要文件清单只能 `SELECT DISTINCT file_path ... ORDER BY file_path ASC`。
+
+### Fixed
+
+- **本轮全栈 code review 收口（1 P0 / 5 P1 / 10 P2）**：
+  - **P0 空图生成会把已有 Wiki 删空**：图索引挂在面板实例上，面板没开过时 `getGraph()` 返回 `undefined` → `EMPTY_GRAPH` → 空模型 →
+    `writeWiki` 把“新模型里没有的模块”当作已消失，删光模块页并把 OVERVIEW / SYMBOLS 覆盖成“暂无数据”。
+    三层修复：命令层空图直接报错；`writeWiki` 在“空模型 + 已有产物”时整体跳过落盘（连 OVERVIEW 也不动）；
+    `devSeeker.wiki.*` 取图前先 `createOrShow` 把面板建起来。
+  - **P1 manifest 可被投毒做越界删除**：`manifest.json` 落在工作区内、可被仓库携带，删除时直接 `join(modulesDir, entry.file)`，
+    一条 `"../../x.md"` 就能删到 wiki 目录之外。改为读 manifest 时按白名单（`^[A-Za-z0-9_-]+\.md$` + 40 位 sha1）过滤非法条目。
+  - **P1 磁盘与 manifest 不一致时页面永不重建**：仅比哈希就跳过，用户手删 / git clean / 写盘失败后该页永久缺失，而界面显示“没有变化”
+    → 写入前 `stat` 确认目标还在。
+  - **P1 补全缓存跨文件串味**：缓存 key 用上文**长度**且不含路径，同构代码块（复制粘贴的 `it(...)`、模板化 `index.ts`）互相命中，
+    把别的文件的补全插到当前光标处 → key 改为上文内容 sha1 + 文件路径 + 语言。
+  - **P1 超时后迟到结果仍返回并计费**：`setTimeout(abort)` 后没有复查 `ac.signal.aborted`，provider 忽略 signal 跑完就照常交付 → 末尾补检查。
+  - **P1 面板开启前的记账被丢弃**：无 sink 时补全 / Wiki 的累计只在内存，`initDb` 的 `swap()` 换实例即丢失
+    → `carryOver()` 把内存累计合并进 `initialTotalByProvider`，并在 `hydrateTodayFrom`（会清零 today）之后 `addToday` 补回；
+    **只在首次接持久层时合并**，否则重开面板会与 DB 基准双计。
+  - **P2**：checkpoint seam 不 `close()` SQLite（Windows 留脏目录）；`listFiles()` 命中 5000 上限时未标 `truncated`；
+    LLM 摘要原样插入 Markdown（围栏 / 行首 `##` 会拆掉页面结构，并随 `search_knowledge` 回流）；摘要超时后仍写入半截文本；
+    `sessionDisabled` 无恢复路径（改为 10 分钟冷却，到期自动复活）；`initTelemetry` 全仓零调用（设置里第三个开关是死的）；
+    `deactivate` 未先释放面板；模块改名后同名旧页残留（孤儿页）；`cost_persist_warning` 前端无消费者；
+    slug 冲突（`src/a-b` 与 `src/a/b`）时 OVERVIEW 链接指向错误文件（抽出 `assignModuleFiles` 让落盘与链接同源）。
+- **`findRelatedModules` 前缀误匹配**（`src/core/index/graph-index.ts`）：SQL 原为 `LIKE '<dir>%'` 且不补尾随 `/`，
+  于是 `src/core` 会匹配到 `src/core-utils/...`；生产调用点传的是不带斜杠的 `dirOf(...)`，而测试传的是带斜杠路径，
+  **测试恒过、生产串前缀**。改为规范化后 `${prefix}%`，根目录（空前缀）保持原语义，并补用例锁住。
+  Wiki 的模块依赖上卷直接复用了这个修复。
+- **`contributes.configuration` 变数组后的假红**：`tests/core/model-tiers.test.ts` 的“单一事实源防漂移”用例仍按单对象读
+  `.properties`，改分组即 `undefined`。测试改为兼容数组/对象两种形态（合并各分组 `properties`）。
+
+### 实测（本仓库，非声明）
+
+`npm run test:e2e` **14 passing / 0 pending**；`npx vitest run` **251 files / 3529 passed / 2 skipped**；
+`type-check` 通过、`lint` 0 error。Repo Wiki 在本仓库跑（372 个 `.ts`、建图 2062ms / 3331 符号）：
+首轮 **9 模块 / 73 文件 / 200 符号 / 23ms**，二轮 **written=0 / skipped=9 / 17ms**；
+`search_knowledge("浏览器会话")` 命中 `wiki/modules/src.md`(2.59) 与 `wiki/OVERVIEW.md`(2.19)。
+
+### 与方案的偏离（四处，都是有意的，详细表见计划 §4.1）
+
+1. **增量口径**：方案写 `sha1(文件清单 + mtime + size + graph.size())`，实现改为**渲染后内容的 sha1**。语义更强（内容没变就不写）、
+   不需要 `stat`、Windows 上也不受 mtime 精度影响；两条验收（首次写出、二次 written=0）同样成立。代码注释已注明。
+2. **`WikiModel.topSymbols`**：方案接口没有这个字段，是实施时补的（理由见上）。
+3. **CI 不新加 webview 测试步骤**：方案原要求 `npm --prefix webview-ui test`，但 webview-ui 自带的 vitest 缺 `obug`、
+   启动即 `ERR_MODULE_NOT_FOUND`；改为把它的用例纳入根 `vitest.config.ts` 的 `include`（组件用例用文件头切 jsdom）
+   —— CI 现有的 `npm test` 就自动跑到，比新增一步更简单。
+4. **`panel.ts` 不是“仅限 3 行”**：实际约 25 行（两个私有转发方法 + 3 处回推 + 1 个 `case`）。
+   逻辑主体仍在 `ui/general-prefs.ts`，panel 只做消息路由——否则“不做乐观 UI”与“写后回推真值”无法成立。
+
 ## [1.2.0] - 2026-10-26
 
 M9/M10 能力批次：真实浏览器的“看得见 + 点得准 + 有证据”闭环（B0～B3），及批次后复查优化与全栈评审收口。

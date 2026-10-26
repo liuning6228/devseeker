@@ -400,7 +400,14 @@ export type WebviewInboundMessage =
   /** 首启向导：请求当前首启状态（判定源统一在 extension 侧 globalState，非 localStorage） */
   | { type: 'get_first_run_status' }
   /** 首启向导完成/跳过：持久化完成标记 + 昵称（空串回退默认名），不再弹向导 */
-  | { type: 'complete_onboarding'; nickname: string };
+  | { type: 'complete_onboarding'; nickname: string }
+  /**
+   * 设置 → 通用 →「能力开关」：拨动一个开关。
+   *
+   * `field` 只允许 `completions` / `wikiLlmSummary` / `telemetry`；非法值一律拒绝。
+   * 宿主写盘后必回推 `general_prefs`（不做乐观 UI：Switch 的 checked 只信任回推值）。
+   */
+  | { type: 'update_general_pref'; field: GeneralPrefKey; value: boolean };
 
 // ─────────── Todo（W7e4 ·   todo_write 对齐） ───────────
 
@@ -456,6 +463,23 @@ export interface ModelConfigPayload {
   activeProviderId?: string;
   activeProviderOk?: boolean;
 }
+
+/**
+ * 「设置 → 通用 → 能力开关」的开关集合。
+ *
+ * 放在 shared 而非 `ui/`：宿主与 webview 都必须能看到同一份字段名，
+ * 否则 webview 发 `completions`、宿主读 `completion` 这种拼写漂移只能靠运行时才发现。
+ */
+export interface GeneralPrefsPayload {
+  /** 行内代码补全总开关（`devSeeker.general.completions`） */
+  completions: boolean;
+  /** Repo Wiki 是否允许调模型生成模块摘要（`devSeeker.general.wikiLlmSummary`） */
+  wikiLlmSummary: boolean;
+  /** 匿名使用统计（`devSeeker.telemetry.enabled`，存量键不改名） */
+  telemetry: boolean;
+}
+
+export type GeneralPrefKey = keyof GeneralPrefsPayload;
 
 /** 联网搜索配置推送 payload */
 export interface SearchConfigPayload {
@@ -719,6 +743,8 @@ export type WebviewOutboundMessage =
   | { type: 'provider_status'; payload: ProviderStatusPayload }
   | { type: 'history'; messages: HistoryMessage[]; sessionId?: string }
   | { type: 'cost_summary'; payload: CostSummaryPayload }
+  /** 会话库降级警告（initDb 失败 → 成本/历史不落盘，UI 顶部一次性提示） */
+  | { type: 'cost_persist_warning'; message: string }
   | { type: 'session_list'; sessions: SessionSummary[]; currentSessionId?: string }
   | { type: 'reindex_progress'; payload: IndexProgressPayload }
   | { type: 'index_status'; payload: IndexStatusPayload }
@@ -824,4 +850,6 @@ export type WebviewOutboundMessage =
   /** 昵称推送（Extension → Webview，首次设置后推送用户自定义昵称） */
   | { type: 'nickname'; nickname: string }
   /** 首启状态推送（Extension → Webview，回应 get_first_run_status） */
-  | { type: 'first_run_status'; isFirstRun: boolean };
+  | { type: 'first_run_status'; isFirstRun: boolean }
+  /** 设置 → 通用 →「能力开关」当前值（ready / 进入设置 / 写盘确认三处回推） */
+  | { type: 'general_prefs'; payload: GeneralPrefsPayload };

@@ -15,7 +15,7 @@
 
 import type { ProviderId } from '../../providers/types.js';
 
-export type UsageOperation = 'chat' | 'embed' | 'search' | 'fetch';
+export type UsageOperation = 'chat' | 'embed' | 'search' | 'fetch' | 'completion' | 'wiki';
 
 export interface IUsageRecord {
   /** Unix ms */

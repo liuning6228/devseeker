@@ -6,6 +6,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { CostTracker, formatCost } from '../../src/core/cost/tracker.js';
+import { CostTrackerRef, mergeCostTotals } from '../../src/core/cost/shared.js';
 import type { Pricing } from '../../src/providers/types.js';
 
 const DEEPSEEK_PRICING: Pricing = {
@@ -262,4 +263,48 @@ describe('CostTracker · W7b3 today + sink', () => {
     expect(sink.records[0]!.operation).toBe('search');
   });
 });
+
+describe('CostTrackerRef · carryOver', () => {
+  it('首次接持久层：合并内存累计与 DB 基准，并返回今日基准', () => {
+    const ref = new CostTrackerRef();
+    // 面板开启前的补全/Wiki 记账：只有内存，没写 sink
+    ref.record('deepseek-v4', { promptTokens: 1_000_000, completionTokens: 0 }, DEEPSEEK_PRICING);
+
+    const carried = ref.carryOver({ base: [] });
+    expect(carried.today.CNY).toBeCloseTo(2, 6);
+    expect(ref.summary().total.CNY).toBeCloseTo(2, 6);
+  });
+
+  it('重开面板（第二次 carryOver）：不重复叠加已落盘的累计', () => {
+    const ref = new CostTrackerRef();
+    ref.record('deepseek-v4', { promptTokens: 1_000_000, completionTokens: 0 }, DEEPSEEK_PRICING);
+    ref.carryOver({ base: [] });
+    // 此后每笔都会写 sink，DB 快照已包含前面的累计
+    const base = ref.serializeTotal();
+
+    const second = ref.carryOver({ base });
+    expect(second.today).toEqual({ CNY: 0, USD: 0 });
+    expect(ref.summary().total.CNY).toBeCloseTo(2, 6);
+  });
+});
+
+describe('mergeCostTotals', () => {
+  it('同 provider + 币种合并，跨币种不混', () => {
+    const merged = mergeCostTotals(
+      [{ providerId: 'p1', currency: 'CNY', promptTokens: 10, completionTokens: 1, cachedTokens: 0, cost: 0.5, calls: 1 }],
+      [
+        { providerId: 'p1', currency: 'CNY', promptTokens: 20, completionTokens: 2, cachedTokens: 1, cost: 0.25, calls: 1 },
+        { providerId: 'p1', currency: 'USD', promptTokens: 5, completionTokens: 0, cachedTokens: 0, cost: 0.1, calls: 1 },
+      ],
+    );
+
+    expect(merged).toHaveLength(2);
+    const cny = merged.find((m) => m.currency === 'CNY')!;
+    expect(cny.promptTokens).toBe(30);
+    expect(cny.cost).toBeCloseTo(0.75, 6);
+    expect(cny.calls).toBe(2);
+    expect(merged.find((m) => m.currency === 'USD')!.cost).toBeCloseTo(0.1, 6);
+  });
+});
+
 

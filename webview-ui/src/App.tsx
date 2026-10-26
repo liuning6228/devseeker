@@ -18,6 +18,7 @@ import type {
   SearchConfigPayload,
   EmbedConfigPayload,
   ApprovalPolicyConfigPayload,
+  GeneralPrefsPayload,
 } from './protocol';
 import { MessageList } from './components/MessageList';
 import { Composer } from './components/Composer';
@@ -147,6 +148,13 @@ function AppWithNav(): JSX.Element {
   const [settingsEmbedConfig, setSettingsEmbedConfig] = useState<EmbedConfigPayload | null>(null);
   // SettingsView 需要的审批策略配置
   const [settingsApprovalConfig, setSettingsApprovalConfig] = useState<ApprovalPolicyConfigPayload | null>(null);
+  /**
+   * 设置 → 通用 →「能力开关」当前值。
+   *
+   * 只从宿主回推写入（不做乐观 UI）：用户拨动后本地不改，等宿主写盘并回推
+   * `general_prefs` 才变——写入失败时开关不会先变再弹回去。
+   */
+  const [generalPrefs, setGeneralPrefs] = useState<GeneralPrefsPayload | null>(null);
   // ask_user_question 弹窗状态（提升到 AppWithNav 层级，确保所有视图下都能弹窗）
   const [askQuestion, setAskQuestion] = useState<AskQuestionPayload | null>(null);
   // approval_request 审批弹窗状态（非聊天视图时展示独立覆盖层；支持多个并发）
@@ -167,6 +175,9 @@ function AppWithNav(): JSX.Element {
       }
       if (msg?.type === 'approval_policy_config') {
         setSettingsApprovalConfig(msg.payload as ApprovalPolicyConfigPayload);
+      }
+      if (msg?.type === 'general_prefs') {
+        setGeneralPrefs(msg.payload as GeneralPrefsPayload);
       }
       if (msg?.type === 'ask_question') {
         setAskQuestion(msg.payload as AskQuestionPayload);
@@ -286,7 +297,7 @@ function AppWithNav(): JSX.Element {
             <AppInner onNavigate={handleNavigate} currentView={currentView} />
           </div>
           {currentView === 'settings' && (
-            <SettingsView config={settingsModelConfig} searchConfig={settingsSearchConfig} embedConfig={settingsEmbedConfig} approvalConfig={settingsApprovalConfig} nickname={state.nickname} onBack={() => handleNavigate('chat')} />
+            <SettingsView config={settingsModelConfig} searchConfig={settingsSearchConfig} embedConfig={settingsEmbedConfig} approvalConfig={settingsApprovalConfig} generalPrefs={generalPrefs} nickname={state.nickname} onBack={() => handleNavigate('chat')} />
           )}
           {currentView === 'history' && (
             <HistoryView
@@ -353,6 +364,10 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [modelConfig, setModelConfig] = useState<ModelConfigPayload | null>(null);
   // Step 6: 模式切换通知 banner
   const [modeSwitchBanner, setModeSwitchBanner] = useState<{ from: string; to: string; reason: string; suggestion?: string } | null>(null);
+  // 会话库不可用 → 成本不落盘。扩展端在 storageDegraded 时随每次 cost_summary 下发，
+  // 这里只认第一次（用 ref 锁住），关闭后不再出现。
+  const [costPersistWarning, setCostPersistWarning] = useState<string | null>(null);
+  const costPersistWarnedRef = useRef(false);
   // M7-7 · locale 变更后 bump，触发依赖 t() 的组件重渲染
   const [, bumpLocale] = useState(0);
   const modeSwitchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -451,6 +466,13 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             type: 'COST_SUMMARY',
             payload: msg.payload as CostSummaryPayload,
           });
+          break;
+        case 'cost_persist_warning':
+          // 扩展端每次推送成本摘要都会重发这条；只展示一次，避免变成常驻噪音
+          if (!costPersistWarnedRef.current) {
+            costPersistWarnedRef.current = true;
+            setCostPersistWarning(msg.message);
+          }
           break;
         case 'session_list':
           dispatch({
@@ -1090,6 +1112,14 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             已切换到 <strong>{modeSwitchBanner.to}</strong> 模式 · {modeSwitchBanner.reason}
           </span>
           <button className="mode-switch-banner__close" onClick={() => setModeSwitchBanner(null)}>✕</button>
+        </div>
+      )}
+      {/* 会话库不可用 → 成本不落盘。复用 banner 样式，避免为一次性提示新增 CSS */}
+      {costPersistWarning && (
+        <div className="mode-switch-banner" role="alert">
+          <span className="mode-switch-banner__icon">⚠</span>
+          <span className="mode-switch-banner__text">{costPersistWarning}</span>
+          <button className="mode-switch-banner__close" onClick={() => setCostPersistWarning(null)}>✕</button>
         </div>
       )}
       {indexBar}

@@ -189,6 +189,18 @@ export class CostTracker {
   }
 
   /**
+   * 叠加今日基准。
+   *
+   * 用途：面板开启前的补全/Wiki 记账没有 sink，`hydrateTodayFrom()` 又会先把 today
+   * 清零再按持久化记录重算——那段累计只能靠这里补回来（否则“面板一开，今日成本回退”）。
+   */
+  addToday(delta: { CNY: number; USD: number }): void {
+    const round = (n: number): number => Math.round(n * 1_000_000) / 1_000_000;
+    this.today.CNY = round(this.today.CNY + delta.CNY);
+    this.today.USD = round(this.today.USD + delta.USD);
+  }
+
+  /**
    * 从持久化 sink 回填今日成本（进程启动时调一次）。
    * 仅 CNY/USD 两币种累加；忽略非当日记录。
    */

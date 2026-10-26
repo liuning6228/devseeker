@@ -261,6 +261,37 @@ describe('GraphIndex findRelatedModules', () => {
     expect(related.downstream).toContain('src/core/storage/sqlite-db.ts');
     expect(related.upstream).toHaveLength(0);
   });
+
+  it('不带尾随斜杠也正确（生产调用方 dirOf() 的真实形态）', () => {
+    skipIfInMemory();
+    graph.updateFile(makeResult({
+      filePath: 'src/core/memory/store.ts',
+      symbols: [{ name: 'init', kind: 'function', startLine: 1, endLine: 5, calls: [] }],
+      imports: [{ targetFile: 'src/core/storage/sqlite-db.ts', symbols: ['openDb'] }],
+    }));
+
+    expect(graph.findRelatedModules('src/core/memory').downstream).toContain(
+      'src/core/storage/sqlite-db.ts',
+    );
+  });
+
+  it('前缀不得误匹配：src/a 不能吃到 src/ab 的依赖', () => {
+    skipIfInMemory();
+    graph.updateFile(makeResult({
+      filePath: 'src/a/x.ts',
+      symbols: [{ name: 'ax', kind: 'function', startLine: 1, endLine: 3, calls: [] }],
+      imports: [{ targetFile: 'src/target-from-a.ts', symbols: ['x'] }],
+    }));
+    graph.updateFile(makeResult({
+      filePath: 'src/ab/y.ts',
+      symbols: [{ name: 'aby', kind: 'function', startLine: 1, endLine: 3, calls: [] }],
+      imports: [{ targetFile: 'src/target-from-ab.ts', symbols: ['y'] }],
+    }));
+
+    const related = graph.findRelatedModules('src/a');
+    expect(related.downstream).toContain('src/target-from-a.ts');
+    expect(related.downstream).not.toContain('src/target-from-ab.ts');
+  });
 });
 
 // ─────────── 调用链 ───────────

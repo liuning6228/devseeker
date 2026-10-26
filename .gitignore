@@ -20,6 +20,8 @@ tmp/
 .tmp-vitest/
 .tmp-*
 coverage/
+# @vscode/test-electron 下载的 VS Code 运行时（数百 MB，切勿提交）
+.vscode-test/
 test-onnx.js
 test-transformers.js
 

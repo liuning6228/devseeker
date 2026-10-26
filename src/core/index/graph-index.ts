@@ -609,20 +609,48 @@ export class GraphIndex {
 
   /** 查询某模块的上下游依赖 */
   findRelatedModules(dirPath: string): { upstream: string[]; downstream: string[] } {
+    // 前缀必须带尾随 `/`：生产调用方传的是 `dirOf(...)`（不带斜杠，hit-expansion.ts:118-122），
+    // 裸 `LIKE 'src/core/index%'` 会把 `src/core/index-any/` 一并吞掉。
+    // 根目录（'' / '/'）保持空前缀，否则会把所有文件排除在外。
+    const normalized = dirPath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const prefix = normalized === '' ? '' : `${normalized}/`;
+
     // downstream：该目录下的文件 import 了哪些外部文件
     const downRows = this.db.prepare(
       `SELECT DISTINCT target_file FROM graph_imports WHERE source_file LIKE ?`,
-    ).all(`${dirPath}%`) as Array<{ target_file: string }>;
+    ).all(`${prefix}%`) as Array<{ target_file: string }>;
 
     // upstream：哪些外部文件 import 了该目录下的文件
     const upRows = this.db.prepare(
       `SELECT DISTINCT source_file FROM graph_imports WHERE target_file LIKE ?`,
-    ).all(`${dirPath}%`) as Array<{ source_file: string }>;
+    ).all(`${prefix}%`) as Array<{ source_file: string }>;
 
     return {
       upstream: upRows.map(r => r.source_file),
       downstream: downRows.map(r => r.target_file),
     };
+  }
+
+  /**
+   * 列出图中出现过的文件（相对路径，升序）。
+   *
+   * 用途：Repo Wiki 需要"文件 → 模块"的分组来源，而图里没有单独的文件表
+   * （只有 graph_symbols / graph_calls / graph_imports）。取 `DISTINCT file_path`
+   * 即可：**没有任何符号的文件对 Wiki 也没有信息量**，不必也不该去扫磁盘。
+   *
+   * 升序排序保证同数据多次生成的产物字节一致（Wiki 的增量依赖这一点）。
+   * 异常时返回空数组（调用方软失败）。
+   */
+  listFiles(limit: number = 5000): string[] {
+    const capped = Math.max(1, Math.min(50_000, Math.floor(limit) || 1));
+    try {
+      const rows = this.db.prepare(
+        `SELECT DISTINCT file_path FROM graph_symbols ORDER BY file_path ASC LIMIT ?`,
+      ).all(capped) as Array<{ file_path: string }>;
+      return rows.map((r) => r.file_path);
+    } catch {
+      return [];
+    }
   }
 
   /**

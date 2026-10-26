@@ -192,6 +192,87 @@ interface GrepResult {
   code: number;
 }
 
+// ─────────── legacy 引擎的 spawn 计划（纯函数，平台可注入） ───────────
+
+const POSIX_EXCLUDES = [
+  '--exclude-dir=node_modules',
+  '--exclude-dir=.git',
+  '--exclude-dir=dist',
+  '--exclude-dir=out',
+  '--exclude-dir=.devseeker',
+];
+
+// 搜索源代码文件（常见扩展名）。注意：spawn 数组模式不经 shell，
+// 不能写 --include='*.ts'（引号是 shell 语法，残留会给 grep 造成字面匹配）
+const POSIX_INCLUDES = [
+  '--include=*.ts',
+  '--include=*.tsx',
+  '--include=*.js',
+  '--include=*.jsx',
+  '--include=*.json',
+  '--include=*.md',
+  '--include=*.css',
+  '--include=*.html',
+  '--include=*.yaml',
+  '--include=*.yml',
+];
+
+export interface LegacySpawnPlan {
+  cmd: string;
+  args: string[];
+  /**
+   * 是否交给系统 shell 解释。**必须恒为 false**。
+   *
+   * query 来自模型输出（不可信输入）：一旦为 true，Node 会把 cmd + args 拼成一条
+   * 命令行交给 `cmd.exe /d /s /c`，只对含空格的参数加引号，`&` `|` `>` `<` `^` `%`
+   * 全部生效 —— `grep_code({query:'a&calc'})` 会真的执行 calc（命令注入）。
+   * 数组模式下由 Node 逐参数转义，findstr/grep 直接收到原样字符串。
+   */
+  shell: boolean;
+}
+
+/**
+ * 构造 legacy 引擎（findstr / POSIX grep）的启动参数。
+ *
+ * 抽成纯函数是为了让 **Windows 分支能在任何平台上被测到**（CI 的 Linux 用例
+ * 无法真的 spawn findstr）。平台以参数注入，不做 `platform()` 直读。
+ */
+export function buildLegacySpawnPlan(
+  isWin: boolean,
+  query: string,
+  maxLines: number,
+  contextLines: number,
+): LegacySpawnPlan {
+  if (isWin) {
+    // findstr：/s 递归、/n 行号、/c: 把整串（含空格）当作一个搜索串；
+    // 文件名通配 `*` 与递归展开由 findstr 自己处理，不需要 cmd.exe 参与。
+    // 不做 shell 转义：转义是给 shell 用的，数组模式下反而会把 `"` 变成字面量。
+    return {
+      cmd: 'findstr',
+      args: ['/s', '/n', `/c:${query}`, '*'],
+      shell: false,
+    };
+  }
+
+  const ctxArgs = contextLines > 0 ? ['-A', String(contextLines), '-B', String(contextLines)] : [];
+  return {
+    cmd: 'grep',
+    args: [
+      '-rn', // 递归 + 行号
+      '-F', // 固定字符串
+      '-e', // 显式 pattern：同时保护以 '-' 开头的 query
+      query,
+      '-m',
+      String(maxLines), // 每文件最大匹配数
+      ...ctxArgs,
+      ...POSIX_EXCLUDES,
+      ...POSIX_INCLUDES,
+      '.',
+    ],
+    shell: false,
+  };
+}
+
 function runGrep(
   cwd: string,
   query: string,
@@ -201,48 +282,13 @@ function runGrep(
   contextLines = 0,
 ): Promise<GrepResult> {
   return new Promise((resolve) => {
-    // 转义特殊字符：--fixed-strings 模式也需要 shell-safe 的 query
-    // 在 -F 模式下仅需避开 shell 元字符
-    const escapedQuery = isWin ? query.replace(/"/g, '\\"') : query.replace(/"/g, '\\"');
-
-    // 包含 node_modules/.git/dist 的排除规则
-    const excludeDirs = isWin
-      ? '/d /s'
-      : `--exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=out --exclude-dir=.devseeker`;
-
-    // 搜索源代码文件（常见扩展名 + 无扩展名）。注意：spawn 数组模式不经 shell，
-    // 不能写 --include='*.ts'（引号是 shell 语法，残留会给 grep 造成字面匹配）
-    const includeExts = isWin ? '' : `--include=*.ts --include=*.tsx --include=*.js --include=*.jsx --include=*.json --include=*.md --include=*.css --include=*.html --include=*.yaml --include=*.yml`;
-
-    let child;
-    if (isWin) {
-      // Windows: findstr /s /n 固定字符串（不支持上下文参数，contextLines 忽略）
-      child = spawn('findstr', ['/s', '/n', '/c:' + escapedQuery, '*'], {
-        cwd,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        shell: true,
-      });
-    } else {
-      // POSIX: grep -rn -F；`-e query` 显式传 pattern（既有缺陷：query 从未
-      // 进入参数数组，grep 会把 '.' 当 pattern 并从 stdin 读取 → 恒无匹配）；
-      // context>0 时追加 -A/-B（对齐 rg 分支语义）
-      const ctxArgs = contextLines > 0 ? ['-A', String(contextLines), '-B', String(contextLines)] : [];
-      const grepArgs = [
-        '-rn',           // 递归 + 行号
-        '-F',            // 固定字符串
-        '-e', query,     // 显式 pattern（-e 同时保护以 '-' 开头的 query）
-        '-m', String(maxLines), // 每文件最大匹配数
-        ...ctxArgs,
-        ...excludeDirs.split(' '),
-        ...includeExts.split(' '),
-        '.',
-      ];
-      child = spawn('grep', grepArgs, {
-        cwd,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    }
+    const plan = buildLegacySpawnPlan(isWin, query, maxLines, contextLines);
+    const child = spawn(plan.cmd, plan.args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: isWin,
+      shell: plan.shell,
+    });
 
     const timeout = setTimeout(() => {
       child.kill();

@@ -100,9 +100,22 @@ describe('model-tiers · 单一事实源同步（防漂移）', () => {
 
   it('package.json 的 localEmbeddingModel enum == 运行时档位集合', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
-    const cfg = pkg.contributes.configuration.properties['devSeeker.codebaseIndex.localEmbeddingModel'];
+    // `contributes.configuration` 自 v1.3 起是**数组**（每个元素 = 设置页一个分组，
+    // 见方案 §6.2）；旧版是单个对象。两种形态都要能读到，否则开关一分组这个
+    // “防漂移”用例就会假红。
+    const sections = Array.isArray(pkg.contributes.configuration)
+      ? pkg.contributes.configuration
+      : [pkg.contributes.configuration];
+    const properties = sections.reduce(
+      (all: Record<string, unknown>, s: { properties?: Record<string, unknown> }) => ({
+        ...all,
+        ...(s.properties ?? {}),
+      }),
+      {},
+    ) as Record<string, { enum?: unknown[]; default?: unknown }>;
+    const cfg = properties['devSeeker.codebaseIndex.localEmbeddingModel'];
     expect(cfg).toBeTruthy();
-    expect([...cfg.enum].sort()).toEqual(tierIds);
+    expect([...(cfg.enum ?? [])].sort()).toEqual(tierIds);
     expect(cfg.default).toBe(DEFAULT_LOCAL_MODEL_TIER);
   });
 
