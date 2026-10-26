@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -889,6 +889,13 @@
           "minimum": 1,
           "maximum": 8,
           "description": "同一轮对话中最多并行的子代理（Agent 调用）数量（M3）。调高加快多子系统调研，但会同步抬高 provider 并发配额压力。"
+        },
+        "devSeeker.vision.maxImagesPerTask": {
+          "type": "integer",
+          "default": 8,
+          "minimum": 0,
+          "maximum": 30,
+          "description": "单个任务最多把多少张页面截图回灌给模型（视觉回路，MM-2）。0 = 关闭截图回灌（截图仍会保存为证据）。调高会让模型更了解画面，但同步增加图像 token 开销。"
         },
         "devSeeker.provider.promptCaching": {
           "type": "boolean",

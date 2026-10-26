@@ -70,7 +70,7 @@ export interface BrowserSessionDeps {
   /** 临时 user-data-dir 生成 */
   makeUserDataDir?: () => Promise<string>;
   /** CdpClient 工厂（注入以便单测换假连接） */
-  createClient?: (url: string, opts?: CdpClientOptions) => Pick<CdpClient, 'connect' | 'send' | 'on' | 'close' | 'isConnected'>;
+  createClient?: (url: string, opts?: CdpClientOptions) => BrowserClient;
   /** 轮询等待 DevToolsActivePort 出现的间隔与上限（ms） */
   portPollIntervalMs?: number;
   portPollTimeoutMs?: number;
@@ -81,18 +81,35 @@ export interface BrowserSessionDeps {
 const defaultDelay = (ms: number): Promise<void> =>
   new Promise((r) => setTimeout(r, ms));
 
-/** 工具层可见的客户端形状（connect/send/on/close/isConnected），便于注入假实现 */
-export type BrowserClient = Pick<CdpClient, 'connect' | 'send' | 'on' | 'close' | 'isConnected'>;
+/**
+ * 工具层可见的客户端形状（connect/send/on/close/isConnected），便于注入假实现。
+ *
+ * `sendTo` 必须声明为**可选**：5 个既有假 client 只实现了 `send`，若设为必需
+ * 会全部编译失败（integration-spec R17）。运行时用 `typeof === 'function'` 守卫。
+ */
+export type BrowserClient = Pick<CdpClient, 'connect' | 'send' | 'on' | 'close' | 'isConnected'> &
+  Partial<Pick<CdpClient, 'sendTo'>>;
 
 /**
  * 单个浏览器会话。懒启动：第一次 ensureConnected 才拉起进程。
  * 同一会话内复用一条 CDP 连接，close 时终止子进程并回收。
  */
 export class BrowserSession {
-  private client: Pick<CdpClient, 'connect' | 'send' | 'on' | 'close' | 'isConnected'> | null = null;
+  private client: BrowserClient | null = null;
   private proc: ChildProcess | null = null;
   private userDataDir: string | undefined;
   private connecting: Promise<void> | null = null;
+  /** page 级 target/session（B1 阻断修复）：null = 未 attach 或浏览器不支持 Target 域 */
+  private pageTargetId: string | null = null;
+  private pageSessionId: string | null = null;
+  private attachingPage: Promise<string | null> | null = null;
+  /**
+   * 连接纪元：每建立一次新连接 +1。
+   *
+   * 重连后旧 page sessionId 已失效，而 `BrowserController` 的 `subscribed` 是跨连接持久的。
+   * 不靠纪元失效旧订阅，就会出现“新连接上 Log/Runtime 根本没 enable，却报 0 条 console 错误”。
+   */
+  private epochCounter = 0;
 
   constructor(private readonly deps: BrowserSessionDeps = {}) {}
 
@@ -100,8 +117,23 @@ export class BrowserSession {
     return !!this.client?.isConnected;
   }
 
+  /** 当前 page session（未 attach 为 null）；供事件订阅区分 target */
+  get currentPageSessionId(): string | null {
+    return this.pageSessionId;
+  }
+
+  /** 连接纪元（重连递增；controller 据此丢弃旧订阅） */
+  get epoch(): number {
+    return this.epochCounter;
+  }
+
+  /** 当前 page target（tabs/切换用）；未 attach 为 null */
+  get currentPageTargetId(): string | null {
+    return this.pageTargetId;
+  }
+
   /** 供工具层取当前客户端；未连接抛错（调用方应先 ensureConnected 或走 capability 降级） */
-  requireClient(): Pick<CdpClient, 'connect' | 'send' | 'on' | 'close' | 'isConnected'> {
+  requireClient(): BrowserClient {
     if (!this.client || !this.client.isConnected) {
       throw new Error('BrowserSession: not connected');
     }
@@ -124,7 +156,111 @@ export class BrowserSession {
     return this.connecting;
   }
 
+  /**
+   * 确保已 attach 到 page 会话（幂等）。
+   *
+   * 返回 sessionId；若浏览器不支持 `Target` 域（老版/受限实现）返回 null，
+   * 调用方回退到 browser 级 `send`（行为与旧版一致，不报错）。
+   */
+  ensurePageSession(): Promise<string | null> {
+    if (this.pageSessionId) return Promise.resolve(this.pageSessionId);
+    if (this.attachingPage) return this.attachingPage;
+    this.attachingPage = this.doAttachPage().finally(() => {
+      this.attachingPage = null;
+    });
+    return this.attachingPage;
+  }
+
+  private async doAttachPage(): Promise<string | null> {
+    const client = this.requireClient();
+
+    // 1) 找已有 page target（优先非 about:blank）；没有就建一个
+    let targetId: string | undefined;
+    try {
+      const res = (await client.send('Target.getTargets')) as {
+        targetInfos?: Array<{ targetId?: string; type?: string; url?: string }>;
+      };
+      const pages = (res?.targetInfos ?? []).filter(
+        (t) => t.type === 'page' && typeof t.targetId === 'string' && t.targetId.length > 0,
+      );
+      targetId = (pages.find((p) => !!p.url && p.url !== 'about:blank') ?? pages[0])?.targetId;
+    } catch {
+      // Target 域不可用（老版/受限宿主）→ 回退 browser 级；不视为失败
+      return null;
+    }
+
+    if (!targetId) {
+      try {
+        const created = (await client.send('Target.createTarget', { url: 'about:blank' })) as {
+          targetId?: string;
+        };
+        targetId = created?.targetId;
+      } catch {
+        return null;
+      }
+    }
+    if (!targetId) return null;
+
+    // 2) flatten attach：之后的命令/事件都带 sessionId，响应仍按 id 路由
+    return this.attachPage(targetId);
+  }
+
+  /**
+   * attach 到一个指定的 target（`browser{operation:'tab_switch'}` 用）。
+   *
+   * 失败返回 null（而不是抛错）：调用方要报"切换失败"，但不应因此让整个会话不可用。
+   */
+  async attachPage(targetId: string): Promise<string | null> {
+    const client = this.requireClient();
+    try {
+      const attached = (await client.send('Target.attachToTarget', {
+        targetId,
+        flatten: true,
+      })) as { sessionId?: string };
+      if (!attached?.sessionId) return null;
+      this.pageTargetId = targetId;
+      this.pageSessionId = attached.sessionId;
+      return attached.sessionId;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 丢弃当前 page 会话状态（target 被关闭 / 切换后调用）。
+   *
+   * 下一次 `pageSend` 会重新 `ensurePageSession()`，不会把命令发到一个已死的 sessionId 上。
+   */
+  forgetPage(): void {
+    this.pageSessionId = null;
+    this.pageTargetId = null;
+    this.attachingPage = null;
+  }
+
+  /**
+   * 发一条 **page 级**命令：有 page session 就走 `sendTo`，否则回退 `send`。
+   *
+   * 这是 B1 的唯一正确入口——`Page.*` 发到 browser 级会话会 `-32601 wasn't found`。
+   */
+  async pageSend(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    const client = this.requireClient();
+    const sid = this.pageSessionId ?? (await this.ensurePageSession());
+    if (sid && typeof client.sendTo === 'function') {
+      return client.sendTo(sid, method, params, timeoutMs);
+    }
+    return client.send(method, params, timeoutMs);
+  }
+
   private async doConnect(): Promise<void> {
+    // 能走到这里说明上一个 client 已不可用（ensureConnected 只在 !isConnected 时进来）。
+    // 必须先丢弃旧连接的一切残留：page 会话（旧 sessionId 在新连接上不存在，继续用它发命令
+    // 会全部报错）、旧 client、旧浏览器进程（直接覆盖 this.proc 会漏掉一个孤儿进程）。
+    await this.disposeStale();
+
     const detect = this.deps.detectExecutable ?? detectBrowserExecutable;
     const override = this.deps.executableOverride?.();
     const executable = detect(override);
@@ -182,13 +318,22 @@ export class BrowserSession {
   }
 
   async close(): Promise<void> {
-    if (this.client) {
+    await this.disposeStale();
+  }
+
+  /** 丢弃旧连接与旧浏览器进程（close 与 doConnect 共用，保证不泄漏孤儿进程） */
+  private async disposeStale(): Promise<void> {
+    this.epochCounter += 1;
+    this.forgetPage();
+    this.attachingPage = null;
+    const staleClient = this.client;
+    this.client = null;
+    if (staleClient) {
       try {
-        await this.client.close();
+        await staleClient.close();
       } catch {
         /* ignore */
       }
-      this.client = null;
     }
     const proc = this.proc;
     this.proc = null;

@@ -56,6 +56,7 @@ import { FORK_BOILERPLATE_TAG, buildForkSystemPrompt, isInsideFork } from './for
 import { canSpawn, normalizeIsolation, type IsolationConfig } from './delegation-config.js';
 import { resolveToolsets, applyBlockedTools, isDelegateBlockedFor } from './toolset-resolver.js';
 import { isWriterSubagentType } from './types.js';
+import { parseBrowserVerifyFor } from '../browser/verify-parse.js';
 import type { Message } from '../../providers/types.js';
 
 const log = getLogger('subagent.runner');
@@ -453,6 +454,7 @@ export async function runSubagent(
           partial: true,
           ...(editedFiles.length > 0 ? { editedFiles } : {}),
           ...(commandsRun.length > 0 ? { commandsRun: commandsRun.slice(-8) } : {}),
+          ...attachBrowserVerify(def.type, summary),
         };
       }
 
@@ -471,6 +473,7 @@ export async function runSubagent(
           stats,
           ...(editedFiles.length > 0 ? { editedFiles } : {}),
           ...(commandsRun.length > 0 ? { commandsRun: commandsRun.slice(-8) } : {}),
+          ...attachBrowserVerify(def.type, degraded),
         };
       }
 
@@ -482,6 +485,7 @@ export async function runSubagent(
         stats,
         ...(editedFiles.length > 0 ? { editedFiles } : {}),
         ...(commandsRun.length > 0 ? { commandsRun: commandsRun.slice(-8) } : {}),
+        ...attachBrowserVerify(def.type, summary),
       };
     } catch (e) {
       clearTimeout(timer);
@@ -560,6 +564,21 @@ async function runSubagentBackground(
     summary: `[BackgroundAgent: ${agentId}] 子代理已在后台启动（type=${agentType}）。`,
     stats: { toolCalls: 0 },
   };
+}
+
+/**
+ * MM-6 · 把 Browser 子代理总结里的 `<browser_verify>` 块解析成机器可读证据。
+ *
+ * 角色闸门在 `parseBrowserVerifyFor` 里（非 Browser 角色返回 undefined）：
+ * 其他角色的 prompt 没有这个契约，搜到同名标签只会是模型复述模板。
+ * 没有块时返回空对象而不是伪造 `unverified`——调用方据此保持「未提供证据」。
+ */
+function attachBrowserVerify(
+  agentType: string,
+  summary: string,
+): Pick<SubagentResult, 'browserVerify'> | Record<string, never> {
+  const parsed = parseBrowserVerifyFor(agentType, summary);
+  return parsed ? { browserVerify: parsed } : {};
 }
 
 function buildEnvironmentBlock(workspaceRoot?: string): string {

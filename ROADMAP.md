@@ -3,6 +3,9 @@
 > 本文档为 UI 优化方案的**可执行实施计划**。根据 [ui-optimization-index.md](./docs/ui-optimization-index.md) 中的 27 个优化方案，结合 [plan.md](./docs/ui-optimization-plan.md)、[detailed.md](./docs/ui-optimization-detailed.md)、[remaining-scenes.md](./docs/ui-optimization-remaining-scenes.md)、[remaining-scenes-code.md](./docs/ui-optimization-remaining-scenes-code.md) 四份文档的**重设计后版本**制定。
 >
 > **版本**: v2.0 · **创建**: 2026-06-04 · **最后实施**: 2026-06-04 · **总预估**: 60-90 天 · **实际实施**: 全部 22 步完成
+>
+> **范围说明**：本文件仅覆盖 **UI/交互体验**。能力与工程质量（检索、上下文、编辑、多模态/UI 自动化、隔离、可观测性）
+> 的路线图见内部文档 `docs/capability-roadmap.md`（按仓库约定 `docs/` 不入公开远端）。
 
 ---
 

@@ -93,6 +93,17 @@ export interface ITool<A = Record<string, unknown>, R extends ToolResult = ToolR
   readonly description: string;
   readonly parameters: Record<string, unknown>; // JSON Schema
   readonly safetyLevel: ToolSafetyLevel;
+  /**
+   * 可选：按**单次调用参数**细化安全级（聚合工具专用）。
+   *
+   * 静态 `safetyLevel` 必须是**最严的那一档**（本字段缺失/抛错/返回非法值时回退到它）。
+   * 求值入口统一是 `tools/safety-level.ts#effectiveSafetyLevel`：
+   * - `ToolRunner` 的审批决策；
+   * - 审批卡展示的安全级；
+   * 两处若直接用 `tool.safetyLevel`，聚合工具的只读操作会被要求确认，
+   * 而一旦用户"记住"就把同一工具的写操作也放行了（R20）。
+   */
+  resolveSafetyLevel?(args: A): ToolSafetyLevel;
   readonly dangerous?: boolean;
   /**
    * 交互类工具标记：该工具的执行本身就是「向用户征询」（弹出交互卡片并等待回答）。

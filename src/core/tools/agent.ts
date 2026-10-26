@@ -29,6 +29,7 @@ import { resolveToolsets, applyBlockedTools } from '../subagent/toolset-resolver
 import { getDefinitionForPreset } from '../subagent/definitions.js';
 import { createBuiltinSubagentRegistry } from '../subagent/definitions.js';
 import { createSubagentEventBridge } from '../subagent/event-bridge.js';
+import { describeBrowserVerify } from '../browser/verify-parse.js';
 import type { TaskEvent } from '../../shared/protocol.js';
 
 export interface AgentToolArgs {
@@ -388,6 +389,10 @@ function formatBackgroundResultNote(ev: Extract<TaskEvent, { type: 'subagent_com
 function formatSubagentResult(agentType: string, description: string, result: import('../subagent/types.js').SubagentResult): ToolResult {
   const edited = result.editedFiles ?? [];
   const commands = result.commandsRun ?? [];
+  // MM-6 · Browser 子代理的结构化证据：既写进 content（模型可见，能据此自查），
+  // 也写进 display（主 loop 消费置位 browser-verify 证据）。
+  // 注意 display 只放摘要字段：整块 JSON/断言明细不进事件载荷（前端用不上，还会胀大 IPC）。
+  const bv = result.browserVerify;
   const content = [
     `<subagent_result type="${escapeAttr(agentType)}" description="${escapeAttr(description)}"${result.partial ? ' partial="true"' : ''}>`,
     result.summary,
@@ -396,10 +401,15 @@ function formatSubagentResult(agentType: string, description: string, result: im
     edited.length > 0 ? `\n[edited files: ${edited.join(', ')}]` : '',
     // M5-U6 · 命令清单：已跑过的验证/构建不必重跑
     commands.length > 0 ? `\n[commands: ${commands.join(' | ')}]` : '',
+    // MM-6 · 让模型看到“证据被判成什么”，避免它按自己的宣言继续（矛盾已被降级）
+    bv ? `\n[browser_verify: ${describeBrowserVerify(bv)}]` : '',
     `</subagent_result>`,
     '',
     edited.length > 0
       ? '（该子代理已修改上述文件，每个写入都经过你的审批门与同一 checkpoint 会话。请复核改动并自行完成收尾验证。）'
+      : '',
+    bv && bv.verdict !== 'pass'
+      ? `（⚠️ 浏览器证据未通过（verdict=${bv.verdict}）：不要以“页面看起来正常”收尾。请按上面的断言/console 错误逐条修复后重新验证。）`
       : '',
     result.partial
       ? '（以上是子代理达到轮次上限后回报的**部分成果**（partial="true"）——任务未全部完成。你可以直接利用已有部分，或把剩余工作拆分为更小的子任务后重新派发。）'
@@ -416,6 +426,20 @@ function formatSubagentResult(agentType: string, description: string, result: im
       // CVW · 子代理编辑清单：由主 loop 的验证门并入 editedFiles（§4.3 C.5）
       ...(result.editedFiles && result.editedFiles.length > 0
         ? { editedFiles: [...result.editedFiles] }
+        : {}),
+      // MM-6 · 主 loop 据此置位 browser-verify 证据（只传摘要，不传明细）
+      ...(bv
+        ? {
+            browserVerify: {
+              verdict: bv.verdict,
+              assertionCount: bv.assertions.length,
+              failedAssertions: bv.assertions.filter((a) => !a.pass).map((a) => a.name).slice(0, 5),
+              consoleErrorCount: bv.consoleErrors.length,
+              screenshot: bv.screenshot,
+              ...(bv.downgraded ? { downgraded: bv.downgraded } : {}),
+              ...(bv.malformed ? { malformed: true } : {}),
+            },
+          }
         : {}),
     },
   };

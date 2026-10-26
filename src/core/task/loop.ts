@@ -73,20 +73,26 @@ import {
   buildUnverifiedWarning,
   buildEvidenceGuidance,
   computeAffectedTests,
+  createUiEvidenceState,
   decideGate,
   decideTier,
   detectTestPlan,
   evaluateEvidence,
   isDocOnlyChange,
   isVerificationCommand,
+  matchesCommand,
+  observeUiEvidence,
   parseTestOutput,
   parseVerifyReport,
   renderTestSummary,
+  shouldEscalateBrowserVerify,
+  uiEvidenceSatisfied,
   type EvidenceSignals,
   type GraphIndexLike,
   type TargetingResult,
   type TestPlan,
   type TestRunSummary,
+  type UiEvidenceState,
   type VerificationConfig,
   type VerificationState,
 } from '../verification/index.js';
@@ -310,6 +316,15 @@ export interface TaskLoopConfig {
     graphIndex?: GraphIndexLike | undefined;
   };
   /**
+   * MM-2 · 视觉回路（截图回灌模型）。
+   *
+   * 不传 → 不回灌，行为与历史版本完全一致（子代理 loop 默认不回灌，避免抢占父任务上下文）。
+   */
+  vision?: {
+    /** 单任务回灌张数上限（默认 8）；超出后不再往 history 塞图，只告知模型 */
+    maxImagesPerTask?: number;
+  };
+  /**
    * M3.8 · session 级已有 todo 快照（stale_todo 运行时提醒的数据源基线）。
    * panel 在构造时传入 getTodos()；子代理 loop 不传。
    */
@@ -435,6 +450,27 @@ export class TaskLoop {
   private hardVerifyAttempted = false;
   /** M7-8 · 证据矩阵缺证据时已升级硬拦的次数（上限 1，避免"拦不停"） */
   private evidenceBlockCount = 0;
+  /**
+   * N1a · UI 证据状态（主代理直调 browser_* 路径）。
+   *
+   * 旧实现只构造 `{ testPassed }`，导致 `browser-verify` / `build-success` **永远缺失**，
+   * 而 `escalatable` 恰好只含这两类 → 前端/构建改动必然误报一次。
+   * 判定规则全部下沉到 `verification/ui-evidence.ts`（纯函数、可单测）。
+   */
+  private uiEvidence: UiEvidenceState = createUiEvidenceState();
+  /** 一次成功的计划构建命令（build-config 形态的证据） */
+  private buildSucceeded = false;
+  /** MM-2 · 本轮回灌的截图（applyToolOutcome 收集，attachTurnImages 消费后清空） */
+  private turnScreenshots: string[] = [];
+  /** MM-2 · 本任务已回灌张数（硬预算，不只控单轮） */
+  private attachedImageCount = 0;
+  /** 已经提示过“本次任务不回灌截图”一次（避免每轮重复提示） */
+  private imageReinjectDisabledNoted = false;
+  private readonly maxImagesPerTask: number;
+  /** 单轮最多回灌张数：多张截图一次性堆给模型只会稀释注意力 */
+  private static readonly MAX_IMAGES_PER_TURN = 2;
+  /** 单任务默认回灌上限（1280px jpeg70 约 100～200KB/张，8 张仍 < 2MB） */
+  private static readonly DEFAULT_MAX_IMAGES_PER_TASK = 8;
   /** M5-C2 · parse-error 升级只做一次（避免与收尾门互相甩锅形成死循环） */
   private parseErrorEscalated = false;
 
@@ -542,6 +578,14 @@ export class TaskLoop {
     this.codebaseIndex = cfg.codebaseIndex;
     this.verificationConfig = cfg.verification?.config;
     this.graphIndex = cfg.verification?.graphIndex;
+    // MM-2 · 视觉回灌预算。两个关闭条件缺一不可：
+    // ① 未传 vision（子代理 loop 走这条，避免和父任务抢图像预算）；
+    // ② 主模型无视觉能力——把 image_url 发给纯文本模型会被 provider 直接 400，
+    //    而且失败发生在“截图成功”的下一轮，用户只会看到莫名报错（P0）。
+    this.maxImagesPerTask =
+      cfg.vision && this.provider.capabilities.includes('vision')
+        ? Math.max(0, Math.floor(cfg.vision.maxImagesPerTask ?? TaskLoop.DEFAULT_MAX_IMAGES_PER_TASK))
+        : 0;
     // M3.8 · 已有 todo 快照（stale_todo 提醒基线；时间戳在 send() 置为任务开始时刻）
     this.todoSnapshot = cfg.initialTodos ?? [];
     // §8.11.2 · 文件变更冲突检测缓存
@@ -677,7 +721,7 @@ export class TaskLoop {
     // DebugModeGate · 新任务开始时重置取证状态
     this.evidenceToolCalled = false;
     // CVW · 新任务开始时重置验证门状态（editedFiles 等均为任务级）
-    this.resetVerificationState();
+    await this.resetVerificationState();
     // P0-7 · 内存诊断：send() 开始时记录基线
     const memStart = process.memoryUsage();
     log.info(
@@ -1542,6 +1586,11 @@ export class TaskLoop {
 
 
 
+    // MM-2 · 视觉回路：把本轮截图回灌成一条 user 消息。
+    // 必须在 injectEditContext **之前**：后者要把 <edit_context> 追加到本轮最后一条
+    // tool 消息尾部，中间插一条 user 消息就把 tool_result 序列切断了。
+    this.attachTurnImages();
+
     // §8.15.1 · 编辑上下文注入（M7-0）：写进"本轮新产生、尚未发送"的最后一条
     // tool 结果尾部，与 §8.13 LSP 诊断同通道 —— system 保持逐字节冻结。
     this.injectEditContext(editContextXml);
@@ -1870,6 +1919,11 @@ export class TaskLoop {
             this.todosLastUpdatedAt = Date.now();
           }
         }
+        // MM-2 · 截图回灌源的唯一采集点（display 已由 ToolRunner 透传至此）
+        const shot = o.display?.['screenshotBase64'];
+        if (typeof shot === 'string' && shot.length > 0) {
+          this.turnScreenshots.push(shot);
+        }
       }
 
       // ─── DebugModeGate：工具执行完毕后更新取证状态 ───
@@ -1883,6 +1937,10 @@ export class TaskLoop {
       // 必须在此处对 tool_result **原文**解析：ContextManager 的轻度压缩
       // 会在上下文使用率 ≥70% 时把长 tool_result 截为头尾，事后翻找会拿到残文。
       this.trackVerificationSignals(o);
+      // ——— N1a · UI 证据通道 ———
+      // 不能塞进 trackVerificationSignals：它在 `gate === 'off'` 时提前 return，
+      // 而子代理 loop 的门是全关的，信号仍需要被采集。
+      this.trackUiEvidence(o);
     }
 
     // M1-D · 写回历史前按工具类型分级截断（解析/预览仍用原文）
@@ -1920,7 +1978,7 @@ export class TaskLoop {
   // ─────────── CVW · 验证门（docs/verification-workflow-optimization-plan.md §4.3）───────────
 
   /** 任务级重置：send() 入口调用，保证跨任务不串状态 */
-  private resetVerificationState(): void {
+  private async resetVerificationState(): Promise<void> {
     this.editedFiles.clear();
     // 注：pendingContextNotes 不在此清空——便签语义是「送达下一轮」；
     // send() 前的注入（如刚刚完成的后台子代理回报）必须能被本轮 drain 到。
@@ -1933,14 +1991,22 @@ export class TaskLoop {
     this.gateWarning = undefined;
     this.delegateUsed = false;
     this.delegateEditsAbsorbed = false;
+    this.uiEvidence = createUiEvidenceState();
+    this.buildSucceeded = false;
+    this.turnScreenshots = [];
+    this.attachedImageCount = 0;
     this.gitBaseline = undefined;
     this.gitBaselinePromise = undefined;
     if (this.verificationConfig && this.verificationConfig.gate !== 'off') {
       // 测试计划预热：bash 验证命令识别依赖 testPlan，而那发生在本轮工具归并时、
-      // 早于验证门的 ensureTestPlan。不预热则“模型主动跑了测试”的信号会被漏接。
-      void this.ensureTestPlan().catch((e) => {
+      // 早于验证门的 ensureTestPlan。这里必须 **await**：信号采集（applyToolOutcome）
+      // 是同步的，模型首轮就跑 `npm test` / `npm run build` 时，未就绪会把这条证据丢掉。
+      // 成本已由探测器的工作区级缓存兜住（同一工作区只探一次）。
+      try {
+        await this.ensureTestPlan();
+      } catch (e) {
         log.warn({ err: String(e) }, '[Verification] test plan prewarm failed');
-      });
+      }
       // 门开启时才付出 git 快照成本；失败静默（非 git 仓库属正常情况）
       if (this.workspaceRoot) {
         this.gitBaselinePromise = this.gitDirtyFiles();
@@ -2004,7 +2070,9 @@ export class TaskLoop {
       const command = typeof o.args['command'] === 'string' ? (o.args['command'] as string) : '';
       if (!isVerificationCommand(command, this.testPlan, [this.lastVerifyCommand])) return;
       this.lastVerifyCommand = command;
-      // 后台执行拿不到最终结论 → 等 get_terminal_output 补齐
+      // 构建是否真的成功，**一律由 absorbTestOutput 根据输出结论下发**：
+      // `o.ok` 只代表命令跑完了（或后台启动成功），编译报错时进程仍可能以 0 退出；
+      // 后台 bash 更是无论成败都立即返回 ok:true（评审 P1-2）。
       if (o.args['is_background'] === true) {
         this.verificationState = 'Verifying';
         return;
@@ -2016,6 +2084,136 @@ export class TaskLoop {
     if (o.call.name === 'get_terminal_output' && this.lastVerifyCommand && this.verificationState === 'Verifying') {
       this.absorbTestOutput(o.content);
     }
+  }
+
+  /**
+   * N1a · 采集 UI 运行证据（主代理直调 `browser_*` / 聚合 `browser`）。
+   *
+   * 只认**客观可观测**的信号，不靠模型自述：
+   * - 截图成功 → 视觉证据已产生；
+   * - `browser_console` 返回 `display.consoleErrors === 0` → 真的读了且真没报错
+   *   （采集不可用时工具不会给这个字段，因此不会被当成“干净”）；
+   * - evaluate 失败 → 断言没过，不得当已验证。
+   * 门关闭（子代理 loop）时也要采集，因此本方法不在 `trackVerificationSignals` 内。
+   */
+  private trackUiEvidence(o: ToolOutcome): void {
+    if (o.phase !== 'executed') return;
+    this.uiEvidence = observeUiEvidence(this.uiEvidence, {
+      toolName: o.call.name,
+      ...(typeof o.args['operation'] === 'string' ? { op: o.args['operation'] as string } : {}),
+      ok: o.ok,
+      ...(o.errorCode ? { errorCode: o.errorCode } : {}),
+      ...(o.display ? { display: o.display } : {}),
+    });
+    // MM-6 · Agent 工具回传的结构化浏览器证据（子代理 `<browser_verify>`）。
+    // 放在同一个采集点上：无论主代理自己验还是交给 Browser 子代理，都归一到同一状态机。
+    const bv = o.display?.['browserVerify'];
+    if (bv && typeof bv === 'object') {
+      const verdict = (bv as { verdict?: unknown }).verdict;
+      if (verdict === 'pass' || verdict === 'fail' || verdict === 'unverified') {
+        this.noteBrowserVerify(verdict);
+      }
+    }
+  }
+
+  /** `browser-verify` 证据是否成立（规则见 `verification/ui-evidence.ts`） */
+  private uiEvidenceSatisfied(): boolean {
+    return uiEvidenceSatisfied(this.uiEvidence);
+  }
+
+  /**
+   * MM-2 · 把本轮截图回灌成一条 user 消息（视觉回路）。
+   *
+   * 三条纪律：
+   * 1. **只发本轮新图**，不重发历史图——历史消息是 append-only，重发等于每轮多付一次图像 token；
+   * 2. **预算硬限**：单轮 ≤ 2 张、单任务 ≤ `vision.maxImagesPerTask`（默认 8），
+   *    超预算时明说“还有几张未附图”，而不是静默丢弃（静默丢弃会让模型以为画面只有这些）；
+   * 3. 图片必须作为**独立 user 消息**，不得塞进 tool 消息（tool 消息在部分 provider 上不接受 image block）。
+   */
+  private attachTurnImages(): void {
+    const batch = this.turnScreenshots.splice(0);
+    if (batch.length === 0) return;
+    if (this.maxImagesPerTask <= 0) {
+      // 静默丢弃会让模型以为画面已经被看过（然后据“看起来正常”收尾）。
+      // 每任务只提示一次，避免刷屏。
+      if (!this.imageReinjectDisabledNoted) {
+        this.imageReinjectDisabledNoted = true;
+        this.history.addUser(
+          `[页面截图] 本轮产生 ${batch.length} 张截图，但当前模型无视觉能力（或已关闭截图回灌），未附图。` +
+            '请用 snapshot 的 ref 与 evaluate 断言核对界面，不要假设自己已经看过画面。',
+        );
+      }
+      return;
+    }
+
+    const remaining = this.maxImagesPerTask - this.attachedImageCount;
+    const picked = remaining > 0 ? batch.slice(-TaskLoop.MAX_IMAGES_PER_TURN).slice(-remaining) : [];
+    if (picked.length === 0) {
+      this.history.addUser(
+        `[页面截图] 本轮又产生 ${batch.length} 张，但本任务已回灌满 ${this.maxImagesPerTask} 张（视觉预算），未再附图。` +
+          '如需看新画面，请说明理由后再截图；或由用户调大 devSeeker.vision.maxImagesPerTask 后重开任务。',
+      );
+      return;
+    }
+
+    const images = picked.map((b64) => (b64.startsWith('data:') ? b64 : `data:image/jpeg;base64,${b64}`));
+    const lines = [
+      `[页面截图 × ${picked.length}] 以下是本轮浏览器工具刚刚拍下的页面画面（按时间先后）。`,
+      '请结合画面与 DOM 快照判断界面是否如预期；要精确定位元素请用快照里的 ref，不要靠目测坐标。',
+    ];
+    const dropped = batch.length - picked.length;
+    if (dropped > 0) {
+      lines.push(`（另有 ${dropped} 张未附图：单轮上限 ${TaskLoop.MAX_IMAGES_PER_TURN} 张，任务上限 ${this.maxImagesPerTask} 张。）`);
+    }
+    this.history.addUser(lines.join('\n'), images);
+    this.attachedImageCount += picked.length;
+    log.info(
+      { attached: picked.length, dropped, total: this.attachedImageCount, cap: this.maxImagesPerTask },
+      'MM-2 · turn screenshots attached',
+    );
+  }
+
+  /**
+   * MM-6b · 子代理回传的结构化浏览器验证结果（不解析文本）。
+   *
+   * **最近一次**结构化结论生效：pass → 置位 + 解除否决；fail → 否决（并清除旧 pass）；
+   * unverified → 不作数（既不放行也不否决）。
+   *
+   * 只有 pass 能放行是刻意的：模型自述“已通过”不算证据，断言与 console 才算。
+   * fail 单独留一分（`structuredFail`）：主代理自己也调过 `browser` 时，
+   * 旧截图 + console 干净的信号会把子代理的失败盖过去（假阴性）。
+   */
+  noteBrowserVerify(verdict: 'pass' | 'fail' | 'unverified' | undefined): void {
+    if (verdict === 'pass') {
+      this.uiEvidence = { ...this.uiEvidence, structuredPass: true, structuredFail: false };
+    } else if (verdict === 'fail') {
+      this.uiEvidence = { ...this.uiEvidence, structuredPass: false, structuredFail: true };
+    }
+  }
+
+  /**
+   * N1a · 当前任务的 UI 证据状态快照（只读副本）。
+   *
+   * 供上层（审计 / 诊断面板 / 单测）回答"前端改动到底有没有运行时证据"，
+   * 不必去解析工具输出的自然语言。与 `getEditedFiles()` 同型：只返回快照，不可篡改。
+   */
+  getUiEvidence(): UiEvidenceState {
+    return { ...this.uiEvidence };
+  }
+
+  /** 判断 `browser-verify` 证据是否成立的公开口径（与验证门内部一致） */
+  hasBrowserVerifyEvidence(): boolean {
+    return uiEvidenceSatisfied(this.uiEvidence);
+  }
+
+  /**
+   * N1a · 计划里的构建命令是否**真的成功**过（供审计 / 诊断 / 单测观察）。
+   *
+   * 口径：只认 `absorbTestOutput` 解析出的 passed 结论，且命令匹配 `testPlan.buildCommand`。
+   * “命令跑完了”与“后台启动成功”都不算——它们不代表编译通过。
+   */
+  hasBuildSucceeded(): boolean {
+    return this.buildSucceeded;
   }
 
   private buildPendingTodoNotice(): string | undefined {
@@ -2035,12 +2233,21 @@ export class TaskLoop {
   private absorbTestOutput(rawContent: string): void {
     const summary = parseTestOutput(rawContent, this.testPlan?.framework);
     this.lastTestSummary = summary;
+    // 本次输出是否来自计划里的**构建**命令（决定 buildSucceeded 的置位/回滚）。
+    // 后台 bash 的终态结论也走这里（`get_terminal_output` → 本方法），所以启动成功不再被当成构建成功。
+    const fromBuildCommand =
+      !!this.lastVerifyCommand &&
+      !!this.testPlan?.buildCommand &&
+      matchesCommand(this.lastVerifyCommand, this.testPlan.buildCommand);
     if (summary.status === 'passed') {
       this.verificationState = 'Passed';
       this.gateWarning = undefined;
+      if (fromBuildCommand) this.buildSucceeded = true;
     } else if (summary.status === 'failed') {
       this.verificationState = 'Failed';
       this.fixRounds++;
+      // 先成功后失败必须回滚：否则 evidenceSignals 会拿旧的 true 抵赖新的编译错误。
+      if (fromBuildCommand) this.buildSucceeded = false;
     } else {
       // parse-error：模型确实跑了命令，但输出无法解析 → 结论不确定。
       // M4-B3 · D7：不得判 'Passed'（把“不知道”当“通过”），改判 'Unverified'
@@ -2048,6 +2255,8 @@ export class TaskLoop {
       this.verificationState = 'Unverified';
       this.gateWarning = buildUnverifiedWarning('parse-error');
       this.injectParseErrorContext(rawContent);
+      // 构建证据是二态，“不知道”按未成功处理（宁可多拦一次，不可把未编译通过的包当已构建）。
+      if (fromBuildCommand) this.buildSucceeded = false;
     }
     log.info(
       { state: this.verificationState, status: summary.status, passed: summary.passed, failed: summary.failed },
@@ -2119,10 +2328,24 @@ export class TaskLoop {
 
     const tier = decideTier(plan, targeting.testFiles.length > 0, cfg.allowNewTests);
 
-    // M7-8 · 证据矩阵：按变更文件形态判定合格证据；signals 目前仅能可靠给出"测试通过"，
-    // browser_verify / build 尚无采集通道 → 前端/构建改动在 hard 档下会被升级为一次硬拦（缺证据）。
-    const evidenceSignals: EvidenceSignals = { testPassed: this.verificationState === 'Passed' };
+    // M7-8 · 证据矩阵：按变更文件形态判定合格证据。
+    // N1a 起三个信号都有真实生产者：测试（bash 输出解析）、
+    // browser-verify（截图+console / 结构化回传）、build-success（计划构建命令成功）。
+    const evidenceSignals: EvidenceSignals = {
+      testPassed: this.verificationState === 'Passed',
+      browserVerifyPassed: this.uiEvidenceSatisfied(),
+      buildSucceeded: this.buildSucceeded,
+    };
     const evidence = evaluateEvidence(this.displayPaths(), evidenceSignals);
+    // 浏览器不可用（capability-missing）→ 豁免 browser-verify 硬拦。
+    // 此时“缺证据”不是模型的错，逼它补一张截不到的图只会换来假报告。
+    const evidenceEscalatable = shouldEscalateBrowserVerify(this.uiEvidence);
+    const missingEvidence = evidenceEscalatable
+      ? evidence.missing
+      : evidence.missing.filter((e) => e !== 'browser-verify');
+    const escalatableEvidence = evidenceEscalatable
+      ? evidence.escalatable
+      : evidence.escalatable.filter((e) => e !== 'browser-verify');
 
     const decision = decideGate({
       config: cfg,
@@ -2134,7 +2357,7 @@ export class TaskLoop {
       fixRounds: this.fixRounds,
       tier,
       hardAttempted: this.hardVerifyAttempted,
-      escalatableMissingEvidence: evidence.escalatable,
+      escalatableMissingEvidence: escalatableEvidence,
       evidenceBlockCount: this.evidenceBlockCount,
     });
 
@@ -2162,8 +2385,8 @@ export class TaskLoop {
         this.gateWarning = undefined;
       }
       // M7-8 · 放行收尾但测试覆盖不到的形态仍缺证据 → 埋点记为"未验证收尾"（不得伪装成已完成）
-      if (evidence.escalatable.length > 0) {
-        this.metrics.recordEvidenceGap(evidence.escalatable);
+      if (escalatableEvidence.length > 0) {
+        this.metrics.recordEvidenceGap(escalatableEvidence);
       }
       return 'allow';
     }
@@ -2176,7 +2399,7 @@ export class TaskLoop {
       // M7-8 · 就缺失证据升级硬拦：记一次数，触顶后不再拦（放行时如实标注 Unverified）
       if (decision.reason.startsWith('evidence-missing')) {
         this.evidenceBlockCount++;
-        this.gateWarning = buildEvidenceGuidance(evidence.missing) || this.gateWarning;
+        this.gateWarning = buildEvidenceGuidance(missingEvidence) || this.gateWarning;
       }
       return this.runHardVerify({ command, tier, targeting, plan }, signal);
     }
@@ -2192,7 +2415,7 @@ export class TaskLoop {
       testFiles: targeting.testFiles,
       attempt: this.gatePromptCount,
       lastSummary: this.lastTestSummary,
-      note: [targeting.note, buildEvidenceGuidance(evidence.missing)].filter(Boolean).join('\n\n') || undefined,
+      note: [targeting.note, buildEvidenceGuidance(missingEvidence)].filter(Boolean).join('\n\n') || undefined,
     }));
     return 'gated';
   }

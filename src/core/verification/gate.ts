@@ -345,6 +345,26 @@ const RUNNER_TOKENS = new Set(['vitest', 'jest', 'mocha', 'pytest', 'ctest', 'my
 const CMD_POSITION_WINDOW = 3;
 
 /**
+ * 命令是否命中一条**计划命令**（首 token 锤定 + 保持子序列，容忍追加 参数/flag）。
+ *
+ * 从 `isVerificationCommand` 抽出，供验证门（判断是否“真的跑了测试”）与
+ * TaskLoop（判断是否“真的构建成功”）共用同一套语义，避免两处正则漂移 。
+ */
+export function matchesCommand(command: string, planned: string): boolean {
+  const cmd = command.trim().toLowerCase();
+  if (!cmd) return false;
+  const head = significantTokens(planned, 3);
+  if (head.length === 0) return false;
+  for (const segment of cmd.split(/&&|\|\||[;|\n]/)) {
+    const tokens = executableTokens(segment);
+    if (tokens.length === 0) continue;
+    if (NON_EXECUTING_HEADS.has(basename(tokens[0]!))) continue;
+    if (head[0] === tokens[0] && isSubsequence(head, tokens)) return true;
+  }
+  return false;
+}
+
+/**
  * 判断 bash 命令是否命中验证命令（客观放行信号，§4.3 C.3）。
  *
  * 三层判定，先拆子命令再逐段匹配：
@@ -366,9 +386,7 @@ export function isVerificationCommand(
   if (!cmd) return false;
 
   const heads = [plan.testCommand, plan.typecheckCommand, plan.buildCommand, ...extra]
-    .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-    .map((c) => significantTokens(c, 3))
-    .filter((h) => h.length > 0);
+    .filter((c): c is string => typeof c === 'string' && c.trim().length > 0);
 
   for (const segment of cmd.split(/&&|\|\||[;|\n]/)) {
     const tokens = executableTokens(segment);
@@ -376,8 +394,7 @@ export function isVerificationCommand(
     if (NON_EXECUTING_HEADS.has(basename(tokens[0]!))) continue;
 
     for (const head of heads) {
-      // 首 token 锚定：避免 `git commit -m "npm test"` 被子序列误命中
-      if (head[0] === tokens[0] && isSubsequence(head, tokens)) return true;
+      if (matchesCommand(segment, head)) return true;
     }
     if (looksLikeVerificationRun(tokens, segment)) return true;
   }

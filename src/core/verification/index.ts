@@ -53,11 +53,21 @@ export {
   buildUnverifiedWarning,
   buildCompletionFallbackSummary,
   isVerificationCommand,
+  matchesCommand,
 } from './gate.js';
 
 export { parseTestOutput, parseVerifyReport, renderTestSummary, stripAnsi } from './output-parser.js';
 
 export { isDocumentationFile, isDocOnlyChange } from './file-relevance.js';
+
+export type { UiEvidenceState, UiEvidenceObservation } from './ui-evidence.js';
+export {
+  createUiEvidenceState,
+  isBrowserToolName,
+  observeUiEvidence,
+  uiEvidenceSatisfied,
+  shouldEscalateBrowserVerify,
+} from './ui-evidence.js';
 
 export type {
   TaskShape,

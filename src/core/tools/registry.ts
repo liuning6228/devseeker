@@ -26,6 +26,7 @@ import { AgentError, ErrorCodes, toAgentError } from '../errors/index.js';
 import { getLogger } from '../../infra/logger.js';
 import type { HookManager, PreToolCallPayload, PostToolCallPayload } from '../hooks/index.js';
 import { decideApproval, type ApprovalResult } from './approval-policy.js';
+import { effectiveSafetyLevel } from './safety-level.js';
 import { classifyCommand } from './safety-classifier.js';
 import type { ApprovalAuditSink, ApprovalAuditEntry } from './approval-audit.js';
 
@@ -204,7 +205,9 @@ export class ToolRunner {
         ? String((opts.args as Record<string, unknown>)?.command ?? '')
         : undefined;
     const approvalResult: ApprovalResult = decideApproval({
-      level: tool.safetyLevel,
+      // MM-3 · 聚合工具按 args 求安全级（如 browser{operation:'snapshot'} 只读、
+      // {operation:'evaluate'} 外部）；单用途工具此处等价于 tool.safetyLevel。
+      level: effectiveSafetyLevel(tool, opts.args),
       // dangerous 是工具级标记（"该工具可执行危险操作"），不应作为 hasRisk 输入。
       // hasRisk 由模型在 tool_call 中显式声明（has_risk=true）或特定工具逻辑决定。
       // v3.2.1 修复：移除 tool.dangerous → hasRisk 的自动映射，
@@ -332,7 +335,7 @@ export class ToolRunner {
         taskId: opts.taskId,
         timestamp: Date.now(),
         toolName: tool.name,
-        safetyLevel: tool.safetyLevel,
+        safetyLevel: effectiveSafetyLevel(tool, opts.args),
         toolCallId: opts.toolCallId,
         argsJson: safeStringify(opts.args),
       };
@@ -451,7 +454,7 @@ export class ToolRunner {
         taskId: opts.taskId,
         timestamp: Date.now(),
         toolName: tool.name,
-        safetyLevel: tool.safetyLevel,
+        safetyLevel: effectiveSafetyLevel(tool, opts.args),
         toolCallId: opts.toolCallId,
         ok: result.ok,
         resultPreview: truncate(result.content ?? '', 2000),
@@ -470,7 +473,7 @@ export class ToolRunner {
       const auditEntry: ApprovalAuditEntry = {
         timestamp: new Date().toISOString(),
         toolName: tool.name,
-        safetyLevel: tool.safetyLevel,
+        safetyLevel: effectiveSafetyLevel(tool, opts.args),
         // 交互类工具虽然策略表算出 'confirm'，但它没走审批门（执行本身即征询），
         // 记成 'confirm' 会让审计日志读起来像「用户确认过」。记 'auto' 才是事实。
         decision: needsApproval

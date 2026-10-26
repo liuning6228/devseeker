@@ -19,6 +19,7 @@
  */
 
 import type { Message } from '../../providers/types.js';
+import type { BrowserVerify } from '../browser/verify-parse.js';
 import { EDIT_TOOL_NAMES } from '../tools/edit-tools.js';
 
 /**
@@ -104,6 +105,14 @@ export interface SubagentResult {
    * 也能在子代理失败时知道它停在哪一步。
    */
   commandsRun?: readonly string[];
+  /**
+   * MM-6 · Browser 子代理结尾 `<browser_verify>` 块的解析结果。
+   *
+   * 只有 `type === 'Browser'` 的子代理会被解析（其他角色没有这个契约，
+   * 在它们的总结里搜同名标签只会搜到模型复述的模板）。
+   * 主 loop 据此置位 `browser-verify` 证据（verdict=pass 才算数）。
+   */
+  browserVerify?: BrowserVerify;
 }
 
 export interface SubagentRunStats {

@@ -126,6 +126,10 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set<string>([
   'todo_write',
   'Agent',
   'skill',
+  // 运行时验证（MM-3）· 唯一入口是聚合 `browser`：core 档位不暴露 7 个
+  // `browser_*` 单用途工具（每份 schema 都要占 tool 定义预算，且模型要在 7 个名字里选）。
+  // 它的静态 safetyLevel 是 external（最严），写类 operation 仍会走审批门。
+  'browser',
   // 记忆
   'update_memory',
   'search_memory',

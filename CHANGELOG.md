@@ -5,6 +5,74 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-10-26
+
+M9/M10 能力批次：真实浏览器的“看得见 + 点得准 + 有证据”闭环（B0～B3），及批次后复查优化与全栈评审收口。
+
+### Added
+
+- **B0 · page 会话与证据通道**（`src/core/browser/cdp-client.ts`、`session.ts`、`src/core/verification/ui-evidence.ts`、`gate.ts`）：
+  `CdpClient` 新增 `sendTo(sessionId, ...)` + 事件可选 `sessionId` 过滤，`BrowserSession` 新增 `ensurePageSession()/attachPage()/pageSend()`
+  —— 此前 `Page.*` 与 `Log/Runtime.enable` 全发到 **browser 级**会话，导致导航报 `-32601`、`browser_console` 在真机上**永远返回“无错误”**。
+  同时补齐“浏览器证据”状态机（截图 / console 干净 / 断言 / 不可用）与 gate 信号，让前端类任务不再因“缺证据”必然误报。
+- **B1 · 视觉回路（图像回灌）**（`src/core/task/loop.ts` + `src/core/tools/browser.ts`）：截图改为 **JPEG、长边 ≤1280**（`SCREENSHOT_MAX_EDGE`），
+  按轮次 FIFO 回灌给模型（`attachTurnImages`，默认每任务 8 张，`devSeeker.vision.maxImagesPerTask` 可调）；
+  截图**不塞进工具消息**（否则历史里重复计费），而是附在下一轮用户消息前。
+- **B2 · 聚合 `browser` 工具**（`src/core/tools/browser.ts`、`src/core/browser/page-ops.ts`、`src/core/tools/safety-level.ts`）：
+  7 个 `browser_*` 工具合并为 1 个 `browser{operation}`（16 个 operation），对齐既有“聚合 `lsp`”决策；
+  新增 `ITool.resolveSafetyLevel?(args)` 钩子让**同一工具按 operation 分级**（`snapshot/console/tabs/wait/scroll` 只读免审批，
+  `click/type/navigate/evaluate` 走 external 审批），“记住”键细化为 `approval:<tool>:<operation>`——否则一次记住等于放行全部操作。
+  定位改为**页面内 `data-devseeker-ref` 持久映射 + 视口坐标**（不依赖 `backendNodeId`，navigate 后不会失效），
+  点击前先滚到视口中央再取框；`snapshot` 附 DOM 文本摘要，`look` 提供 SoM（截图 + 视口内编号叠图）供模型“看屏幕”。
+- **B3 · 证据回流**（`src/core/browser/verify-parse.ts`、`src/core/subagent/runner.ts`、`src/core/tools/agent.ts`）：
+  Browser 子代理在结尾输出 `<browser_verify>{...}</browser_verify>`，解析为 `SubagentResult.browserVerify` 并经 `display.browserVerify`
+  喂进主代理的证据状态机——**只认证据不认宣言**：`verdict:"pass"` 但断言有失败/有 console 错误一律降级 fail；
+  结构化 fail 具有**一票否决**权（防止主代理自己的“截图看起来正常”盖过子代理的失败结论）。
+
+### Fixed
+
+- **批次后复查优化（R1–R3）**：
+  - **R1 事件缓冲上限**：console/network 事件缓冲原为无界数组，HMR 失败/404 能在几秒内刷出上千条（内存 + 回传上下文双爆）
+    → 各保留最近 200 条，丢弃数单独记账并按“剩余 + 丢弃”报真实条数（附提示行，不低估严重程度）
+  - **R2 prompt 覆盖**：`BROWSER_PROMPT` 只列了 8 个 operation，模型不知道 `scroll`/`tabs`/`tab_switch` 存在
+    → 按 read/write 分组列全 16 个，并加测试断言“每个 operation 都出现在 prompt 中”
+  - **R3 安全边界披露**：子代理的写类浏览器操作不弹审批（既定产品决策）已写入路线图与本文，不改行为
+- **全栈 codereview 收口（2 P0 / 4 P1 / 4 P2）**：
+  - **P0 视觉回灌打爆纯文本模型**：`maxImagesPerTask` 只看配置不看 provider 能力 → 纯文本模型收到 `image_url` 被上游 400；
+    改为同时要求 `provider.capabilities` 含 `vision`，并一次性告知模型“截图因模型不支持视觉而未附图”
+  - **P0 验证门可被模板回显绕过**：`<browser_verify>` 的 verdict 正则不要求右引号闭合，模型**原样复述 prompt 模板**即被判 pass；
+    改为：正则要求闭合引号、坏 JSON 只采信 fail/unverified、合法 JSON 的 pass 必须至少一条通过断言（否则降 unverified）
+  - **P1 `evalFailed` 只增不减**：一次 evaluate 报错会永久污染证据态 → 成功时复位
+  - **P1 smooth scroll 点错元素**：`scrollIntoView` 默认动画下紧跟的取框读到滚动前坐标 → 显式 `behavior:'instant'`（取框与滚动两处）
+  - **P1 Enter 不提交**：`rawKeyDown` 不产生 keypress/char，表单 Enter 隐式提交失效 → Enter/空格改 `keyDown` + `text`
+  - **P1 重连后 console 恒 0（假阴性）**：订阅状态跨连接持久，重连后新连接上 Log/Runtime 未 enable → 加**连接纪元**
+    （`BrowserSession.epoch` + `disposeStale()`，重连与关闭共用并回收旧 client/旧进程），controller 记 `boundEpoch` 后重建订阅
+  - **P2 console 双通道冒充**：`consoleDomainsReady` 由 `Log||Runtime` 改为只看 `Runtime`，Log 通道状态写入能力说明
+  - **P2 prepare 并发双订阅**：并行子代理共享面板上的单例 controller → `prepare` 记忆化
+- **收尾评审（对修复本身再评）新增 3 P1 / 4 P2，已修 5 项**：
+  - **P1 `tabs` 发错会话**：`Target.getTargets` 是 browser 域命令，却走了 page 视图的 `send` → 真机必然 `-32601`；改为 browser 级 client
+  - **P1 构建证据假阳性**：`buildSucceeded` 原先在 bash 返回 ok 时就置位，而后台 bash 无论成败都返回 ok、前台“进程 0 退出 + 输出有错”也算 ok
+    → 改为只由 `absorbTestOutput` 的解析结论下发（passed 置位、failed/不可解析回滚），并新增 `hasBuildSucceeded()` 供审计
+  - **P1 console 脏态可被洗白**：`display.consoleErrors` 是 drain 增量，读两次（先 3 条后 0 条）会把脏页面当干净页
+    → 拆为 `consoleChecked` + `consoleDirty`（任务内粘滞，仅导航后清）
+  - **P2 evaluate 语义失真**：审批拒绝被当“断言失败”，而任意 `1+1` 又能清掉真否决
+    → 只认 `BROWSER_EVAL_THREW` 与 `display.evalResult` 的**严格布尔**
+  - **P2 prepare 并发双订阅**：`tab_switch` 与其它工具并行时，in-flight 的 `doPrepare` 会在 reset 后仍置 `subscribed`
+    → `switchTo` 先等上一次 prepare，`doPrepare` 末尾比对 target/session 后才挂监听
+  - 附带修掉一个时序窗口：`resetVerificationState` 的 testPlan 预热原为 `void`，模型**首轮**就跑测试/构建时信号会丢 → 改为 `await`
+- 回归测试 +7 例（`tabs` 会话归属、`evaluate` 布尔回传、console 粘滞与导航重置、evaluate 失败语义、`buildSucceeded` 三态），
+  全量 vitest **3412 passed**（242 文件，2 skipped），`tsc --noEmit` 无错误
+
+### Known limitations
+
+- **后台子代理的证据不入状态机**：`isBackground` 的 Browser 子代理结果只回文本，其 fail 不会触发一票否决（待产品确认后改）
+- **旧审批策略对聚合名不命中**：`approval-policy.yaml` 里 `browser_*` 规则对聚合名 `browser` 不再匹配（方向是放宽为弹审批，不是静默放行），
+  需自行改写为 `browser*`
+- **page target 被外部关闭后无自愈**：用户在浏览器里手动关掉当前标签页时，旧 sessionId 会持续报 “Session not found”，
+  需 `tab_switch` 或重连才恢复（后续可在 `Target.detachedFromTarget` 上补自动 forget）
+- **并行子代理的 verdict 相互覆盖**：同一轮两个 Browser 子代理一 fail 一 pass 时，后到的 pass 会清掉先到的否决
+  （需记录 verdict 来源才能区分，属行为变更，暂记为边界）
+
 ## [1.1.0] - 2026-10-25
 
 M8 能力批次：BM25 词法融合、命令安全去绕过、security_scan 污点/SBOM 增强、检索召回增益基线，及批次代码评审收口。

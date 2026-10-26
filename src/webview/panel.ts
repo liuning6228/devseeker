@@ -76,6 +76,7 @@ import {
 import { TaskLoop } from '../core/task/loop.js';
 import { resolveAgentSampling, resolveOutputReserve } from '../core/task/agent-defaults.js';
 import { ToolRegistry, ToolRunner } from '../core/tools/registry.js';
+import { effectiveSafetyLevel, approvalMemoryKey } from '../core/tools/safety-level.js';
 import { checkCommandParseComplete } from '../core/tools/bash.js';
 import { classifyCommand } from '../core/tools/safety-classifier.js';
 import {
@@ -452,6 +453,8 @@ export class DualMindChatPanel {
     {
       resolve: (r: { approved: boolean; remember?: boolean; redirected?: boolean }) => void;
       toolName: string;
+      /** 审批"记住"的键（聚合工具含 operation；见 tools/safety-level.ts） */
+      memoryKey: string;
       command?: string;
       cwd?: string;
       /** 用户点 Stop 时解除挂起（与 askPending 同构，避免 TaskLoop 永久挂死） */
@@ -3039,6 +3042,10 @@ export class DualMindChatPanel {
         config: verificationConfig,
         graphIndex: this.verificationGraphIndex(),
       },
+      // MM-2 · 视觉回路：browser 工具截图随下一轮回灌模型（0 = 关闭）
+      vision: {
+        maxImagesPerTask: cfg.get<number>('vision.maxImagesPerTask', 8),
+      },
       // S2 · DebugModeGate
       debugModeGate: (toolName: string) => {
         const mode = this.modeManager.getCurrent();
@@ -3988,8 +3995,10 @@ export class DualMindChatPanel {
    * 不设超时，用户不点击就一直等待。
    */
   private approvalGate: ToolApprovalGate = async ({ tool, args, ctx, reason, command, commandSafety, allowRemember }) => {
-    // 会话内已记住 → 跳过审批
-    const memoryKey = `approval:${tool.name}`;
+    // 会话内已记住 → 跳过审批。
+    // 键必须含 operation：否则放行 `browser{operation:'snapshot'}` 会把同一工具的
+    // `evaluate`/`navigate` 一并放行（R20）。单用途工具的键保持原样。
+    const memoryKey = approvalMemoryKey(tool.name, args);
     if (this.approvedExternalTools.has(memoryKey)) return { approved: true };
 
     // 任务已被中止 → 不弹卡片，直接拒绝
@@ -4023,7 +4032,9 @@ export class DualMindChatPanel {
       requestId,
       toolCallId: ctx.toolCallId,
       toolName: tool.name,
-      safetyLevel: tool.safetyLevel ?? 'confirm',
+      // MM-3 · 按参数求级别：聚合工具的 snapshot 是 read_only，evaluate 是 external。
+      // 若直接用 tool.safetyLevel（最严的 external），卡片会把只读操作也标成高风险。
+      safetyLevel: effectiveSafetyLevel(tool, args),
       riskLevel,
       reason,
       command,
@@ -4044,6 +4055,7 @@ export class DualMindChatPanel {
       this.approvalPending.set(requestId, {
         resolve,
         toolName: tool.name,
+        memoryKey,
         command: command ?? undefined,
         cwd: (args as Record<string, unknown>)?.cwd as string | undefined,
         onAbort,
@@ -5967,8 +5979,7 @@ export class DualMindChatPanel {
     this.approvalPending.delete(requestId);
     this.detachApprovalAbort(entry);
     if (decision === 'remember') {
-      const memoryKey = `approval:${entry.toolName}`;
-      this.approvedExternalTools.add(memoryKey);
+      this.approvedExternalTools.add(entry.memoryKey);
       entry.resolve({ approved: true, remember: true });
     } else if (decision === 'allow_once') {
       entry.resolve({ approved: true });

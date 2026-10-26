@@ -34,6 +34,8 @@ interface CdpResponseFrame {
 interface CdpEventFrame {
   method: string;
   params?: Record<string, unknown>;
+  /** page/iframe 事件帧会带上所属 session（flatten attach） */
+  sessionId?: string;
 }
 
 export interface CdpClientOptions {
@@ -139,30 +141,49 @@ export class CdpClient {
     }
     // 事件帧：有 method、无 id
     if (typeof frame.method === 'string') {
-      const set = this.listeners.get(frame.method);
-      if (set) {
-        const params = (frame.params ?? {}) as Record<string, unknown>;
-        for (const cb of [...set]) {
-          try {
-            cb(params);
-          } catch {
-            /* 单个监听异常不影响其他 */
-          }
-        }
-      }
+      this.dispatchEvent(frame.method, (frame.params ?? {}) as Record<string, unknown>, frame.sessionId);
     }
   }
 
   /**
    * 发送一条 CDP 命令，返回 result。
    * 断连 / 超时 / error 帧 → reject。
+   *
+   * 刻意**不给本方法加 sessionId 参数**：第三参已是 `timeoutMs`，再加一个位置参数
+   * 会与 `send(m, p, 30000)` 产生重载歧义。需要 page 级命令请用 `sendTo()`。
    */
   send(method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<unknown> {
+    return this.sendRaw(method, params, timeoutMs);
+  }
+
+  /**
+   * 向指定 session（`Target.attachToTarget{flatten:true}` 的返回值）发送命令。
+   *
+   * 真实浏览器上 `Page.*` / `Runtime.*` / `Log` 事件都属于 page 会话；
+   * 发到 browser 级会话会得到 `-32601 'Page.navigate' wasn't found`（B1 阻断根因）。
+   */
+  sendTo(
+    sessionId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    return this.sendRaw(method, params, timeoutMs, sessionId);
+  }
+
+  private sendRaw(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+    sessionId?: string,
+  ): Promise<unknown> {
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('CdpClient: not connected'));
     }
     const id = this.nextId++;
     const ms = timeoutMs ?? this.defaultTimeoutMs;
+    const frame: Record<string, unknown> = { id, method, params };
+    if (sessionId) frame['sessionId'] = sessionId;
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) {
@@ -170,21 +191,50 @@ export class CdpClient {
         }
       }, ms);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws!.send(JSON.stringify({ id, method, params }));
+      this.ws!.send(JSON.stringify(frame));
     });
   }
 
-  /** 订阅事件；返回取消订阅函数 */
-  on(event: string, cb: EventListener): () => void {
-    let set = this.listeners.get(event);
+  /**
+   * 订阅事件；返回取消订阅函数。
+   *
+   * 第三参 `sessionId` 用于**区分 target**（`Target.attachToTarget{flatten}` 之后，
+   * page 级事件会带 `sessionId`）。不传 = 订阅所有 session 的同名事件（旧行为）。
+   * 注意：响应帧仍按 `id` 路由，与 session 无关。
+   */
+  on(event: string, cb: EventListener, sessionId?: string): () => void {
+    const key = this.listenerKey(event, sessionId);
+    let set = this.listeners.get(key);
     if (!set) {
       set = new Set();
-      this.listeners.set(event, set);
+      this.listeners.set(key, set);
     }
     set.add(cb);
     return () => {
       set!.delete(cb);
     };
+  }
+
+  private listenerKey(event: string, sessionId?: string): string {
+    return `${sessionId ?? ''}\u0000${event}`;
+  }
+
+  /** 按事件所属 session 派发：先派给精确监听，再派给全局监听（保持旧行为） */
+  private dispatchEvent(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    const keys = sessionId
+      ? [this.listenerKey(method, sessionId), this.listenerKey(method)]
+      : [this.listenerKey(method)];
+    for (const key of keys) {
+      const set = this.listeners.get(key);
+      if (!set) continue;
+      for (const cb of [...set]) {
+        try {
+          cb(params);
+        } catch {
+          /* 单个监听异常不影响其他 */
+        }
+      }
+    }
   }
 
   /** 幂等关闭：拒绝所有在途命令并关 socket */
