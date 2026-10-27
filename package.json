@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -265,978 +265,978 @@
         }
       },
       {
-      "title": "DevSeeker",
-      "properties": {
-        "devSeeker.models.llm.level1.provider": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek",
-            "openai",
-            "qwen",
-            "qwen-code",
-            "anthropic",
-            "openrouter",
-            "ollama",
-            "minimax",
-            "kimi",
-            "custom-openai"
-          ],
-          "default": "",
-          "description": "LLM 主力模型（Level 1）的 Provider 类型（留空=未配置）"
-        },
-        "devSeeker.models.llm.level1.model": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek-v4-flash",
-            "deepseek-v4-pro",
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gpt-4.1",
-            "gpt-4.1-mini",
-            "o3",
-            "o4-mini",
-            "qwen-plus",
-            "qwen-max",
-            "qwen-turbo",
-            "qwen3-coder-plus",
-            "qwen3-coder-flash",
-            "qwen3-235b-a22b",
-            "qwen3-32b",
-            "qwq-plus",
-            "claude-sonnet-4-6",
-            "claude-opus-4-6",
-            "claude-sonnet-4-5-20250929",
-            "claude-3-5-sonnet-20241022",
-            "deepseek/deepseek-v4-flash:free",
-            "deepseek/deepseek-r1:free",
-            "qwen/qwen3-coder:free",
-            "meta-llama/llama-3.3-70b-instruct:free",
-            "MiniMax-M3",
-            "MiniMax-M2.7",
-            "MiniMax-M2.5",
-            "kimi-k3",
-            "kimi-k2"
-          ],
-          "enumDescriptions": [
-            "（未配置）",
-            "DeepSeek V4 Flash · 高并发低成本，1M 上下文（推荐主力）",
-            "DeepSeek V4 Pro · 复杂推理/编码任务",
-            "OpenAI GPT-4o · 多模态旗舰",
-            "OpenAI GPT-4o-mini · 高性价比",
-            "OpenAI GPT-4.1 · 最新旗舰",
-            "OpenAI GPT-4.1-mini · 最新轻量",
-            "OpenAI o3 · 强推理",
-            "OpenAI o4-mini · 轻量推理",
-            "Qwen Plus · 均衡性能",
-            "Qwen Max · 旗舰",
-            "Qwen Turbo · 快速",
-            "Qwen3 Coder Plus · 1M 上下文编码（免费）",
-            "Qwen3 Coder Flash · 1M 上下文编码（免费）",
-            "Qwen3 235B MoE · 开源旗舰（Thinking）",
-            "Qwen3 32B · 开源强力（Thinking）",
-            "QwQ Plus · 推理模型（免费）",
-            "Claude Sonnet 4.6 · Anthropic 最新",
-            "Claude Opus 4.6 · Anthropic 旗舰",
-            "Claude Sonnet 4.5",
-            "Claude 3.5 Sonnet",
-            "DeepSeek V4 Flash (via OpenRouter, 免费)",
-            "DeepSeek R1 (via OpenRouter, 免费)",
-            "Qwen3 Coder (via OpenRouter, 免费)",
-            "Llama 3.3 70B (via OpenRouter, 免费)",
-            "MiniMax M3 · 1M 上下文最新旗舰",
-            "MiniMax M2.7 · 自我迭代",
-            "MiniMax M2.5 · 高性价比",
-            "Kimi K3 · 2.8T 参数 1M 上下文旗舰",
-            "Kimi K2"
-          ],
-          "default": "",
-          "description": "LLM Level 1 模型名称（留空则回落到所选 Provider 的默认模型；如需自定义模型请通过 DevSeeker 面板输入）"
-        },
-        "devSeeker.models.llm.level1.apiKey": {
-          "type": "string",
-          "default": "",
-          "description": "LLM Level 1 API Key",
-          "scope": "application"
-        },
-        "devSeeker.models.llm.level1.apiKeys": {
-          "type": "array",
-          "items": {
-            "type": "string"
+        "title": "DevSeeker",
+        "properties": {
+          "devSeeker.models.llm.level1.provider": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek",
+              "openai",
+              "qwen",
+              "qwen-code",
+              "anthropic",
+              "openrouter",
+              "ollama",
+              "minimax",
+              "kimi",
+              "custom-openai"
+            ],
+            "default": "",
+            "description": "LLM 主力模型（Level 1）的 Provider 类型（留空=未配置）"
           },
-          "default": [],
-          "description": "LLM Level 1 备用 API Key 列表（429 时同级轮换，全部耗尽才降级）",
-          "scope": "application"
-        },
-        "devSeeker.models.llm.level1.baseUrl": {
-          "type": "string",
-          "default": "",
-          "description": "LLM Level 1 Base URL（留空则回落到所选 Provider 的默认端点）"
-        },
-        "devSeeker.models.llm.level1.reasoningModel": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek-v4-pro",
-            "o3",
-            "o4-mini",
-            "qwq-plus",
-            "qwen3-235b-a22b",
-            "qwen3-32b",
-            "deepseek/deepseek-r1:free",
-            "openai/o3:free",
-            "qwen/qwq-32b:free",
-            "MiniMax-M3",
-            "kimi-k3"
-          ],
-          "enumDescriptions": [
-            "（不使用推理模型）",
-            "DeepSeek V4 Pro · 复杂推理/编码",
-            "OpenAI o3 · 强推理",
-            "OpenAI o4-mini · 轻量推理",
-            "QwQ Plus · Qwen 推理（免费）",
-            "Qwen3 235B · 开源旗舰 Thinking",
-            "Qwen3 32B · 开源 Thinking",
-            "DeepSeek R1 (via OpenRouter, 免费)",
-            "OpenAI o3 (via OpenRouter, 免费)",
-            "QwQ 32B (via OpenRouter, 免费)",
-            "MiniMax M3 · 1M 上下文强推理",
-            "Kimi K3 · 2.8T 强推理"
-          ],
-          "default": "",
-          "description": "LLM Level 1 推理模型（留空则回落到所选 Provider 的默认推理模型，该 Provider 无默认时不使用推理模型）"
-        },
-        "devSeeker.models.llm.level1.contextWindow": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "description": "LLM Level 1 上下文窗口大小（token 数）。0 = 使用 Provider 默认值（DeepSeek 1M / OpenAI 128K / Anthropic 200K）。设置后覆盖 Provider 硬编码值，适用于自定义模型。"
-        },
-        "devSeeker.models.llm.level2.provider": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek",
-            "openai",
-            "qwen",
-            "qwen-code",
-            "anthropic",
-            "openrouter",
-            "ollama",
-            "minimax",
-            "kimi",
-            "custom-openai"
-          ],
-          "default": "",
-          "description": "LLM 备选模型（Level 2）的 Provider 类型（留空=不配置）"
-        },
-        "devSeeker.models.llm.level2.model": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek-v4-pro",
-            "deepseek-v4-flash",
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gpt-4.1",
-            "o3",
-            "o4-mini",
-            "qwen-plus",
-            "qwen-max",
-            "qwen3-coder-plus",
-            "qwen3-coder-flash",
-            "qwen3-235b-a22b",
-            "qwen3-32b",
-            "qwq-plus",
-            "claude-sonnet-4-6",
-            "claude-opus-4-6",
-            "claude-3-5-sonnet-20241022",
-            "deepseek/deepseek-r1:free",
-            "deepseek/deepseek-v4-flash:free",
-            "qwen/qwen3-coder:free",
-            "MiniMax-M3",
-            "MiniMax-M2.7",
-            "kimi-k3",
-            "kimi-k2"
-          ],
-          "default": "",
-          "description": "LLM Level 2 模型名称（留空则回落到所选 Provider 的默认模型；推荐 deepseek-v4-pro 作为备选）"
-        },
-        "devSeeker.models.llm.level2.apiKey": {
-          "type": "string",
-          "default": "",
-          "description": "LLM Level 2 API Key",
-          "scope": "application"
-        },
-        "devSeeker.models.llm.level2.apiKeys": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "devSeeker.models.llm.level1.model": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek-v4-flash",
+              "deepseek-v4-pro",
+              "gpt-4o",
+              "gpt-4o-mini",
+              "gpt-4.1",
+              "gpt-4.1-mini",
+              "o3",
+              "o4-mini",
+              "qwen-plus",
+              "qwen-max",
+              "qwen-turbo",
+              "qwen3-coder-plus",
+              "qwen3-coder-flash",
+              "qwen3-235b-a22b",
+              "qwen3-32b",
+              "qwq-plus",
+              "claude-sonnet-4-6",
+              "claude-opus-4-6",
+              "claude-sonnet-4-5-20250929",
+              "claude-3-5-sonnet-20241022",
+              "deepseek/deepseek-v4-flash:free",
+              "deepseek/deepseek-r1:free",
+              "qwen/qwen3-coder:free",
+              "meta-llama/llama-3.3-70b-instruct:free",
+              "MiniMax-M3",
+              "MiniMax-M2.7",
+              "MiniMax-M2.5",
+              "kimi-k3",
+              "kimi-k2"
+            ],
+            "enumDescriptions": [
+              "（未配置）",
+              "DeepSeek V4 Flash · 高并发低成本，1M 上下文（推荐主力）",
+              "DeepSeek V4 Pro · 复杂推理/编码任务",
+              "OpenAI GPT-4o · 多模态旗舰",
+              "OpenAI GPT-4o-mini · 高性价比",
+              "OpenAI GPT-4.1 · 最新旗舰",
+              "OpenAI GPT-4.1-mini · 最新轻量",
+              "OpenAI o3 · 强推理",
+              "OpenAI o4-mini · 轻量推理",
+              "Qwen Plus · 均衡性能",
+              "Qwen Max · 旗舰",
+              "Qwen Turbo · 快速",
+              "Qwen3 Coder Plus · 1M 上下文编码（免费）",
+              "Qwen3 Coder Flash · 1M 上下文编码（免费）",
+              "Qwen3 235B MoE · 开源旗舰（Thinking）",
+              "Qwen3 32B · 开源强力（Thinking）",
+              "QwQ Plus · 推理模型（免费）",
+              "Claude Sonnet 4.6 · Anthropic 最新",
+              "Claude Opus 4.6 · Anthropic 旗舰",
+              "Claude Sonnet 4.5",
+              "Claude 3.5 Sonnet",
+              "DeepSeek V4 Flash (via OpenRouter, 免费)",
+              "DeepSeek R1 (via OpenRouter, 免费)",
+              "Qwen3 Coder (via OpenRouter, 免费)",
+              "Llama 3.3 70B (via OpenRouter, 免费)",
+              "MiniMax M3 · 1M 上下文最新旗舰",
+              "MiniMax M2.7 · 自我迭代",
+              "MiniMax M2.5 · 高性价比",
+              "Kimi K3 · 2.8T 参数 1M 上下文旗舰",
+              "Kimi K2"
+            ],
+            "default": "",
+            "description": "LLM Level 1 模型名称（留空则回落到所选 Provider 的默认模型；如需自定义模型请通过 DevSeeker 面板输入）"
           },
-          "default": [],
-          "description": "LLM Level 2 备用 API Key 列表（429 时同级轮换）",
-          "scope": "application"
-        },
-        "devSeeker.models.llm.level2.baseUrl": {
-          "type": "string",
-          "default": "",
-          "description": "LLM Level 2 Base URL（留空则回落到所选 Provider 的默认端点）"
-        },
-        "devSeeker.models.llm.level2.reasoningModel": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek-v4-pro",
-            "o3",
-            "o4-mini",
-            "qwq-plus",
-            "qwen3-235b-a22b",
-            "qwen3-32b",
-            "deepseek/deepseek-r1:free",
-            "MiniMax-M3",
-            "kimi-k3"
-          ],
-          "enumDescriptions": [
-            "（不使用推理模型）",
-            "DeepSeek V4 Pro · 复杂推理/编码",
-            "OpenAI o3 · 强推理",
-            "OpenAI o4-mini · 轻量推理",
-            "QwQ Plus · Qwen 推理（免费）",
-            "Qwen3 235B · 开源旗舰 Thinking",
-            "Qwen3 32B · 开源 Thinking",
-            "DeepSeek R1 (via OpenRouter, 免费)",
-            "MiniMax M3 · 1M 上下文强推理",
-            "Kimi K3 · 2.8T 强推理"
-          ],
-          "default": "",
-          "description": "LLM Level 2 推理模型（留空则回落到所选 Provider 的默认推理模型；推荐 deepseek-v4-pro）"
-        },
-        "devSeeker.models.llm.level2.contextWindow": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "description": "LLM Level 2 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
-        },
-        "devSeeker.models.llm.level3.provider": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek",
-            "openai",
-            "qwen",
-            "qwen-code",
-            "anthropic",
-            "openrouter",
-            "ollama",
-            "minimax",
-            "kimi",
-            "custom-openai"
-          ],
-          "default": "",
-          "description": "LLM 兜底模型（Level 3）的 Provider 类型（留空=不配置，推荐 Ollama）"
-        },
-        "devSeeker.models.llm.level3.model": {
-          "type": "string",
-          "enum": [
-            "",
-            "llama3",
-            "llama3.1",
-            "llama3.2",
-            "deepseek-r1",
-            "deepseek-v4-flash",
-            "qwen3-8b",
-            "qwen3-14b",
-            "qwen3-32b",
-            "qwen2.5-coder-7b-instruct",
-            "mistral",
-            "codellama",
-            "phi3",
-            "gemma2"
-          ],
-          "default": "",
-          "description": "LLM Level 3 模型名称（留空则回落到所选 Provider 的默认模型；推荐 Ollama 本地部署，如 llama3）"
-        },
-        "devSeeker.models.llm.level3.apiKey": {
-          "type": "string",
-          "default": "",
-          "description": "LLM Level 3 API Key（Ollama 留空）",
-          "scope": "application"
-        },
-        "devSeeker.models.llm.level3.apiKeys": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "devSeeker.models.llm.level1.apiKey": {
+            "type": "string",
+            "default": "",
+            "description": "LLM Level 1 API Key",
+            "scope": "application"
           },
-          "default": [],
-          "description": "LLM Level 3 备用 API Key 列表（429 时同级轮换）",
-          "scope": "application"
-        },
-        "devSeeker.models.llm.level3.baseUrl": {
-          "type": "string",
-          "default": "",
-          "description": "LLM Level 3 Base URL（留空则回落到所选 Provider 的默认端点，Ollama 为 http://localhost:11434/v1）"
-        },
-        "devSeeker.models.llm.level3.reasoningModel": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek-r1",
-            "qwq-32b",
-            "deepseek/deepseek-r1:free"
-          ],
-          "enumDescriptions": [
-            "（不使用推理模型）",
-            "DeepSeek R1 · 本地部署",
-            "QwQ 32B · 本地部署",
-            "DeepSeek R1 (via OpenRouter, 免费)"
-          ],
-          "default": "",
-          "description": "LLM Level 3 推理模型（可选；Ollama 本地可选 deepseek-r1 或 qwq-32b）"
-        },
-        "devSeeker.models.llm.level3.contextWindow": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "description": "LLM Level 3 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
-        },
-        "devSeeker.models.vllm.level1.provider": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek",
-            "openai",
-            "qwen",
-            "qwen-code",
-            "anthropic",
-            "openrouter",
-            "ollama",
-            "minimax",
-            "kimi",
-            "custom-openai"
-          ],
-          "default": "",
-          "description": "VLLM 主力视觉模型（Level 1）的 Provider 类型（留空=未配置）"
-        },
-        "devSeeker.models.vllm.level1.model": {
-          "type": "string",
-          "enum": [
-            "",
-            "qwen-vl-max-latest",
-            "qwen-vl-max",
-            "qwen-vl-plus-latest",
-            "qwen-vl-plus",
-            "gpt-4o",
-            "gpt-4o-mini",
-            "claude-sonnet-4-6",
-            "claude-3-5-sonnet-20241022",
-            "llava",
-            "bakllava",
-            "kimi-k3"
-          ],
-          "enumDescriptions": [
-            "（未配置）",
-            "Qwen VL Max · 视觉旗舰（推荐）",
-            "Qwen VL Max",
-            "Qwen VL Plus · 视觉均衡",
-            "Qwen VL Plus",
-            "OpenAI GPT-4o · 多模态",
-            "OpenAI GPT-4o-mini · 轻量多模态",
-            "Claude Sonnet 4.6 · 视觉",
-            "Claude 3.5 Sonnet · 视觉",
-            "LLaVA · 开源视觉（Ollama）",
-            "BakLLaVA · 开源视觉（Ollama）",
-            "Kimi K3 · 2.8T 原生多模态"
-          ],
-          "default": "",
-          "description": "VLLM Level 1 视觉模型名称（留空则回落到所选 Provider 的默认视觉模型）"
-        },
-        "devSeeker.models.vllm.level1.apiKey": {
-          "type": "string",
-          "default": "",
-          "description": "VLLM Level 1 API Key",
-          "scope": "application"
-        },
-        "devSeeker.models.vllm.level1.apiKeys": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "devSeeker.models.llm.level1.apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "LLM Level 1 备用 API Key 列表（429 时同级轮换，全部耗尽才降级）",
+            "scope": "application"
           },
-          "default": [],
-          "description": "VLLM Level 1 备用 API Key 列表（429 时同级轮换）",
-          "scope": "application"
-        },
-        "devSeeker.models.vllm.level1.baseUrl": {
-          "type": "string",
-          "default": "",
-          "description": "VLLM Level 1 Base URL（留空则回落到所选 Provider 的默认端点）"
-        },
-        "devSeeker.models.vllm.level1.contextWindow": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "description": "VLLM Level 1 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
-        },
-        "devSeeker.models.vllm.level2.provider": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek",
-            "openai",
-            "qwen",
-            "qwen-code",
-            "anthropic",
-            "openrouter",
-            "ollama",
-            "minimax",
-            "kimi",
-            "custom-openai"
-          ],
-          "default": "",
-          "description": "VLLM 备选视觉模型（Level 2）的 Provider 类型（留空=不配置）"
-        },
-        "devSeeker.models.vllm.level2.model": {
-          "type": "string",
-          "enum": [
-            "",
-            "qwen-vl-plus",
-            "qwen-vl-plus-latest",
-            "qwen-vl-max",
-            "qwen-vl-max-latest",
-            "gpt-4o-mini",
-            "gpt-4o",
-            "claude-3-5-sonnet-20241022",
-            "llava"
-          ],
-          "default": "",
-          "description": "VLLM Level 2 视觉模型名称（留空则回落到所选 Provider 的默认视觉模型；推荐 qwen-vl-plus 作为备选）"
-        },
-        "devSeeker.models.vllm.level2.apiKey": {
-          "type": "string",
-          "default": "",
-          "description": "VLLM Level 2 API Key",
-          "scope": "application"
-        },
-        "devSeeker.models.vllm.level2.apiKeys": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "devSeeker.models.llm.level1.baseUrl": {
+            "type": "string",
+            "default": "",
+            "description": "LLM Level 1 Base URL（留空则回落到所选 Provider 的默认端点）"
           },
-          "default": [],
-          "description": "VLLM Level 2 备用 API Key 列表（429 时同级轮换）",
-          "scope": "application"
-        },
-        "devSeeker.models.vllm.level2.baseUrl": {
-          "type": "string",
-          "default": "",
-          "description": "VLLM Level 2 Base URL（留空则回落到所选 Provider 的默认端点）"
-        },
-        "devSeeker.models.vllm.level2.contextWindow": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "description": "VLLM Level 2 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
-        },
-        "devSeeker.models.vllm.level3.provider": {
-          "type": "string",
-          "enum": [
-            "",
-            "deepseek",
-            "openai",
-            "qwen",
-            "qwen-code",
-            "anthropic",
-            "openrouter",
-            "ollama",
-            "minimax",
-            "kimi",
-            "custom-openai"
-          ],
-          "default": "",
-          "description": "VLLM 兜底视觉模型（Level 3）的 Provider 类型（留空=不配置，推荐 Ollama）"
-        },
-        "devSeeker.models.vllm.level3.model": {
-          "type": "string",
-          "enum": [
-            "",
-            "llava",
-            "bakllava",
-            "moondream",
-            "minicpm-v",
-            "qwen-vl-plus",
-            "gpt-4o-mini"
-          ],
-          "default": "",
-          "description": "VLLM Level 3 视觉模型名称（留空则回落到所选 Provider 的默认视觉模型；推荐 Ollama 本地 llava）"
-        },
-        "devSeeker.models.vllm.level3.apiKey": {
-          "type": "string",
-          "default": "",
-          "description": "VLLM Level 3 API Key（Ollama 留空）",
-          "scope": "application"
-        },
-        "devSeeker.models.vllm.level3.apiKeys": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "devSeeker.models.llm.level1.reasoningModel": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek-v4-pro",
+              "o3",
+              "o4-mini",
+              "qwq-plus",
+              "qwen3-235b-a22b",
+              "qwen3-32b",
+              "deepseek/deepseek-r1:free",
+              "openai/o3:free",
+              "qwen/qwq-32b:free",
+              "MiniMax-M3",
+              "kimi-k3"
+            ],
+            "enumDescriptions": [
+              "（不使用推理模型）",
+              "DeepSeek V4 Pro · 复杂推理/编码",
+              "OpenAI o3 · 强推理",
+              "OpenAI o4-mini · 轻量推理",
+              "QwQ Plus · Qwen 推理（免费）",
+              "Qwen3 235B · 开源旗舰 Thinking",
+              "Qwen3 32B · 开源 Thinking",
+              "DeepSeek R1 (via OpenRouter, 免费)",
+              "OpenAI o3 (via OpenRouter, 免费)",
+              "QwQ 32B (via OpenRouter, 免费)",
+              "MiniMax M3 · 1M 上下文强推理",
+              "Kimi K3 · 2.8T 强推理"
+            ],
+            "default": "",
+            "description": "LLM Level 1 推理模型（留空则回落到所选 Provider 的默认推理模型，该 Provider 无默认时不使用推理模型）"
           },
-          "default": [],
-          "description": "VLLM Level 3 备用 API Key 列表（429 时同级轮换）",
-          "scope": "application"
-        },
-        "devSeeker.models.vllm.level3.baseUrl": {
-          "type": "string",
-          "default": "",
-          "description": "VLLM Level 3 Base URL（留空则回落到所选 Provider 的默认端点，Ollama 为 http://localhost:11434/v1）"
-        },
-        "devSeeker.models.vllm.level3.contextWindow": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "description": "VLLM Level 3 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
-        },
-        "devSeeker.maxTurns": {
-          "type": "integer",
-          "default": 150,
-          "minimum": 25,
-          "maximum": 500,
-          "description": "Agent 单次任务的最大循环轮次（防死循环上限）。长重构/跨多文件编辑场景建议 150–300；简单问答场景 25–50 即可。rc.4 从 25 提升默认值至 150。"
-        },
-        "devSeeker.agent.temperature": {
-          "type": "number",
-          "default": 0.2,
-          "minimum": 0,
-          "maximum": 2,
-          "description": "Agent 采样温度（默认 0.2）。编码代理场景需要高确定性：不设置时服务端默认多为 1.0，会导致同一需求重跑结果漂移、工具参数随机。调高可增加发散性。"
-        },
-        "devSeeker.agent.topP": {
-          "type": "number",
-          "default": 0.95,
-          "minimum": 0.01,
-          "maximum": 1,
-          "description": "Agent 采样 top_p（默认 0.95）。与 temperature 0.2 配合剪掉长尾低概率 token，同时保留代码词汇多样性。"
-        },
-        "devSeeker.agent.maxTokens": {
-          "type": "integer",
-          "default": 16384,
-          "minimum": 1024,
-          "maximum": 131072,
-          "description": "Agent 单次响应的最大输出 token 数（默认 16384）。不得低于上下文压缩的 outputReserve（16384），否则 write_file 一次写长文件会被 length 截断。"
-        },
-        "devSeeker.agent.reasoningEffort": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "low",
-            "medium",
-            "high"
-          ],
-          "enumDescriptions": [
-            "按任务复杂度自动分级（跨模块/新系统→high，多文件改造→medium，单文件小改→low）",
-            "最低推理强度，最快、省 token",
-            "中等推理强度",
-            "最高推理强度，慢但思考更充分"
-          ],
-          "default": "auto",
-          "description": "推理强度（reasoning_effort）。auto 时按任务复杂度自动分级；也可全局固定为 low/medium/high。端点不支持该参数时会自动熔断降级，不影响正常对话。"
-        },
-        "devSeeker.tools.profile": {
-          "type": "string",
-          "enum": [
-            "core",
-            "full"
-          ],
-          "enumDescriptions": [
-            "精简档位（推荐，约 17 个）：只暴露读-改-验闭环必需的工具，每个能力仅保留一个入口",
-            "全量档位：暴露全部工具（历史行为），用于 A/B 对比与一键回滚"
-          ],
-          "default": "core",
-          "description": "暴露给模型的工具档位（M2）。43 个工具常驻会让模型在 goto_definition / lsp / find_references 等功能重叠入口之间反复犹豫；core 只保留高频且不可替代的工具。切换后需新开一轮对话生效。"
-        },
-        "devSeeker.models.llm.level1.thinking": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "on",
-            "off"
-          ],
-          "default": "auto",
-          "description": "LLM Level 1 思考档位：auto/on 启用思考（端点不支持时自动熔断降级），off 完全关闭。"
-        },
-        "devSeeker.models.llm.level1.reasoningEffort": {
-          "type": "string",
-          "enum": [
-            "low",
-            "medium",
-            "high"
-          ],
-          "default": "medium",
-          "description": "LLM Level 1 推理强度（reasoning_effort）。"
-        },
-        "devSeeker.models.llm.level2.thinking": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "on",
-            "off"
-          ],
-          "default": "auto",
-          "description": "LLM Level 2 思考档位。"
-        },
-        "devSeeker.models.llm.level2.reasoningEffort": {
-          "type": "string",
-          "enum": [
-            "low",
-            "medium",
-            "high"
-          ],
-          "default": "medium",
-          "description": "LLM Level 2 推理强度。"
-        },
-        "devSeeker.models.llm.level3.thinking": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "on",
-            "off"
-          ],
-          "default": "auto",
-          "description": "LLM Level 3 思考档位。"
-        },
-        "devSeeker.models.llm.level3.reasoningEffort": {
-          "type": "string",
-          "enum": [
-            "low",
-            "medium",
-            "high"
-          ],
-          "default": "medium",
-          "description": "LLM Level 3 推理强度。"
-        },
-        "devSeeker.models.vllm.level1.thinking": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "on",
-            "off"
-          ],
-          "default": "auto",
-          "description": "VLLM Level 1 思考档位。"
-        },
-        "devSeeker.models.vllm.level1.reasoningEffort": {
-          "type": "string",
-          "enum": [
-            "low",
-            "medium",
-            "high"
-          ],
-          "default": "medium",
-          "description": "VLLM Level 1 推理强度。"
-        },
-        "devSeeker.models.vllm.level2.thinking": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "on",
-            "off"
-          ],
-          "default": "auto",
-          "description": "VLLM Level 2 思考档位。"
-        },
-        "devSeeker.models.vllm.level2.reasoningEffort": {
-          "type": "string",
-          "enum": [
-            "low",
-            "medium",
-            "high"
-          ],
-          "default": "medium",
-          "description": "VLLM Level 2 推理强度。"
-        },
-        "devSeeker.models.vllm.level3.thinking": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "on",
-            "off"
-          ],
-          "default": "auto",
-          "description": "VLLM Level 3 思考档位。"
-        },
-        "devSeeker.models.vllm.level3.reasoningEffort": {
-          "type": "string",
-          "enum": [
-            "low",
-            "medium",
-            "high"
-          ],
-          "default": "medium",
-          "description": "VLLM Level 3 推理强度。"
-        },
-        "devSeeker.subagent.writeEnabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "允许 Implement 子代理写工作区（M3）。开启后它的每次写入都走主会话同一审批门 + 同一 checkpoint 会话，可在 Changed Files / Checkpoints 面板审批与回滚；设为 false 则退化为只读，一键回退。"
-        },
-        "devSeeker.subagent.parallelLimit": {
-          "type": "integer",
-          "default": 3,
-          "minimum": 1,
-          "maximum": 8,
-          "description": "同一轮对话中最多并行的子代理（Agent 调用）数量（M3）。调高加快多子系统调研，但会同步抬高 provider 并发配额压力。"
-        },
-        "devSeeker.vision.maxImagesPerTask": {
-          "type": "integer",
-          "default": 8,
-          "minimum": 0,
-          "maximum": 30,
-          "description": "单个任务最多把多少张页面截图回灌给模型（视觉回路，MM-2）。0 = 关闭截图回灌（截图仍会保存为证据）。调高会让模型更了解画面，但同步增加图像 token 开销。"
-        },
-        "devSeeker.provider.promptCaching": {
-          "type": "boolean",
-          "default": true,
-          "description": "Anthropic 系前缀缓存（M7）。开启后给 system 块与 tools 末元素打 cache_control: ephemeral 断点，多轮之间复用上行前缀，显著降低输入成本；兼容端点不接受该形状时会自动熔断关闭。设为 false 可显式禁用。"
-        },
-        "devSeeker.verification.gate": {
-          "type": "string",
-          "enum": [
-            "off",
-            "soft",
-            "hard"
-          ],
-          "enumDescriptions": [
-            "关闭：改完即结束，行为与 0.7.5 及之前版本一致",
-            "软门（推荐）：改完未验证时向模型注入验证指令，由模型自行执行测试",
-            "硬门：软门失效后由程序直接派发 Verify 子代理跑测试并回灌结果"
-          ],
-          "default": "soft",
-          "description": "变更验证门（CVW）。代码被编辑后是否强制先跑验证再收尾。soft 复用主对话前缀缓存、成本最低；hard 在模型忽略提示时兜底派发子代理。"
-        },
-        "devSeeker.verification.maxFixRounds": {
-          "type": "integer",
-          "default": 3,
-          "minimum": 0,
-          "maximum": 10,
-          "description": "验证失败后允许的自动修复轮次上限。超限即放行并在回复中标注「未通过验证」，避免在同一失败上无限打转。"
-        },
-        "devSeeker.verification.fullSuite": {
-          "type": "boolean",
-          "default": false,
-          "description": "受影响测试全绿后是否再补跑一次全量测试。开启更稳但显著变慢，大仓库不建议开启。"
-        },
-        "devSeeker.verification.allowNewTests": {
-          "type": "boolean",
-          "default": true,
-          "description": "当变更文件没有对应的现有测试时，是否允许 Agent 新建最小测试用例（降级链 L2 补测级）。关闭则退回编译/类型检查验证。"
-        },
-        "devSeeker.locale": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "zh-cn",
-            "en"
-          ],
-          "enumDescriptions": [
-            "跟随 VS Code 界面语言（默认）",
-            "简体中文（源语言）",
-            "English"
-          ],
-          "default": "auto",
-          "markdownDescription": "用户可见文案语言（M7-7 i18n 收口，覆盖错误消息 / 设置说明等）。`auto` 跟随 VS Code 界面语言；其余为强制指定。中文为源语言，英文为覆盖层——未翻译的条目自动回退中文，不会因缺译崩界面。修改后需重载窗口生效。"
-        },
-        "devSeeker.logLevel": {
-          "type": "string",
-          "enum": [
-            "trace",
-            "debug",
-            "info",
-            "warn",
-            "error"
-          ],
-          "default": "info",
-          "description": "日志级别"
-        },
-        "devSeeker.checkpoints.gcDays": {
-          "type": "number",
-          "default": 7,
-          "minimum": 0,
-          "maximum": 365,
-          "description": "激活期后台清理 checkpoint 的天数阈值。老于该天数的 checkpoint 会被自动删除（0 = 关闭自动清理）。"
-        },
-        "devSeeker.checkpoints.migrateFromJson": {
-          "type": "boolean",
-          "default": true,
-          "description": "首次启动时自动将旧版 JSON 格式 checkpoint 迁移到 SQLite（.devseeker/data/devseeker-checkpoints.sqlite）。迁移完成后旧目录重命名为 .devseeker/checkpoints.migrated。"
-        },
-        "devSeeker.codebaseIndex.embedProvider": {
-          "type": "string",
-          "enum": [
-            "local-bert",
-            "dashscope",
-            "openai-compatible",
-            "ollama",
-            "bm25"
-          ],
-          "default": "local-bert",
-          "description": "Embedding 引擎：local-bert（默认，离线，Xenova/multilingual-e5-small，384 维）/ dashscope（需 API Key，text-embedding-v3，1024 维）/ openai-compatible（任意 OpenAI 兼容 /embeddings 端点：OpenAI / MiniMax / 硅基流动 / 火山引擎等，密钥用 embedApiKey，端点用 embedBaseUrl）/ ollama（本地 Ollama 服务，nomic-embed-text，768 维，零成本）/ bm25（零模型 lexical 保底，无需下载模型，冷启动 <1s，适合低配置机器 / CI / 隐私场景）。切换后会重建索引（向量库与 BM25 快照互不干扰）。注意：本平台缺少 onnxruntime 原生库时（典型是 macOS Intel / darwin-x64，上游自 1.26 起不再提供），local-bert 会自动降级为 bm25 并提示一次，无需手动切换。"
-        },
-        "devSeeker.codebaseIndex.localEmbeddingModel": {
-          "type": "string",
-          "enum": [
-            "e5-small",
-            "bge-small-zh-v1.5",
-            "e5-base"
-          ],
-          "default": "e5-small",
-          "markdownDescription": "仅当 `embedProvider=local-bert` 时生效（M7-6 检索档位）。选择本地 ONNX 嵌入模型档位：`e5-small`（默认，multilingual-e5-small，384 维，冷启动最快、体积最小）/ `bge-small-zh-v1.5`（**中文召回更优**，bge-small-zh-v1.5，512 维，体积与 e5-small 相近）/ `e5-base`（multilingual-e5-base，768 维，更强但更慢、体积约翻倍）。切换会失效旧向量索引并触发重建；切换前需先运行 `npm run download-model -- --model <档位>` 拉取对应离线模型（VSIX 打包会自动带上所选档位）。本平台缺少 ONNX 原生库时无论选哪档都自动降级 bm25。"
-        },
-        "devSeeker.codebaseIndex.embedApiKey": {
-          "type": "string",
-          "markdownDescription": "嵌入服务 API Key（可选）。dashscope / openai-compatible 专用，不再强制共用 `devSeeker.qwenVl.apiKey`；**为空时自动回退 `qwenVl.apiKey`**（兼容存量用户）。注意：DeepSeek / Kimi 无公开 embedding API，不适用。",
-          "editPresentation": "multilineText"
-        },
-        "devSeeker.codebaseIndex.embedBaseUrl": {
-          "type": "string",
-          "description": "嵌入服务端点（可选）。dashscope 未配置时回退 devSeeker.qwenVl.baseUrl；openai-compatible 未配置时默认 https://api.openai.com/v1；ollama 默认 http://127.0.0.1:11434。留空使用各自默认。"
-        },
-        "devSeeker.codebaseIndex.embedModel": {
-          "type": "string",
-          "default": "text-embedding-v3",
-          "description": "Embedding 模型名。dashscope 默认 text-embedding-v3；openai-compatible 可填 text-embedding-3-small/large 等；ollama 未配置时默认 nomic-embed-text。local-bert provider 忽略该项。"
-        },
-        "devSeeker.codebaseIndex.embedDimension": {
-          "type": "integer",
-          "default": 1024,
-          "minimum": 1,
-          "description": "Embedding 向量维度。默认按模型自动选择（text-embedding-v3=1024 / 3-small=1536 / 3-large=3072，local-bert=384）；dashscope/ollama 未配置时分别默认 1024 / 768。切换维度差异会自动失效旧索引并触发重建。"
-        },
-        "devSeeker.codebaseIndex.embedBatchSize": {
-          "type": "integer",
-          "default": 10,
-          "minimum": 1,
-          "maximum": 25,
-          "description": "代码库索引单次调用 embedding 接口的批大小。dashscope 默认 10（服务端 2026-Q1 起上限 10；频繁超时可降到 5）；ollama 默认 4。"
-        },
-        "devSeeker.codebaseIndex.embedTimeoutMs": {
-          "type": "integer",
-          "default": 60000,
-          "minimum": 5000,
-          "maximum": 300000,
-          "description": "单次 embedding HTTP 请求超时时间（毫秒）。dashscope 默认 60s；ollama 默认 30s。网络慢 / DashScope 冷启动频繁超时可调至 90000-120000"
-        },
-        "devSeeker.webResearch.defaultProvider": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "tavily",
-            "bocha"
-          ],
-          "default": "auto",
-          "description": "联网搜索默认 Provider（auto=按查询语言选择：中文走博查，英文走 Tavily）"
-        },
-        "devSeeker.webResearch.tavily.apiKeys": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "devSeeker.models.llm.level1.contextWindow": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "LLM Level 1 上下文窗口大小（token 数）。0 = 使用 Provider 默认值（DeepSeek 1M / OpenAI 128K / Anthropic 200K）。设置后覆盖 Provider 硬编码值，适用于自定义模型。"
           },
-          "default": [],
-          "description": "Tavily API Key 列表（支持多个 Key 随机选择 + 自动 failover）\n\n[重新激活失效 Key](command:devSeeker.reactivateSearchKeys)",
-          "scope": "application"
-        },
-        "devSeeker.webResearch.bocha.apiKeys": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "devSeeker.models.llm.level2.provider": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek",
+              "openai",
+              "qwen",
+              "qwen-code",
+              "anthropic",
+              "openrouter",
+              "ollama",
+              "minimax",
+              "kimi",
+              "custom-openai"
+            ],
+            "default": "",
+            "description": "LLM 备选模型（Level 2）的 Provider 类型（留空=不配置）"
           },
-          "default": [],
-          "description": "博查 API Key 列表（支持多个 Key 随机选择 + 自动 failover）\n\n[重新激活失效 Key](command:devSeeker.reactivateSearchKeys)",
-          "scope": "application"
-        },
-        "devSeeker.webResearch.bing.apiKey": {
-          "type": "string",
-          "default": "",
-          "description": "Microsoft Bing Web Search API Key（备选 provider，W8.11）",
-          "scope": "application"
-        },
-        "devSeeker.webResearch.duckduckgo.enabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "启用 DuckDuckGo HTML 抓取兆底 provider（无需 API Key，W8.11）"
-        },
-        "devSeeker.webResearch.useJinaReader": {
-          "type": "boolean",
-          "default": true,
-          "description": "fetch_content readable 模式是否走 Jina Reader 代理（https://r.jina.ai/<url>）"
-        },
-        "devSeeker.webResearch.blocklist": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "devSeeker.models.llm.level2.model": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek-v4-pro",
+              "deepseek-v4-flash",
+              "gpt-4o",
+              "gpt-4o-mini",
+              "gpt-4.1",
+              "o3",
+              "o4-mini",
+              "qwen-plus",
+              "qwen-max",
+              "qwen3-coder-plus",
+              "qwen3-coder-flash",
+              "qwen3-235b-a22b",
+              "qwen3-32b",
+              "qwq-plus",
+              "claude-sonnet-4-6",
+              "claude-opus-4-6",
+              "claude-3-5-sonnet-20241022",
+              "deepseek/deepseek-r1:free",
+              "deepseek/deepseek-v4-flash:free",
+              "qwen/qwen3-coder:free",
+              "MiniMax-M3",
+              "MiniMax-M2.7",
+              "kimi-k3",
+              "kimi-k2"
+            ],
+            "default": "",
+            "description": "LLM Level 2 模型名称（留空则回落到所选 Provider 的默认模型；推荐 deepseek-v4-pro 作为备选）"
           },
-          "default": [],
-          "description": "URL 域名黑名单（如 '*.internal.example.com'）"
-        },
-        "devSeeker.webResearch.fetch.cacheTtlSec": {
-          "type": "number",
-          "default": 3600,
-          "minimum": 0,
-          "description": "fetch_content LRU 缓存 TTL（秒）；0 表示不过期（W8.10）"
-        },
-        "devSeeker.webResearch.fetch.qps": {
-          "type": "number",
-          "default": 5,
-          "minimum": 1,
-          "description": "fetch_content QPS 限流（令牌桶每秒补充令牌数）（W8.10）"
-        },
-        "devSeeker.browser.executablePath": {
-          "type": "string",
-          "default": "",
-          "description": "M7-2 · 受控浏览器的可执行文件绝对路径（Chrome/Edge/Chromium）。留空则自动探测本机常见安装路径；探测不到时 browser_* 工具降级为静态检查。"
-        },
-        "devSeeker.pdf.visionOcr.enabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "图片 PDF（扫描件，无文本层）自动使用视觉模型（VLLM 轨）识别内容。关闭后此类 PDF 将直接报错。"
-        },
-        "devSeeker.pdf.visionOcr.scale": {
-          "type": "number",
-          "default": 1.5,
-          "minimum": 0.5,
-          "maximum": 4,
-          "description": "PDF 页渲染缩放（1.5 约 110 DPI，A4 约 915x1184）。过大将增加识别耗时与成本。"
-        },
-        "devSeeker.pdf.visionOcr.quality": {
-          "type": "number",
-          "default": 80,
-          "minimum": 30,
-          "maximum": 100,
-          "description": "PDF 页渲染 JPEG 编码质量（30-100）。"
-        },
-        "devSeeker.pdf.visionOcr.maxPages": {
-          "type": "number",
-          "default": 0,
-          "minimum": 0,
-          "description": "视觉识别最多处理的页数；0 = 全部页面（成本随页数线性增长）。"
-        },
-        "devSeeker.pdf.translate.fontPath": {
-          "type": "string",
-          "default": "",
-          "description": "PDF 翻译使用的中文字体（.ttf/.otf）；留空 = 使用内置 Noto Sans SC（fonts/NotoSansSC-Regular.ttf）。"
-        },
-        "devSeeker.pdf.translate.segmentsPerRequest": {
-          "type": "number",
-          "default": 12,
-          "minimum": 1,
-          "maximum": 30,
-          "description": "PDF 翻译每批发送给 LLM 的段落数（越大越快但单次输出 token 越多）。"
-        },
-        "devSeeker.telemetry.enabled": {
-          "type": "boolean",
-          "default": false,
-          "description": "允许收集匿名使用统计以帮助改进 DevSeeker。默认关闭。不会收集代码、API Key 或个人身份信息。",
-          "scope": "application"
+          "devSeeker.models.llm.level2.apiKey": {
+            "type": "string",
+            "default": "",
+            "description": "LLM Level 2 API Key",
+            "scope": "application"
+          },
+          "devSeeker.models.llm.level2.apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "LLM Level 2 备用 API Key 列表（429 时同级轮换）",
+            "scope": "application"
+          },
+          "devSeeker.models.llm.level2.baseUrl": {
+            "type": "string",
+            "default": "",
+            "description": "LLM Level 2 Base URL（留空则回落到所选 Provider 的默认端点）"
+          },
+          "devSeeker.models.llm.level2.reasoningModel": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek-v4-pro",
+              "o3",
+              "o4-mini",
+              "qwq-plus",
+              "qwen3-235b-a22b",
+              "qwen3-32b",
+              "deepseek/deepseek-r1:free",
+              "MiniMax-M3",
+              "kimi-k3"
+            ],
+            "enumDescriptions": [
+              "（不使用推理模型）",
+              "DeepSeek V4 Pro · 复杂推理/编码",
+              "OpenAI o3 · 强推理",
+              "OpenAI o4-mini · 轻量推理",
+              "QwQ Plus · Qwen 推理（免费）",
+              "Qwen3 235B · 开源旗舰 Thinking",
+              "Qwen3 32B · 开源 Thinking",
+              "DeepSeek R1 (via OpenRouter, 免费)",
+              "MiniMax M3 · 1M 上下文强推理",
+              "Kimi K3 · 2.8T 强推理"
+            ],
+            "default": "",
+            "description": "LLM Level 2 推理模型（留空则回落到所选 Provider 的默认推理模型；推荐 deepseek-v4-pro）"
+          },
+          "devSeeker.models.llm.level2.contextWindow": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "LLM Level 2 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
+          },
+          "devSeeker.models.llm.level3.provider": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek",
+              "openai",
+              "qwen",
+              "qwen-code",
+              "anthropic",
+              "openrouter",
+              "ollama",
+              "minimax",
+              "kimi",
+              "custom-openai"
+            ],
+            "default": "",
+            "description": "LLM 兜底模型（Level 3）的 Provider 类型（留空=不配置，推荐 Ollama）"
+          },
+          "devSeeker.models.llm.level3.model": {
+            "type": "string",
+            "enum": [
+              "",
+              "llama3",
+              "llama3.1",
+              "llama3.2",
+              "deepseek-r1",
+              "deepseek-v4-flash",
+              "qwen3-8b",
+              "qwen3-14b",
+              "qwen3-32b",
+              "qwen2.5-coder-7b-instruct",
+              "mistral",
+              "codellama",
+              "phi3",
+              "gemma2"
+            ],
+            "default": "",
+            "description": "LLM Level 3 模型名称（留空则回落到所选 Provider 的默认模型；推荐 Ollama 本地部署，如 llama3）"
+          },
+          "devSeeker.models.llm.level3.apiKey": {
+            "type": "string",
+            "default": "",
+            "description": "LLM Level 3 API Key（Ollama 留空）",
+            "scope": "application"
+          },
+          "devSeeker.models.llm.level3.apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "LLM Level 3 备用 API Key 列表（429 时同级轮换）",
+            "scope": "application"
+          },
+          "devSeeker.models.llm.level3.baseUrl": {
+            "type": "string",
+            "default": "",
+            "description": "LLM Level 3 Base URL（留空则回落到所选 Provider 的默认端点，Ollama 为 http://localhost:11434/v1）"
+          },
+          "devSeeker.models.llm.level3.reasoningModel": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek-r1",
+              "qwq-32b",
+              "deepseek/deepseek-r1:free"
+            ],
+            "enumDescriptions": [
+              "（不使用推理模型）",
+              "DeepSeek R1 · 本地部署",
+              "QwQ 32B · 本地部署",
+              "DeepSeek R1 (via OpenRouter, 免费)"
+            ],
+            "default": "",
+            "description": "LLM Level 3 推理模型（可选；Ollama 本地可选 deepseek-r1 或 qwq-32b）"
+          },
+          "devSeeker.models.llm.level3.contextWindow": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "LLM Level 3 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
+          },
+          "devSeeker.models.vllm.level1.provider": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek",
+              "openai",
+              "qwen",
+              "qwen-code",
+              "anthropic",
+              "openrouter",
+              "ollama",
+              "minimax",
+              "kimi",
+              "custom-openai"
+            ],
+            "default": "",
+            "description": "VLLM 主力视觉模型（Level 1）的 Provider 类型（留空=未配置）"
+          },
+          "devSeeker.models.vllm.level1.model": {
+            "type": "string",
+            "enum": [
+              "",
+              "qwen-vl-max-latest",
+              "qwen-vl-max",
+              "qwen-vl-plus-latest",
+              "qwen-vl-plus",
+              "gpt-4o",
+              "gpt-4o-mini",
+              "claude-sonnet-4-6",
+              "claude-3-5-sonnet-20241022",
+              "llava",
+              "bakllava",
+              "kimi-k3"
+            ],
+            "enumDescriptions": [
+              "（未配置）",
+              "Qwen VL Max · 视觉旗舰（推荐）",
+              "Qwen VL Max",
+              "Qwen VL Plus · 视觉均衡",
+              "Qwen VL Plus",
+              "OpenAI GPT-4o · 多模态",
+              "OpenAI GPT-4o-mini · 轻量多模态",
+              "Claude Sonnet 4.6 · 视觉",
+              "Claude 3.5 Sonnet · 视觉",
+              "LLaVA · 开源视觉（Ollama）",
+              "BakLLaVA · 开源视觉（Ollama）",
+              "Kimi K3 · 2.8T 原生多模态"
+            ],
+            "default": "",
+            "description": "VLLM Level 1 视觉模型名称（留空则回落到所选 Provider 的默认视觉模型）"
+          },
+          "devSeeker.models.vllm.level1.apiKey": {
+            "type": "string",
+            "default": "",
+            "description": "VLLM Level 1 API Key",
+            "scope": "application"
+          },
+          "devSeeker.models.vllm.level1.apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "VLLM Level 1 备用 API Key 列表（429 时同级轮换）",
+            "scope": "application"
+          },
+          "devSeeker.models.vllm.level1.baseUrl": {
+            "type": "string",
+            "default": "",
+            "description": "VLLM Level 1 Base URL（留空则回落到所选 Provider 的默认端点）"
+          },
+          "devSeeker.models.vllm.level1.contextWindow": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "VLLM Level 1 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
+          },
+          "devSeeker.models.vllm.level2.provider": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek",
+              "openai",
+              "qwen",
+              "qwen-code",
+              "anthropic",
+              "openrouter",
+              "ollama",
+              "minimax",
+              "kimi",
+              "custom-openai"
+            ],
+            "default": "",
+            "description": "VLLM 备选视觉模型（Level 2）的 Provider 类型（留空=不配置）"
+          },
+          "devSeeker.models.vllm.level2.model": {
+            "type": "string",
+            "enum": [
+              "",
+              "qwen-vl-plus",
+              "qwen-vl-plus-latest",
+              "qwen-vl-max",
+              "qwen-vl-max-latest",
+              "gpt-4o-mini",
+              "gpt-4o",
+              "claude-3-5-sonnet-20241022",
+              "llava"
+            ],
+            "default": "",
+            "description": "VLLM Level 2 视觉模型名称（留空则回落到所选 Provider 的默认视觉模型；推荐 qwen-vl-plus 作为备选）"
+          },
+          "devSeeker.models.vllm.level2.apiKey": {
+            "type": "string",
+            "default": "",
+            "description": "VLLM Level 2 API Key",
+            "scope": "application"
+          },
+          "devSeeker.models.vllm.level2.apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "VLLM Level 2 备用 API Key 列表（429 时同级轮换）",
+            "scope": "application"
+          },
+          "devSeeker.models.vllm.level2.baseUrl": {
+            "type": "string",
+            "default": "",
+            "description": "VLLM Level 2 Base URL（留空则回落到所选 Provider 的默认端点）"
+          },
+          "devSeeker.models.vllm.level2.contextWindow": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "VLLM Level 2 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
+          },
+          "devSeeker.models.vllm.level3.provider": {
+            "type": "string",
+            "enum": [
+              "",
+              "deepseek",
+              "openai",
+              "qwen",
+              "qwen-code",
+              "anthropic",
+              "openrouter",
+              "ollama",
+              "minimax",
+              "kimi",
+              "custom-openai"
+            ],
+            "default": "",
+            "description": "VLLM 兜底视觉模型（Level 3）的 Provider 类型（留空=不配置，推荐 Ollama）"
+          },
+          "devSeeker.models.vllm.level3.model": {
+            "type": "string",
+            "enum": [
+              "",
+              "llava",
+              "bakllava",
+              "moondream",
+              "minicpm-v",
+              "qwen-vl-plus",
+              "gpt-4o-mini"
+            ],
+            "default": "",
+            "description": "VLLM Level 3 视觉模型名称（留空则回落到所选 Provider 的默认视觉模型；推荐 Ollama 本地 llava）"
+          },
+          "devSeeker.models.vllm.level3.apiKey": {
+            "type": "string",
+            "default": "",
+            "description": "VLLM Level 3 API Key（Ollama 留空）",
+            "scope": "application"
+          },
+          "devSeeker.models.vllm.level3.apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "VLLM Level 3 备用 API Key 列表（429 时同级轮换）",
+            "scope": "application"
+          },
+          "devSeeker.models.vllm.level3.baseUrl": {
+            "type": "string",
+            "default": "",
+            "description": "VLLM Level 3 Base URL（留空则回落到所选 Provider 的默认端点，Ollama 为 http://localhost:11434/v1）"
+          },
+          "devSeeker.models.vllm.level3.contextWindow": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "description": "VLLM Level 3 上下文窗口大小（token 数）。0 = 使用 Provider 默认值。"
+          },
+          "devSeeker.maxTurns": {
+            "type": "integer",
+            "default": 150,
+            "minimum": 25,
+            "maximum": 500,
+            "description": "Agent 单次任务的最大循环轮次（防死循环上限）。长重构/跨多文件编辑场景建议 150–300；简单问答场景 25–50 即可。rc.4 从 25 提升默认值至 150。"
+          },
+          "devSeeker.agent.temperature": {
+            "type": "number",
+            "default": 0.2,
+            "minimum": 0,
+            "maximum": 2,
+            "description": "Agent 采样温度（默认 0.2）。编码代理场景需要高确定性：不设置时服务端默认多为 1.0，会导致同一需求重跑结果漂移、工具参数随机。调高可增加发散性。"
+          },
+          "devSeeker.agent.topP": {
+            "type": "number",
+            "default": 0.95,
+            "minimum": 0.01,
+            "maximum": 1,
+            "description": "Agent 采样 top_p（默认 0.95）。与 temperature 0.2 配合剪掉长尾低概率 token，同时保留代码词汇多样性。"
+          },
+          "devSeeker.agent.maxTokens": {
+            "type": "integer",
+            "default": 16384,
+            "minimum": 1024,
+            "maximum": 131072,
+            "description": "Agent 单次响应的最大输出 token 数（默认 16384）。不得低于上下文压缩的 outputReserve（16384），否则 write_file 一次写长文件会被 length 截断。"
+          },
+          "devSeeker.agent.reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "low",
+              "medium",
+              "high"
+            ],
+            "enumDescriptions": [
+              "按任务复杂度自动分级（跨模块/新系统→high，多文件改造→medium，单文件小改→low）",
+              "最低推理强度，最快、省 token",
+              "中等推理强度",
+              "最高推理强度，慢但思考更充分"
+            ],
+            "default": "auto",
+            "description": "推理强度（reasoning_effort）。auto 时按任务复杂度自动分级；也可全局固定为 low/medium/high。端点不支持该参数时会自动熔断降级，不影响正常对话。"
+          },
+          "devSeeker.tools.profile": {
+            "type": "string",
+            "enum": [
+              "core",
+              "full"
+            ],
+            "enumDescriptions": [
+              "精简档位（推荐，约 17 个）：只暴露读-改-验闭环必需的工具，每个能力仅保留一个入口",
+              "全量档位：暴露全部工具（历史行为），用于 A/B 对比与一键回滚"
+            ],
+            "default": "core",
+            "description": "暴露给模型的工具档位（M2）。43 个工具常驻会让模型在 goto_definition / lsp / find_references 等功能重叠入口之间反复犹豫；core 只保留高频且不可替代的工具。切换后需新开一轮对话生效。"
+          },
+          "devSeeker.models.llm.level1.thinking": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ],
+            "default": "auto",
+            "description": "LLM Level 1 思考档位：auto/on 启用思考（端点不支持时自动熔断降级），off 完全关闭。"
+          },
+          "devSeeker.models.llm.level1.reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": "medium",
+            "description": "LLM Level 1 推理强度（reasoning_effort）。"
+          },
+          "devSeeker.models.llm.level2.thinking": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ],
+            "default": "auto",
+            "description": "LLM Level 2 思考档位。"
+          },
+          "devSeeker.models.llm.level2.reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": "medium",
+            "description": "LLM Level 2 推理强度。"
+          },
+          "devSeeker.models.llm.level3.thinking": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ],
+            "default": "auto",
+            "description": "LLM Level 3 思考档位。"
+          },
+          "devSeeker.models.llm.level3.reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": "medium",
+            "description": "LLM Level 3 推理强度。"
+          },
+          "devSeeker.models.vllm.level1.thinking": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ],
+            "default": "auto",
+            "description": "VLLM Level 1 思考档位。"
+          },
+          "devSeeker.models.vllm.level1.reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": "medium",
+            "description": "VLLM Level 1 推理强度。"
+          },
+          "devSeeker.models.vllm.level2.thinking": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ],
+            "default": "auto",
+            "description": "VLLM Level 2 思考档位。"
+          },
+          "devSeeker.models.vllm.level2.reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": "medium",
+            "description": "VLLM Level 2 推理强度。"
+          },
+          "devSeeker.models.vllm.level3.thinking": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ],
+            "default": "auto",
+            "description": "VLLM Level 3 思考档位。"
+          },
+          "devSeeker.models.vllm.level3.reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": "medium",
+            "description": "VLLM Level 3 推理强度。"
+          },
+          "devSeeker.subagent.writeEnabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "允许 Implement 子代理写工作区（M3）。开启后它的每次写入都走主会话同一审批门 + 同一 checkpoint 会话，可在 Changed Files / Checkpoints 面板审批与回滚；设为 false 则退化为只读，一键回退。"
+          },
+          "devSeeker.subagent.parallelLimit": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 1,
+            "maximum": 8,
+            "description": "同一轮对话中最多并行的子代理（Agent 调用）数量（M3）。调高加快多子系统调研，但会同步抬高 provider 并发配额压力。"
+          },
+          "devSeeker.vision.maxImagesPerTask": {
+            "type": "integer",
+            "default": 8,
+            "minimum": 0,
+            "maximum": 30,
+            "description": "单个任务最多把多少张页面截图回灌给模型（视觉回路，MM-2）。0 = 关闭截图回灌（截图仍会保存为证据）。调高会让模型更了解画面，但同步增加图像 token 开销。"
+          },
+          "devSeeker.provider.promptCaching": {
+            "type": "boolean",
+            "default": true,
+            "description": "Anthropic 系前缀缓存（M7）。开启后给 system 块与 tools 末元素打 cache_control: ephemeral 断点，多轮之间复用上行前缀，显著降低输入成本；兼容端点不接受该形状时会自动熔断关闭。设为 false 可显式禁用。"
+          },
+          "devSeeker.verification.gate": {
+            "type": "string",
+            "enum": [
+              "off",
+              "soft",
+              "hard"
+            ],
+            "enumDescriptions": [
+              "关闭：改完即结束，行为与 0.7.5 及之前版本一致",
+              "软门（推荐）：改完未验证时向模型注入验证指令，由模型自行执行测试",
+              "硬门：软门失效后由程序直接派发 Verify 子代理跑测试并回灌结果"
+            ],
+            "default": "soft",
+            "description": "变更验证门（CVW）。代码被编辑后是否强制先跑验证再收尾。soft 复用主对话前缀缓存、成本最低；hard 在模型忽略提示时兜底派发子代理。"
+          },
+          "devSeeker.verification.maxFixRounds": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 0,
+            "maximum": 10,
+            "description": "验证失败后允许的自动修复轮次上限。超限即放行并在回复中标注「未通过验证」，避免在同一失败上无限打转。"
+          },
+          "devSeeker.verification.fullSuite": {
+            "type": "boolean",
+            "default": false,
+            "description": "受影响测试全绿后是否再补跑一次全量测试。开启更稳但显著变慢，大仓库不建议开启。"
+          },
+          "devSeeker.verification.allowNewTests": {
+            "type": "boolean",
+            "default": true,
+            "description": "当变更文件没有对应的现有测试时，是否允许 Agent 新建最小测试用例（降级链 L2 补测级）。关闭则退回编译/类型检查验证。"
+          },
+          "devSeeker.locale": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "zh-cn",
+              "en"
+            ],
+            "enumDescriptions": [
+              "跟随 VS Code 界面语言（默认）",
+              "简体中文（源语言）",
+              "English"
+            ],
+            "default": "auto",
+            "markdownDescription": "用户可见文案语言（M7-7 i18n 收口，覆盖错误消息 / 设置说明等）。`auto` 跟随 VS Code 界面语言；其余为强制指定。中文为源语言，英文为覆盖层——未翻译的条目自动回退中文，不会因缺译崩界面。修改后需重载窗口生效。"
+          },
+          "devSeeker.logLevel": {
+            "type": "string",
+            "enum": [
+              "trace",
+              "debug",
+              "info",
+              "warn",
+              "error"
+            ],
+            "default": "info",
+            "description": "日志级别"
+          },
+          "devSeeker.checkpoints.gcDays": {
+            "type": "number",
+            "default": 7,
+            "minimum": 0,
+            "maximum": 365,
+            "description": "激活期后台清理 checkpoint 的天数阈值。老于该天数的 checkpoint 会被自动删除（0 = 关闭自动清理）。"
+          },
+          "devSeeker.checkpoints.migrateFromJson": {
+            "type": "boolean",
+            "default": true,
+            "description": "首次启动时自动将旧版 JSON 格式 checkpoint 迁移到 SQLite（.devseeker/data/devseeker-checkpoints.sqlite）。迁移完成后旧目录重命名为 .devseeker/checkpoints.migrated。"
+          },
+          "devSeeker.codebaseIndex.embedProvider": {
+            "type": "string",
+            "enum": [
+              "local-bert",
+              "dashscope",
+              "openai-compatible",
+              "ollama",
+              "bm25"
+            ],
+            "default": "local-bert",
+            "description": "Embedding 引擎：local-bert（默认，离线，Xenova/multilingual-e5-small，384 维）/ dashscope（需 API Key，text-embedding-v3，1024 维）/ openai-compatible（任意 OpenAI 兼容 /embeddings 端点：OpenAI / MiniMax / 硅基流动 / 火山引擎等，密钥用 embedApiKey，端点用 embedBaseUrl）/ ollama（本地 Ollama 服务，nomic-embed-text，768 维，零成本）/ bm25（零模型 lexical 保底，无需下载模型，冷启动 <1s，适合低配置机器 / CI / 隐私场景）。切换后会重建索引（向量库与 BM25 快照互不干扰）。注意：本平台缺少 onnxruntime 原生库时（典型是 macOS Intel / darwin-x64，上游自 1.26 起不再提供），local-bert 会自动降级为 bm25 并提示一次，无需手动切换。"
+          },
+          "devSeeker.codebaseIndex.localEmbeddingModel": {
+            "type": "string",
+            "enum": [
+              "e5-small",
+              "bge-small-zh-v1.5",
+              "e5-base"
+            ],
+            "default": "e5-small",
+            "markdownDescription": "仅当 `embedProvider=local-bert` 时生效（M7-6 检索档位）。选择本地 ONNX 嵌入模型档位：`e5-small`（默认，multilingual-e5-small，384 维，冷启动最快、体积最小）/ `bge-small-zh-v1.5`（**中文召回更优**，bge-small-zh-v1.5，512 维，体积与 e5-small 相近）/ `e5-base`（multilingual-e5-base，768 维，更强但更慢、体积约翻倍）。切换会失效旧向量索引并触发重建；切换前需先运行 `npm run download-model -- --model <档位>` 拉取对应离线模型（VSIX 打包会自动带上所选档位）。本平台缺少 ONNX 原生库时无论选哪档都自动降级 bm25。"
+          },
+          "devSeeker.codebaseIndex.embedApiKey": {
+            "type": "string",
+            "markdownDescription": "嵌入服务 API Key（可选）。dashscope / openai-compatible 专用，不再强制共用 `devSeeker.qwenVl.apiKey`；**为空时自动回退 `qwenVl.apiKey`**（兼容存量用户）。注意：DeepSeek / Kimi 无公开 embedding API，不适用。",
+            "editPresentation": "multilineText"
+          },
+          "devSeeker.codebaseIndex.embedBaseUrl": {
+            "type": "string",
+            "description": "嵌入服务端点（可选）。dashscope 未配置时回退 devSeeker.qwenVl.baseUrl；openai-compatible 未配置时默认 https://api.openai.com/v1；ollama 默认 http://127.0.0.1:11434。留空使用各自默认。"
+          },
+          "devSeeker.codebaseIndex.embedModel": {
+            "type": "string",
+            "default": "text-embedding-v3",
+            "description": "Embedding 模型名。dashscope 默认 text-embedding-v3；openai-compatible 可填 text-embedding-3-small/large 等；ollama 未配置时默认 nomic-embed-text。local-bert provider 忽略该项。"
+          },
+          "devSeeker.codebaseIndex.embedDimension": {
+            "type": "integer",
+            "default": 1024,
+            "minimum": 1,
+            "description": "Embedding 向量维度。默认按模型自动选择（text-embedding-v3=1024 / 3-small=1536 / 3-large=3072，local-bert=384）；dashscope/ollama 未配置时分别默认 1024 / 768。切换维度差异会自动失效旧索引并触发重建。"
+          },
+          "devSeeker.codebaseIndex.embedBatchSize": {
+            "type": "integer",
+            "default": 10,
+            "minimum": 1,
+            "maximum": 25,
+            "description": "代码库索引单次调用 embedding 接口的批大小。dashscope 默认 10（服务端 2026-Q1 起上限 10；频繁超时可降到 5）；ollama 默认 4。"
+          },
+          "devSeeker.codebaseIndex.embedTimeoutMs": {
+            "type": "integer",
+            "default": 60000,
+            "minimum": 5000,
+            "maximum": 300000,
+            "description": "单次 embedding HTTP 请求超时时间（毫秒）。dashscope 默认 60s；ollama 默认 30s。网络慢 / DashScope 冷启动频繁超时可调至 90000-120000"
+          },
+          "devSeeker.webResearch.defaultProvider": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "tavily",
+              "bocha"
+            ],
+            "default": "auto",
+            "description": "联网搜索默认 Provider（auto=按查询语言选择：中文走博查，英文走 Tavily）"
+          },
+          "devSeeker.webResearch.tavily.apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "Tavily API Key 列表（支持多个 Key 随机选择 + 自动 failover）\n\n[重新激活失效 Key](command:devSeeker.reactivateSearchKeys)",
+            "scope": "application"
+          },
+          "devSeeker.webResearch.bocha.apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "博查 API Key 列表（支持多个 Key 随机选择 + 自动 failover）\n\n[重新激活失效 Key](command:devSeeker.reactivateSearchKeys)",
+            "scope": "application"
+          },
+          "devSeeker.webResearch.bing.apiKey": {
+            "type": "string",
+            "default": "",
+            "description": "Microsoft Bing Web Search API Key（备选 provider，W8.11）",
+            "scope": "application"
+          },
+          "devSeeker.webResearch.duckduckgo.enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "启用 DuckDuckGo HTML 抓取兆底 provider（无需 API Key，W8.11）"
+          },
+          "devSeeker.webResearch.useJinaReader": {
+            "type": "boolean",
+            "default": true,
+            "description": "fetch_content readable 模式是否走 Jina Reader 代理（https://r.jina.ai/<url>）"
+          },
+          "devSeeker.webResearch.blocklist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "URL 域名黑名单（如 '*.internal.example.com'）"
+          },
+          "devSeeker.webResearch.fetch.cacheTtlSec": {
+            "type": "number",
+            "default": 3600,
+            "minimum": 0,
+            "description": "fetch_content LRU 缓存 TTL（秒）；0 表示不过期（W8.10）"
+          },
+          "devSeeker.webResearch.fetch.qps": {
+            "type": "number",
+            "default": 5,
+            "minimum": 1,
+            "description": "fetch_content QPS 限流（令牌桶每秒补充令牌数）（W8.10）"
+          },
+          "devSeeker.browser.executablePath": {
+            "type": "string",
+            "default": "",
+            "description": "M7-2 · 受控浏览器的可执行文件绝对路径（Chrome/Edge/Chromium）。留空则自动探测本机常见安装路径；探测不到时 browser_* 工具降级为静态检查。"
+          },
+          "devSeeker.pdf.visionOcr.enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "图片 PDF（扫描件，无文本层）自动使用视觉模型（VLLM 轨）识别内容。关闭后此类 PDF 将直接报错。"
+          },
+          "devSeeker.pdf.visionOcr.scale": {
+            "type": "number",
+            "default": 1.5,
+            "minimum": 0.5,
+            "maximum": 4,
+            "description": "PDF 页渲染缩放（1.5 约 110 DPI，A4 约 915x1184）。过大将增加识别耗时与成本。"
+          },
+          "devSeeker.pdf.visionOcr.quality": {
+            "type": "number",
+            "default": 80,
+            "minimum": 30,
+            "maximum": 100,
+            "description": "PDF 页渲染 JPEG 编码质量（30-100）。"
+          },
+          "devSeeker.pdf.visionOcr.maxPages": {
+            "type": "number",
+            "default": 0,
+            "minimum": 0,
+            "description": "视觉识别最多处理的页数；0 = 全部页面（成本随页数线性增长）。"
+          },
+          "devSeeker.pdf.translate.fontPath": {
+            "type": "string",
+            "default": "",
+            "description": "PDF 翻译使用的中文字体（.ttf/.otf）；留空 = 使用内置 Noto Sans SC（fonts/NotoSansSC-Regular.ttf）。"
+          },
+          "devSeeker.pdf.translate.segmentsPerRequest": {
+            "type": "number",
+            "default": 12,
+            "minimum": 1,
+            "maximum": 30,
+            "description": "PDF 翻译每批发送给 LLM 的段落数（越大越快但单次输出 token 越多）。"
+          },
+          "devSeeker.telemetry.enabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "允许收集匿名使用统计以帮助改进 DevSeeker。默认关闭。不会收集代码、API Key 或个人身份信息。",
+            "scope": "application"
+          }
         }
-      }
       }
     ]
   },

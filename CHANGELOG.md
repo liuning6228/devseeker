@@ -5,9 +5,10 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.4.0] - 2026-10-27
 
-三项补强（B8 / B9 / B10）+ 四项前置。依据 `docs/plans/three-gaps-plan.md`；路线原则不变：**一律带开关、默认值 = 现状行为、无证据不宣称变强**。版本号待发布时按计划 §5-6 定为 1.3.0（B8+B9）与 1.4.0（B10）。
+三项补强（B8 / B9 / B10）+ 全栈评审收口。依据 `docs/plans/three-gaps-plan.md`；路线原则不变：**一律带开关、默认值 = 现状行为、无证据不宣称变强**。
+计划原建议分两版发（B8+B9 → 1.3.0，B10 → 1.4.0）；三项实际同批完成并一并验收，合并为 1.4.0 一次发布。
 
 ### Added
 
