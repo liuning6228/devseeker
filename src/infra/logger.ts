@@ -36,6 +36,28 @@ export interface LoggerConfig {
 
 let rootLogger: Logger | null = null;
 
+/**
+ * 生成带本地时区偏移的 ISO 8601 时间串，如 `2026-11-02T00:53:47.123+08:00`。
+ *
+ * 为什么不用 `pino.stdTimeFunctions.isoTime`：它内部调用 `Date.prototype.toISOString()`，
+ * 永远输出 UTC（`Z` 结尾）。在东八区环境下，日志文件里的时间会比本地时间慢 8 小时，
+ * 与 dev 模式下 pino-pretty 按本地时区翻译的终端输出对不上。
+ *
+ * 保留偏移量（而非纯本地时间）是为了让 `new Date(time)` 仍能正确还原绝对时刻。
+ */
+export function isoTimeLocal(): string {
+  const now = new Date();
+  const offsetMin = -now.getTimezoneOffset(); // 东八区 = +480
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMin);
+  const offset = `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+  // 减去偏移后再 toISOString()，即得到「本地墙上时间」的 ISO 主体，最后补回偏移量
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000)
+    .toISOString()
+    .slice(0, -1);
+  return `${local}${offset}`;
+}
+
 // Lazy-binding cache：按 moduleName 缓存已解析的 child logger。
 // key = moduleName, value = { root: 当时的 rootLogger 引用, child: 对应 child logger }
 // 当 rootLogger 变化（init 完成或 reset）时自动重建 child，确保 logger 总指向最新实例。
@@ -58,7 +80,8 @@ export function initLogger(config: LoggerConfig): Logger {
 
   const options: LoggerOptions = {
     level,
-    timestamp: pino.stdTimeFunctions.isoTime,
+    // 带本地时区偏移的 ISO 时间（见 isoTimeLocal 注释）
+    timestamp: () => `,"time":"${isoTimeLocal()}"`,
     base: {
       // 不要 pino 默认的 pid / hostname 字段，干扰结构化查询
       pid: undefined,

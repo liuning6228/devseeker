@@ -94,6 +94,23 @@ export interface LogFilter {
   keyword?: string;
 }
 
+/**
+ * 把 epoch 毫秒格式化为**本地时区**的 `YYYY-MM-DD HH:mm:ss.SSS`。
+ *
+ * 不用 `toISOString()`：它输出 UTC，在东八区展示会慢 8 小时（与日志文件内的
+ * 带偏移 ISO 时间、以及 pino-pretty 的终端输出都不一致）。手写拼接以保证
+ * 各平台/各 locale 输出稳定（toLocaleString 的格式随 ICU 变化）。
+ */
+export function formatLocalTime(tsMs: number): string {
+  const d = new Date(tsMs);
+  const pad = (n: number, w = 2) => String(n).padStart(w, '0');
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    ` ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` +
+    `.${pad(d.getMilliseconds(), 3)}`
+  );
+}
+
 /** 解析一行 NDJSON。容忍非法/空行。 */
 export function parseNdjsonLine(line: string, source: 'runtime' | 'error'): LogEntry | null {
   const trimmed = line.trim();
@@ -116,7 +133,7 @@ export function parseNdjsonLine(line: string, source: 'runtime' | 'error'): LogE
   } else {
     tsMs = Date.now();
   }
-  const time = new Date(tsMs).toISOString();
+  const time = formatLocalTime(tsMs);
 
   // 主 logger 经 formatters.level 写字符串 lvl（并替换掉数字 level）；fallback logger 仍写数字 level。
   // 优先取 lvl，回退到 level 以兼容两种来源。
@@ -264,7 +281,7 @@ export async function collectLogPanelInput(
     entries: sliced,
     maxBytes,
     counts: countEntries(sliced),
-    generatedAt: new Date().toISOString(),
+    generatedAt: formatLocalTime(Date.now()),
   };
 }
 
