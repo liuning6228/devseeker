@@ -5,6 +5,23 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-11-02
+
+修复日志时间显示为 UTC（比本地时间慢 8 小时）的问题。此前写入与展示两侧都走 `toISOString()`，
+而开发模式下 `pino-pretty` 按本地时区翻译终端输出，导致终端与日志文件、日志面板三者对不上。
+
+### Fixed
+- **日志写入时区**（`src/infra/logger.ts`）：新增 `isoTimeLocal()`，把 `pino.stdTimeFunctions.isoTime`
+  （内部固定 `Date.prototype.toISOString()`，永远输出 UTC `Z`）替换为带本地偏移的 ISO 8601，
+  如 `2026-11-02T00:53:47.123+08:00`。保留偏移量而非纯本地串，`new Date(time)` 仍能还原绝对时刻。
+- **日志面板展示时区**（`src/webview/panels/logs-panel.ts`）：新增 `formatLocalTime(tsMs)`，
+  把解析后用于展示的 `new Date(tsMs).toISOString()` 换成手写拼接的 `YYYY-MM-DD HH:mm:ss.SSS`。
+  手写而非 `toLocaleString`，避免各平台 ICU 输出格式漂移。头部 `generatedAt` 同步改为本地格式，
+  否则同一页面内两种时区并存。
+
+> 兼容性：历史日志文件中的 UTC 时间戳不会被改写，面板按 `tsMs` 还原后展示仍是正确本地时间；
+> 但若有下游按字符串直接比对 `time` 字段，需注意新旧格式不同（旧 `...Z`，新 `...+08:00`）。
+
 ## [1.4.0] - 2026-10-27
 
 三项补强（B8 / B9 / B10）+ 全栈评审收口。依据 `docs/plans/three-gaps-plan.md`；路线原则不变：**一律带开关、默认值 = 现状行为、无证据不宣称变强**。
