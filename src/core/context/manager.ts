@@ -181,6 +181,97 @@ function applyLightCompression(messages: Message[], maxToolResultChars?: number)
   });
 }
 
+// ─────────── 轮内压缩（单轮长任务的唯一出路） ───────────
+
+/** 轮内压缩参数 */
+export interface IntraTurnOptions {
+  /** 尾部保留原样的消息条数（最近上下文；默认 6） */
+  keepTail?: number;
+  /** 工具结果桩保留的正文前缀字符数（默认 400） */
+  stubChars?: number;
+  /** 中间 assistant 正文保留字符数（toolCalls 一律原样保留以维持配对） */
+  assistantChars?: number;
+}
+
+const DEFAULT_INTRA_TURN: Required<IntraTurnOptions> = {
+  keepTail: 6,
+  stubChars: 400,
+  assistantChars: 400,
+};
+
+/** 首个 user 消息之后的索引（system 单独算） */
+function headEndIndex(messages: readonly Message[]): number {
+  const sysEnd = messages[0]?.role === 'system' ? 1 : 0;
+  for (let i = sysEnd; i < messages.length; i++) {
+    if (messages[i].role === 'user') return i + 1;
+  }
+  return sysEnd;
+}
+
+/**
+ * **轮内压缩**：一轮内塞了几十次工具调用（子代理典型形态）时，
+ * medium/heavy 的「丢整轮」完全使不上力（只有 1–2 轮可保护）→ 历史永远压不下去。
+ *
+ * 做法：保留 system / 首条 user（任务本体）/ 尾部 keepTail 条消息，
+ * 把**中间区段**的 tool_result 换成短桩、assistant 正文截短；
+ * **不删任何消息**（assistant.toolCalls 与 tool 回复的配对必须保持，否则 API 直接 400）。
+ */
+export function applyIntraTurnCompression(
+  messages: readonly Message[],
+  options: IntraTurnOptions = {},
+): Message[] {
+  const opts = { ...DEFAULT_INTRA_TURN, ...options };
+  const headEnd = headEndIndex(messages);
+  const tailStart = Math.max(headEnd, messages.length - Math.max(1, opts.keepTail));
+  if (tailStart <= headEnd) return messages.map((m) => ({ ...m }));
+
+  const stubbed = messages.map((msg, index) => {
+    if (index < headEnd || index >= tailStart) return { ...msg };
+    if (msg.role === 'tool' && typeof msg.content === 'string') {
+      const original = msg.content;
+      if (original.length <= opts.stubChars) return { ...msg };
+      const head = original.slice(0, opts.stubChars);
+      return {
+        ...msg,
+        content:
+          `[历史工具结果已压缩：${msg.name ?? 'tool'} 原 ${original.length} 字符，仅保留开头 ${opts.stubChars} 字符]\n` +
+          `${head}\n... [已省略 ${original.length - opts.stubChars} 字符]`,
+      };
+    }
+    if (msg.role === 'assistant' && typeof msg.content === 'string') {
+      if (msg.content.length <= opts.assistantChars) return { ...msg };
+      return { ...msg, content: `${msg.content.slice(0, opts.assistantChars)}… [已截短]` };
+    }
+    return { ...msg };
+  });
+
+  // 尾部保留的“最近工具结果”也要服从单条上限（一次 bash 就可能 32KB）：
+  // 保留最近上下文 ≠ 保留几万字的原始输出。
+  return applyLightCompression(stubbed);
+}
+
+/**
+ * 找最旧的一组可删除消息：assistant(带 toolCalls) + 其后匹配的 tool 回复。
+ * 返回起始下标（删除长度由调用方计算）；没有可删组时返回 -1。
+ */
+function findOldestDroppableGroup(
+  messages: readonly Message[],
+  headEnd: number,
+  tailStart: number,
+): { start: number; count: number } | null {
+  for (let i = headEnd; i < tailStart; i++) {
+    const msg = messages[i];
+    if (msg.role !== 'assistant' || !msg.toolCalls || msg.toolCalls.length === 0) continue;
+    const ids = new Set(msg.toolCalls.map((tc) => tc.id));
+    let end = i + 1;
+    while (end < tailStart && messages[end].role === 'tool' && ids.has(messages[end].toolCallId ?? '')) {
+      end++;
+    }
+    return { start: i, count: end - i };
+  }
+  return null;
+}
+
 /**
  * M1-C · 提取旧轮次的机械摘要（与 medium 压缩共用）。
  * 供 history 层在 heavy 时把旧轮次永久替换为摘要使用。
@@ -333,7 +424,18 @@ export class ContextManager {
       }
 
       const newTokens = estimateTokens(result, this.opts.charsPerToken);
-      const newRatio = newTokens / this.inputBudget;
+      let newRatio = newTokens / this.inputBudget;
+
+      // 轮内压缩：单轮（或轮数 <= protectedTurns）时 medium/heavy 丢不了整轮，
+      // 只能把中间区段的 tool_result 换成短桩；否则「几十次工具调用」的单轮永远压不下去。
+      if (newRatio >= this.opts.hardThreshold) {
+        const intra = applyIntraTurnCompression(result);
+        const intraTokens = estimateTokens(intra, this.opts.charsPerToken);
+        if (intraTokens < newTokens) {
+          result = intra;
+          newRatio = intraTokens / this.inputBudget;
+        }
+      }
 
       // 如果还在超限，升级压缩级别
       const nextLevel = decideCompression(newRatio, this.opts.softThreshold, this.opts.hardThreshold);
@@ -362,6 +464,38 @@ export class ContextManager {
   computeMaxTokens(currentHistoryTokens: number): number {
     const remaining = this.opts.contextWindow - currentHistoryTokens - 500; // 500 安全余量
     return Math.max(Math.min(remaining, this.opts.outputReserve), 256);
+  }
+
+  /**
+   * **紧急裁量**：把消息列表压到 targetTokens 以内（用于 90% 安全帽前的最后一道闸）。
+   *
+   * 与 {@link compress} 的分工：compress 是「每轮常规压缩」，受 protectedTurns / 压缩级别约束；
+   * 本方法只认目标值，逐级加压（短桩 → 更短桩 → 丢最旧工具调用组），**不丢**：
+   * system、首条 user（任务本体）、尾部最近消息。
+   *
+   * 不修改入参；返回新数组。无论是否达标都返回**尽力结果**（调用方自行再估算判定）。
+   */
+  trimToBudget(messages: readonly Message[], targetTokens: number): Message[] {
+    const target = Math.max(1, Math.floor(targetTokens));
+    let result = messages.map((m) => ({ ...m }));
+    if (estimateTokens(result, this.opts.charsPerToken) <= target) return result;
+
+    // 第一轮：逐级缩短工具结果桩（不动消息条数，配对绝对安全）
+    for (const stubChars of [1200, 400, 120, 0]) {
+      result = applyIntraTurnCompression(result, { keepTail: 6, stubChars, assistantChars: 400 });
+      if (estimateTokens(result, this.opts.charsPerToken) <= target) return result;
+    }
+
+    // 第二轮：丢弃最旧的「assistant(toolCalls) + tool 回复」组（保留首条 user 与尾部）
+    for (;;) {
+      if (estimateTokens(result, this.opts.charsPerToken) <= target) return result;
+      const headEnd = headEndIndex(result);
+      const tailStart = Math.max(headEnd, result.length - 6);
+      if (tailStart <= headEnd) return result;
+      const group = findOldestDroppableGroup(result, headEnd, tailStart);
+      if (!group) return result;
+      result = [...result.slice(0, group.start), ...result.slice(group.start + group.count)];
+    }
   }
 }
 

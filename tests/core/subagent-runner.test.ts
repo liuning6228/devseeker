@@ -446,6 +446,33 @@ describe('runSubagent - failure modes', () => {
     ).rejects.toMatchObject({ code: ErrorCodes.SUBAGENT_FAILED });
   });
 
+  it('★ 上下文超限 → 降级回传部分成果（partial=true），不再整轮失败丢成果', async () => {
+    const provider = new ScriptedProvider();
+    provider.push([
+      { type: 'text_delta', text: '已完成的调研片段' },
+      {
+        type: 'error',
+        error: {
+          code: ErrorCodes.PROVIDER_RESP_CONTEXT_OVERFLOW,
+          message: 'context window exceeded',
+          retryable: false,
+        },
+      },
+      { type: 'done', reason: 'error' },
+    ]);
+
+    const r = await runSubagent(
+      { provider, toolRegistry: buildRegistry() },
+      {
+        invocation: { subagent_type: 'Browser', description: 'x', prompt: 'y' },
+      },
+    );
+
+    expect(r.partial).toBe(true);
+    expect(r.summary).toContain('上下文已超限');
+    expect(r.summary).toContain('已完成的调研片段');
+  });
+
   it('max_turns → 降级回传部分成果（partial=true），不再硬失败丢成果', async () => {
     const provider = new ScriptedProvider();
     // 脚本上始终请求 tool_use，让 TaskLoop 达到 maxTurns

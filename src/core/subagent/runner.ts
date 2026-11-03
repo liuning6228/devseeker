@@ -265,9 +265,13 @@ export async function runSubagent(
     : (def.timeoutMs && def.timeoutMs > 0 ? def.timeoutMs : DEFAULT_TIMEOUT_MS);
 
   // ContextManager
+  // 注意：缺省**不能**用 128k 冒充 —— TaskLoop 的 90% 安全帽用的是 provider.contextWindow，
+  // 两边窗口不一致时会出现「按 128k 压缩、却被 32k 安全帽拦下」的矛盾（现场报错正是这种形态）。
+  // 未显式给 contextWindow 时，一律回退到**实际 provider** 的窗口。
+  const providerWindow = deps.provider.contextWindow || 128_000;
   const ctxWindow = inv.subagent_type === 'Vision'
-    ? (deps.visionProvider?.contextWindow ?? deps.contextWindow ?? 128_000)
-    : (deps.contextWindow ?? 128_000);
+    ? (deps.visionProvider?.contextWindow || deps.contextWindow || 128_000)
+    : (deps.contextWindow ?? providerWindow);
   const contextManager = new ContextManager({
     contextWindow: ctxWindow,
     outputReserve: 4096,
@@ -433,6 +437,16 @@ export async function runSubagent(
         });
       }
       if (end.reason === 'error') {
+        // 上下文超限（安全帽 / Provider 400）：回传已收集的部分成果，不整轮丢弃。
+        if (end.errorCode === ErrorCodes.PROVIDER_RESP_CONTEXT_OVERFLOW) {
+          return buildOverflowResult(
+            def.type,
+            lastAssistantText.trim() || lastNonEmptyText.trim(),
+            toolCallCount,
+            loop.getEditedFiles(),
+            commandsRun,
+          );
+        }
         throw new AgentError({
           code: ErrorCodes.SUBAGENT_FAILED,
           message: `子代理 ${def.type} 失败：${end.errorMessage ?? end.reason}`,
@@ -500,6 +514,19 @@ export async function runSubagent(
       if (commandsRun.length > 0) failure.commandsRun = commandsRun.slice(-8);
       lastError = err;
 
+      // 上下文超限：**不再整轮丢弃**。子代理已经跑过的 N 次工具调用正是调研成果，
+      // 旧行为抛 SUBAGENT_FAILED → 母代理只拿到一句“失败”，几十次检索全废。
+      // 改为降级回传部分成果（partial=true），母代理据此继续或拆分重派。
+      if (err.code === ErrorCodes.PROVIDER_RESP_CONTEXT_OVERFLOW) {
+        return buildOverflowResult(
+          def.type,
+          lastAssistantText.trim() || lastNonEmptyText.trim(),
+          toolCallCount,
+          salvage,
+          commandsRun,
+        );
+      }
+
       // 只有瞬态错误才重试
       const isRecoverable =
         err.code === ErrorCodes.PROVIDER_STREAM_BROKEN ||
@@ -563,6 +590,34 @@ async function runSubagentBackground(
   return {
     summary: `[BackgroundAgent: ${agentId}] 子代理已在后台启动（type=${agentType}）。`,
     stats: { toolCalls: 0 },
+  };
+}
+
+/**
+ * 上下文超限 → **降级回传部分成果**（partial=true）。
+ *
+ * 旧行为：抛 SUBAGENT_FAILED，主代理只拿到一句“失败”，子代理已执行的几十次
+ * 检索/工具调用全部丢失。这里把已收集的正文 + 跑过的命令 + 已改文件交回去，
+ * 主代理可据此继续，或拆分任务重派。
+ */
+function buildOverflowResult(
+  agentType: string,
+  partialText: string,
+  toolCalls: number,
+  editedFiles: readonly string[],
+  commands: readonly string[],
+): SubagentResult {
+  const partial = partialText.trim();
+  const summary = partial.length > 0
+    ? `⚠️ 子代理 ${agentType} 的上下文已超限（已执行 ${toolCalls} 次工具调用），任务未全部完成；以下为已收集的部分成果：\n\n${partial}`
+    : `⚠️ 子代理 ${agentType} 的上下文已超限（已执行 ${toolCalls} 次工具调用）且未输出文本总结。请把任务拆分为更小的子任务后重新派发，并在 prompt 里限定单次调研范围（例如只看一个目录/一个模块）。`;
+  return {
+    summary,
+    stats: { toolCalls },
+    partial: true,
+    ...(editedFiles.length > 0 ? { editedFiles } : {}),
+    ...(commands.length > 0 ? { commandsRun: commands.slice(-8) } : {}),
+    ...attachBrowserVerify(agentType, summary),
   };
 }
 

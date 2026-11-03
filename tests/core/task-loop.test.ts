@@ -19,6 +19,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { TaskLoop } from '../../src/core/task/loop.js';
 import type { TaskEvent } from '../../src/core/task/events.js';
 import { ContextManager } from '../../src/core/context/index.js';
+import { estimateTokens } from '../../src/core/context/manager.js';
 import type { IProvider } from '../../src/providers/base.js';
 import type {
   Capability,
@@ -88,6 +89,17 @@ class EchoTool implements ITool<{ text: string }, ToolResult> {
   readonly safetyLevel = 'read_only' as const;
   async execute(args: { text: string }): Promise<ToolResult> {
     return { ok: true, content: `ECHO: ${args.text}` };
+  }
+}
+
+/** 每次调用返回 30k 字符的大输出（模拟 bash 打印大日志） */
+class BigOutputTool implements ITool<Record<string, unknown>, ToolResult> {
+  readonly name = 'bash';
+  readonly description = 'returns a huge output';
+  readonly parameters = { type: 'object', properties: {} };
+  readonly safetyLevel = 'read_only' as const;
+  async execute(): Promise<ToolResult> {
+    return { ok: true, content: 'z'.repeat(30_000) };
   }
 }
 
@@ -219,6 +231,44 @@ describe('TaskLoop', () => {
 
     // 最终 task_end completed
     expect(events[events.length - 1]).toMatchObject({ type: 'task_end', reason: 'completed' });
+  });
+
+  it('★ 单轮内多次大输出把历史撑过 90% → 紧急裁量后继续（不再直接报错丢现场）', async () => {
+    const provider = new ScriptedProvider();
+    const rounds = 20;
+    for (let i = 0; i < rounds; i++) {
+      provider.push([
+        { type: 'tool_start', id: `big${i}`, name: 'bash' },
+        { type: 'tool_args_delta', id: `big${i}`, partial: '{}' },
+        { type: 'tool_end', id: `big${i}` },
+        { type: 'done', reason: 'tool_use' },
+      ]);
+    }
+    provider.push([
+      { type: 'text_delta', text: 'finished' },
+      { type: 'done', reason: 'stop' },
+    ]);
+
+    const registry = new ToolRegistry();
+    registry.register(new BigOutputTool());
+    const events: TaskEvent[] = [];
+    const loop = new TaskLoop({
+      provider,
+      toolRegistry: registry,
+      systemPrompt: 'x',
+      contextManager: new ContextManager({ contextWindow: 32_000, outputReserve: 4096 }),
+      onEvent: (e) => events.push(e),
+    });
+
+    await loop.send('go');
+
+    // 旧行为：第 19 轮左右撞 90%（28,800）→ 直接 task_end error，最后一次请求根本不会发出
+    expect(provider.calls).toHaveLength(rounds + 1);
+    expect(events[events.length - 1]).toMatchObject({ type: 'task_end', reason: 'completed' });
+    // 超限后的那次请求已经被裁到安全帽以内
+    expect(estimateTokens(provider.calls[provider.calls.length - 1]!.messages)).toBeLessThan(
+      32_000 * 0.9,
+    );
   });
 
   it('ends with error when provider emits error event', async () => {

@@ -11,6 +11,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   ContextManager,
+  applyIntraTurnCompression,
   estimateTokens,
   groupTurns,
   decideCompression,
@@ -220,6 +221,120 @@ describe('ContextManager.compress', () => {
     const result = cm.compress(msgs);
     expect(result.messages[0].role).toBe('system');
     expect(result.messages[0].content).toBe('Important system prompt');
+  });
+});
+
+describe('applyIntraTurnCompression（轮内压缩）', () => {
+  /** 单轮内 n 次工具调用（assistant.toolCalls + tool 回复交替） */
+  function singleTurn(n: number, toolChars: number): Message[] {
+    const msgs: Message[] = [
+      { role: 'system', content: 'SYSTEM' },
+      userMsg('任务本体：调研 X'),
+    ];
+    for (let i = 0; i < n; i++) {
+      msgs.push(
+        assistantMsg('', [
+          { id: `tc${i}`, name: 'bash', argsRaw: '{\"command\":\"ls\"}' },
+        ]),
+      );
+      msgs.push(toolResultMsg(`tc${i}`, 'x'.repeat(toolChars), 'bash'));
+    }
+    msgs.push(assistantMsg('FINAL'));
+    return msgs;
+  }
+
+  it('★ 单轮多次工具调用：中间 tool_result 换短桩，**不删任何消息**且：system / 首条 user / 最近结果保持', () => {
+    const msgs = singleTurn(10, 5000);
+    const out = applyIntraTurnCompression(msgs, { keepTail: 6, stubChars: 100 });
+
+    expect(out).toHaveLength(msgs.length); // 配对绝不被打断
+    expect(out[0]).toMatchObject({ role: 'system', content: 'SYSTEM' });
+    expect(out[1]).toMatchObject({ role: 'user', content: '任务本体：调研 X' });
+
+    // 中间工具结果已压成短桩
+    expect(String(out[2 + 1].content)).toContain('历史工具结果已压缩');
+    // 最近一条工具结果原样保留（模型需要刚跑完的输出）
+    const lastTool = [...out].reverse().find((m) => m.role === 'tool');
+    expect(String(lastTool?.content)).toHaveLength(5000);
+
+    // 配对守恒：每条 tool 的 toolCallId 都能在某个 assistant.toolCalls 里找到
+    const callIds = new Set(
+      out.flatMap((m) => (m.toolCalls ?? []).map((tc) => tc.id)),
+    );
+    const toolIds = out.filter((m) => m.role === 'tool').map((m) => m.toolCallId ?? '');
+    expect(toolIds).toHaveLength(10);
+    for (const id of toolIds) expect(callIds.has(id)).toBe(true);
+  });
+
+  it('消息数不足时不产生桩（不扰动短会话）', () => {
+    const msgs: Message[] = [
+      { role: 'system', content: 'S' },
+      userMsg('u'),
+      assistantMsg('', [{ id: 'tc0', name: 'bash', argsRaw: '{}' }]),
+      toolResultMsg('tc0', 'x'.repeat(10_000), 'bash'),
+      assistantMsg('done'),
+    ];
+    const out = applyIntraTurnCompression(msgs);
+    expect(out.map((m) => m.content)).toEqual(msgs.map((m) => m.content));
+  });
+});
+
+describe('ContextManager · 单轮长任务压得下去（IX 验收：不再撞 90% 安全帽）', () => {
+  it('★ 单轮 20 次大输出：常规 compress 后 < 90% 窗口', () => {
+    const cm = new ContextManager({ contextWindow: 32_000, outputReserve: 4096 });
+    const msgs: Message[] = [
+      { role: 'system', content: 's'.repeat(4000) },
+      userMsg('调研'.repeat(200)),
+    ];
+    for (let i = 0; i < 20; i++) {
+      msgs.push(assistantMsg('', [{ id: `tc${i}`, name: 'bash', argsRaw: '{}' }]));
+      msgs.push(toolResultMsg(`tc${i}`, 'y'.repeat(40_000), 'bash'));
+    }
+    const result = cm.compress(msgs);
+
+    // 旧行为：light 把每条 bash 截到 6000 字符 → 20 × 6000 ≈ 30k tokens，
+    // medium/heavy 因“只有 1 轮”无可丢弃 → 仍超 28.8k → 安全帽报错。
+    expect(estimateTokens(result.messages)).toBeLessThan(32_000 * 0.9);
+  });
+
+  it('★ trimToBudget：能把单轮长历史压到目标内（降级路径）', () => {
+    const cm = new ContextManager({ contextWindow: 32_000, outputReserve: 4096 });
+    const msgs: Message[] = [
+      { role: 'system', content: 'S'.repeat(1000) },
+      userMsg('任务本体'),
+    ];
+    for (let i = 0; i < 40; i++) {
+      msgs.push(assistantMsg('', [{ id: `tc${i}`, name: 'bash', argsRaw: '{}' }]));
+      msgs.push(toolResultMsg(`tc${i}`, 'z'.repeat(20_000), 'bash'));
+    }
+    const target = Math.floor(32_000 * 0.85);
+    const out = cm.trimToBudget(msgs, target);
+
+    expect(estimateTokens(out)).toBeLessThanOrEqual(target);
+    expect(out[0]).toMatchObject({ role: 'system', content: 'S'.repeat(1000) });
+    expect(out[1]).toMatchObject({ role: 'user', content: '任务本体' });
+    // 配对完整：没有孤儿 tool 消息
+    const callIds = new Set(out.flatMap((m) => (m.toolCalls ?? []).map((tc) => tc.id)));
+    for (const m of out) {
+      if (m.role === 'tool') expect(callIds.has(m.toolCallId ?? '')).toBe(true);
+    }
+  });
+
+  it('trimToBudget：目标不可达时**不死循环**，返回尽力结果且保留 system / 首条 user', () => {
+    const cm = new ContextManager({ contextWindow: 32_000, outputReserve: 4096 });
+    const msgs: Message[] = [
+      { role: 'system', content: 'S'.repeat(100) },
+      userMsg('U'.repeat(50_000)), // 首条 user 本身就超小目标
+    ];
+    const out = cm.trimToBudget(msgs, 100);
+    expect(out[0].role).toBe('system');
+    expect(out[1]).toMatchObject({ role: 'user' });
+  });
+
+  it('trimToBudget：已在预算内 → 原样返回（不无谓改写）', () => {
+    const cm = new ContextManager({ contextWindow: 32_000, outputReserve: 4096 });
+    const msgs: Message[] = [{ role: 'system', content: 'S' }, userMsg('hi')];
+    expect(cm.trimToBudget(msgs, 10_000)).toEqual(msgs);
   });
 });
 

@@ -1267,21 +1267,36 @@ export class TaskLoop {
         const estimatedTokens = estimateTokens(messages);
         const safetyThreshold = Math.floor(ctxWindow * 0.9);
         if (estimatedTokens > safetyThreshold) {
-          const overflowMsg =
-            `Error: 消息历史过长（约 ${estimatedTokens.toLocaleString()} tokens），` +
-            `已超过 Provider 上下文窗口 90%（${safetyThreshold.toLocaleString()}）。` +
-            `请开始新会话或简化需求。`;
-          log.warn(
-            { estimatedTokens, ctxWindow, safetyThreshold },
-            '[Safety Cap] estimated tokens exceed 90% of context window',
+          // 最后一道闸：先做**紧急轮内压缩**（截短/丢弃旧工具调用组），
+          // 压得下来就继续跑 —— 旧行为直接报错终止，把「已经很贵的调研现场」整轮丢掉。
+          const emergency = this.contextManager?.trimToBudget(
+            messages,
+            Math.floor(ctxWindow * 0.85),
           );
-          return {
-            kind: 'error' as const,
-            code: ErrorCodes.PROVIDER_RESP_CONTEXT_OVERFLOW,
-            message: overflowMsg,
-            assistantText: '',
-            toolCallCount: 0,
-          };
+          const emergencyTokens = emergency ? estimateTokens(emergency) : Number.POSITIVE_INFINITY;
+          if (emergency && emergencyTokens <= safetyThreshold) {
+            log.warn(
+              { estimatedTokens, ctxWindow, safetyThreshold, trimmedTokens: emergencyTokens },
+              '[Safety Cap] history trimmed to fit context window instead of aborting',
+            );
+            messages = emergency;
+          } else {
+            const overflowMsg =
+              `Error: 消息历史过长（约 ${estimatedTokens.toLocaleString()} tokens），` +
+              `已超过 Provider 上下文窗口 90%（${safetyThreshold.toLocaleString()}）。` +
+              `请开始新会话或简化需求。`;
+            log.warn(
+              { estimatedTokens, ctxWindow, safetyThreshold },
+              '[Safety Cap] estimated tokens exceed 90% of context window',
+            );
+            return {
+              kind: 'error' as const,
+              code: ErrorCodes.PROVIDER_RESP_CONTEXT_OVERFLOW,
+              message: overflowMsg,
+              assistantText: '',
+              toolCallCount: 0,
+            };
+          }
         }
       }
 

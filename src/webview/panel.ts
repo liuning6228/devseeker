@@ -188,7 +188,7 @@ import type { Skill } from '../core/skills/index.js';
 import { AgentLoader } from '../core/agents/index.js';
 import { HookManager, createDefaultManager, loadHookConfig } from '../core/hooks/index.js';
 import type { HookSpec } from '../core/hooks/index.js';
-import { ContextManager } from '../core/context/index.js';
+import { ContextManager, estimateTokens } from '../core/context/index.js';
 import type { ToolApprovalGate } from '../core/tools/registry.js';
 import { FileApprovalAuditSink } from '../core/tools/approval-audit.js';
 import { loadApprovalPolicy, loadPolicyYaml, getDefaultPolicyPath, writeApprovalPolicy } from '../core/tools/approval-policy-loader.js';
@@ -3419,19 +3419,18 @@ export class DualMindChatPanel {
 
           if (reason === 'context_overflow') {
             // C7: 先压缩历史，同级重试；压缩无效时降级到上下文窗口 >= 当前的模型
-            const ctxManager = new ContextManager({ contextWindow: provider.contextWindow });
-            const compressed = ctxManager.compress(priorMessages, 'heavy');
-            if (compressed.savingsPercent > 0) {
+            const retryMessages = this.buildOverflowRetryMessages(priorMessages, provider);
+            if (retryMessages) {
               fellBack = true;
               log.info(
-                { providerId: provider.id, savingsPercent: compressed.savingsPercent, originalTokens: compressed.originalTokens, compressedTokens: compressed.compressedTokens },
+                { providerId: provider.id },
                 'context_overflow: compressing history and retrying same level',
               );
               if (this.taskLoop === loop) this.taskLoop = null;
               await this.runWithProvider(
                 provider,
                 userInput,
-                compressed.messages,
+                retryMessages,
                 `context-overflow-retry-${provider.id}`,
                 images,
                 undefined,
@@ -3574,19 +3573,18 @@ export class DualMindChatPanel {
         }
 
         if (catchReason === 'context_overflow') {
-          const ctxManager = new ContextManager({ contextWindow: provider.contextWindow });
-          const compressed = ctxManager.compress(priorMessages, 'heavy');
-          if (compressed.savingsPercent > 0) {
+          const retryMessages = this.buildOverflowRetryMessages(priorMessages, provider);
+          if (retryMessages) {
             fellBack = true;
             log.info(
-              { providerId: provider.id, savingsPercent: compressed.savingsPercent },
+              { providerId: provider.id },
               'context_overflow (catch): compressing history and retrying same level',
             );
             if (this.taskLoop === loop) this.taskLoop = null;
             await this.runWithProvider(
               provider,
               userInput,
-              compressed.messages,
+              retryMessages,
               `context-overflow-catch-${provider.id}`,
               images,
               undefined,
@@ -5508,6 +5506,29 @@ export class DualMindChatPanel {
         }
       },
     };
+  }
+
+  /**
+   * context_overflow 恢复：常规 heavy 压缩 → 无效时做**紧急裁量**。
+   *
+   * 单轮长任务（一次 bash 输出几万字、几十次工具调用）下 heavy 丢不了整轮，
+   * `savingsPercent` 为 0 → 旧代码直接降级到更大窗口的模型；现在先 trimToBudget，
+   * 能压到 85% 以内就同模型重试。
+   */
+  private buildOverflowRetryMessages(
+    priorMessages: readonly Message[],
+    provider: IProvider,
+  ): Message[] | null {
+    const ctxManager = new ContextManager({ contextWindow: provider.contextWindow });
+    const compressed = ctxManager.compress(priorMessages, 'heavy');
+    if (compressed.savingsPercent > 0) return [...compressed.messages];
+    const trimmed = ctxManager.trimToBudget(
+      priorMessages,
+      Math.floor(provider.contextWindow * 0.85),
+    );
+    const before = estimateTokens(priorMessages);
+    if (estimateTokens(trimmed) >= before) return null;
+    return trimmed;
   }
 
   /**
