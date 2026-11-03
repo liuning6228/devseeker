@@ -5,6 +5,27 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-11-03
+
+修复长任务（尤其是子代理 Research / 大量 bash 输出）频繁失败的问题：上下文超过 Provider 窗口 90% 时
+直接报「消息历史过长」并丢整轮成果。根因是单轮内几十次工具调用无法被「按轮压缩」，且安全帽只有终 止一条路。
+
+### Fixed
+- **轮内压缩**（`src/core/context/manager.ts`）：新增 `applyIntraTurnCompression` —— 单轮（或轮数 ≤ protectedTurns）
+  时保留 system / 首条 user / 最近 6 条消息，把中间区段的工具结果替换为短桩；**不删消息**，`assistant.toolCalls`
+  与 `tool` 回复的配对绝不会被打断。`compress()` 在用量 ≥55% 预算时启用；尾部保留的「最近工具结果」也服从单条上限。
+- **紧急裁量**（`src/core/context/manager.ts`）：新增 `trimToBudget()` —— 短桩 → 更短桩 → 丢最旧工具调用组，
+  把历史压到指定 token 目标内（system / 首条 user / 最近消息始终保留）。
+- **安全帽不再直接终止**（`src/core/task/loop.ts`）：超过 90% 时先 `trimToBudget` 到 85%，压得下就继续跑；
+  只有「system + 首条任务 prompt」本身超限时才报原错误。
+- **子代理超限不再整轮失败**（`src/core/subagent/runner.ts`）：返回 `partial: true` 的部分成果（已收集正文 +
+  跑过的命令 + 已改文件），主代理可据此继续或拆分重派；ContextManager 缺省窗口改为回退真实 `provider.contextWindow`，
+  消除「按 128k 压缩、却被 32k 安全帽拦下」的账本不一致。
+- **恢复链路**（`src/webview/panel.ts`）：`context_overflow` 时先常规 heavy 压缩，压不动再做紧急裁量，最后才降级到更大窗口模型。
+
+> 兼容性：无新增配置键 / 命令 id / IPC 通道。上下文窗口仍由 `devSeeker.models.*.contextWindow`（或模型映射表）决定；
+> 若「系统提示 + 首条任务」本身超过窗口 85%，仍会提示拆分任务 —— 这种情况无法安全裁剪。
+
 ## [1.4.1] - 2026-11-02
 
 修复日志时间显示为 UTC（比本地时间慢 8 小时）的问题。此前写入与展示两侧都走 `toISOString()`，
