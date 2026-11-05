@@ -389,13 +389,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
    * 而 AppWithNav 的状态不会自动流下来。两边各自监听 collab_config 更直白。
    */
   const [collabConfig, setCollabConfig] = useState<CollabConfigSnapshot | null>(null);
-  /**
-   * 协作规模（v2.1：与工作模式正交）。
-   *
-   * 默认 `off` 而非 v2.0 的 `expert`——打开协作开关不应静默把「智能体」
-   * 变成「专家模式」，用户没点过任何东西。
-   */
-  const [collabMode, setCollabMode] = useState<'off' | 'expert' | 'team'>('off');
+  /** 当前协作三模式（默认专家） */
+  const [collabMode, setCollabMode] = useState<'qa' | 'expert' | 'team'>('expert');
   /** 当前对话的团队（团队模式下发给谁） */
   const [currentTeamId, setCurrentTeamId] = useState<string | undefined>(undefined);
   /** 未读数（FR-8.3）：前端对比 messageCount 增量维护 */
@@ -405,12 +400,12 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   /** 当前打开的线程（供消息回调读最新值，避免闭包陈旧） */
   const activeThreadKeyRef = useRef<string | undefined>(undefined);
 
-  /** 切协作规模：只决定「派多少人」，不改工作模式 */
-  const handleSelectCollabMode = useCallback((m: 'off' | 'expert' | 'team') => {
+  /** 切模式：瞬时生效，无确认（FR-1.4） */
+  const handleSelectCollabMode = useCallback((m: 'qa' | 'expert' | 'team') => {
     setCollabMode(m);
-    // 只有智能体模式能派活：从这里进入时确保工作模式回到 agent
-    // （下拉本身只在 agent 下可见，这属于防御性兼容）
-    if (m !== 'off') postToHost({ type: 'set_mode', mode: 'agent' });
+    // 映射到宿主内部 mode：qa → ask（工具白名单在权限层收窄）；expert/team → agent
+    const internal: 'agent' | 'ask' = m === 'qa' ? 'ask' : 'agent';
+    postToHost({ type: 'set_mode', mode: internal });
   }, []);
 
   useEffect(() => {
@@ -1275,7 +1270,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             postToHost={postToHost}
             teams={teams}
             threads={threads}
-            workMode={state.modeStatus?.current ?? 'agent'}
+            collabMode={collabMode}
             threadUnread={unreadByThread}
             activeThreadKey={activeThreadKey}
             threadMessages={threadMessages}

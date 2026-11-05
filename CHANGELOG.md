@@ -5,40 +5,53 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.1] - 2026-11-05
+## [2.0.2] - 2026-11-05
 
-修复 v2.0.0 的一个交互回归：**开启协作后，底部的「工作模式」选择器被协作三模式替换**，导致「规划师」「调试专家」不可达。
+**回退 2.0.1**：那次修复方向错了。
 
-根因在 `webview-ui/src/components/Composer.tsx` 的 `displayOptions` 三元表达式：
+### 为什么 2.0.1 是错的
 
-```ts
-const displayOptions = collabEnabled ? COLLAB_MODE_OPTIONS : modeList...
-```
+2.0.1 把「协作三模式」当成覆盖了四模式选择器的 bug，于是在协作开启时把
+「智能体 / 规划师 / 调试专家 / 智能问答」四模式重新露出来。但根据需求文档
+`docs/plans/agent-team-requirements.md`，**这是设计本身**：
 
-三个连带问题：
+> **FR-1.2 专家模式（主智能体合体）**：专家模式是**一个统一的主智能体**，
+> 内部聚合执行（Agent）、规划（Planner）、调试（Debugger）三种角色能力；
+> 由主智能体根据任务阶段**自行决定**使用哪种角色。
+> 用户只与主智能体对话，不感知也不干预角色切换。
+>
+> - R3：角色切换由主智能体自主决定，**用户无需也无权手动切换**；
+> - R4：UI 可显示「当前角色」作为状态提示，但**不得做成可切换控件**；
+> - AC-1.2.5：Given 专家模式，When 查看输入框，Then **不存在「切换专家」下拉或类似控件**。
 
-1. **能力丢失**：团队组建的四阶段流程（创建→沟通→方案→批准）本身就是规划行为，但开协作后「规划师」选不到；
-2. **同名不同义**：协作的 `qa` 与工作模式的 `ask` 在 UI 上都叫「智能问答」，背后是两套权限实现（`collab/mode.ts` 能力矩阵 vs `modes/index.ts` 的 safetyLevel 过滤）；
-3. **默认值跳变**：`collabMode` 默认 `expert`，一开协作就从「智能体」变成「专家模式」，用户没点过任何东西。
+2.0.1 新增的「工作模式」下拉正好违反了 AC-1.2.5，也与 FR-11.3
+（专家模式无额外人工审批）冲突——它把协作模式切换重新塞回了确认弹窗。
+
+宿主侧的实现也印证了这个设计：专家模式下宿主工作模式固定为 `agent`，
+角色切换由 `switch_mode` 工具完成且**自动批准、不弹窗**（`panel.ts` 的
+`switch_mode` 审批回调），即 FR-1.2 R2/R3 的落地。
+
+### Reverted
+
+- 删除 `webview-ui/src/mode-options.ts` / `mode-options.test.ts`
+- `Composer`：恢复协作模式下三模式（智能问答 / 专家 / 团队）选择器，
+  且切换瞬时生效、不弹确认
+- `App`：`collabMode` 回到 `'qa' | 'expert' | 'team'`，默认 `expert`
+- `SessionDrawer`：prop 恢复为 `collabMode`，组织架构 Tab 隐显依据回到「协作模式 == qa」
 
 ### Changed
 
-- **工作模式 × 协作规模正交**（新增 `webview-ui/src/mode-options.ts`）：
-  - 「工作模式」选择器**始终是四模式**：智能体 / 规划师 / 调试专家 / 智能问答
-  - 「协作规模」作为独立下拉：单人 / 专家并行 / 团队，**仅在智能体模式下可见**
-  - 规划师 / 调试专家 有固定的只读、排障流程，不叠加组队；智能问答本身不派活
-- `collabMode` 默认值由 `expert` 改为 `off`，消除开协作即切模式的静默变化
-- 侧栏「组织架构」Tab 的显隐依据由「协作模式 == qa」改为「工作模式 == ask」（`SessionDrawer` 的 prop 随之由 `collabMode` 改为 `workMode`）
-- 工作模式切换恢复确认弹窗（v2.0 在协作开启时跳过了确认，但工作模式会改变工具白名单，应当确认）
+- `README` 补明专家模式是三合一且**无手动切换控件**，避免同类误读重演
+- `README` 修正裁决路由描述（v2.0 起所有请示均交主智能体，不再升级到人）
 
 ### 测试
 
-- 新增 `webview-ui/src/mode-options.test.ts`（18 用例）
-- 全量回归：**270 个测试文件、3814 个测试用例通过**
+- 全量回归：**269 个测试文件、3796 个测试用例通过**（回到 v2.0.0 基线）
 
-### 已知限制
+## [2.0.1] - 2026-11-05 · 已回退
 
-- 宿主侧 `src/core/collab/mode.ts` 仍保留 `qa` 档位（`CollabMode` 类型未收窄）。它由宿主内部使用，与 UI 已无耦合；收窄需同步 `team.ts` / `prompts.ts` / `qa-mode.ts`，留待后续批次。
+把「协作三模式取代四模式」当成 bug 修掉了，违反 FR-1.2 / AC-1.2.5。
+详见 [2.0.2]。
 
 ## [2.0.0] - 2026-11-05
 
