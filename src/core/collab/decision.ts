@@ -45,13 +45,13 @@ export type DecisionRouteKind =
 
 export interface DecisionRouting {
   readonly kind: DecisionRouteKind;
-  /** 是否必须升级到人（AC-2.5.3 / AC-2.5.5） */
+  /** 是否必须升级到人（v2.0：一律 false，所有请示交给主智能体决定） */
   readonly escalateToHuman: boolean;
-  /** 给人看的理由（仅升级时有） */
+  /** 分类说明（用于日志审计） */
   readonly reason?: string;
 }
 
-/** 破坏性操作：不可逆，一律升级 */
+/** 破坏性操作：不可逆（v2.0：分类仍保留，但交由主智能体裁决而非自动升级） */
 const DESTRUCTIVE_PATTERNS: readonly RegExp[] = [
   // 放宽到 20 字符：「需要删除旧的 payments 表」中间隔了 12 个字符
   /删除[^\u3002\uff01\uff1f]{0,20}(表|数据库|数据|索引|分支|仓库)/,
@@ -160,7 +160,7 @@ function truncate(s: string, n: number): string {
   return s.length <= n ? s : `${s.slice(0, n)}…`;
 }
 
-/** 给人看的一句话（升级时用） */
+/** 分类说明（用于日志审计，v2.0 后不再用于人工升级路径） */
 export function describeRouting(r: DecisionRouting): string {
   switch (r.kind) {
     case 'destructive': return '需要确认：涉及不可逆操作';

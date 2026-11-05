@@ -2413,8 +2413,7 @@ export class DualMindChatPanel {
   }
 
   /**
-   /**
-    * 把真实 agentId 回写到一个 `pending` 成员上。
+   * 把真实 agentId 回写到一个 `pending` 成员上。
     *
     * 匹配策略（从精确到宽松）：
     * 1. `description` 里含该成员的 `role`（Leader 通常会把职责写进 description）
