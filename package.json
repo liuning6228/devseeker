@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "1.4.2",
+  "version": "2.0.0",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -206,6 +206,20 @@
             "type": "boolean",
             "default": false,
             "markdownDescription": "生成 Repo Wiki 时允许对热度 TOP 10 的模块调用一次模型生成「这个模块是干什么的」摘要。默认关闭，只生成纯结构文档（不消耗 token）。也可在 DevSeeker 面板 → 设置 → 通用 →「能力开关」切换。",
+            "scope": "application"
+          },
+          "devSeeker.collab.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "启用多智能体协作（团队模式 / 组织架构视图 / 智能体间通信）。关闭时行为与 v1.4.2 完全一致。",
+            "scope": "application"
+          },
+          "devSeeker.collab.team.maxSubAgents": {
+            "type": "number",
+            "default": 12,
+            "minimum": 1,
+            "maximum": 50,
+            "markdownDescription": "单个团队可创建的子智能体数量上限（不含主智能体）。只限制新建，不影响已有团队。或在 DevSeeker 面板 → 设置 → 协作 中修改。",
             "scope": "application"
           }
         }

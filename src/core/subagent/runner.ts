@@ -54,7 +54,7 @@ import { getLogger } from '../../infra/logger.js';
 import { applyNicknameToSubagentPrompt } from '../../infra/nickname.js';
 import { FORK_BOILERPLATE_TAG, buildForkSystemPrompt, isInsideFork } from './fork-agent.js';
 import { canSpawn, normalizeIsolation, type IsolationConfig } from './delegation-config.js';
-import { resolveToolsets, applyBlockedTools, isDelegateBlockedFor } from './toolset-resolver.js';
+import { resolveToolsets, applyBlockedTools, isDelegateBlockedFor, type DelegateContext } from './toolset-resolver.js';
 import { isWriterSubagentType } from './types.js';
 import { parseBrowserVerifyFor } from '../browser/verify-parse.js';
 import type { Message } from '../../providers/types.js';
@@ -129,6 +129,14 @@ export interface SubagentRunnerDeps {
    * false → 即使 subagent_type=Implement 也退化为只读（一键回退开关）。
    */
   writeEnabled?: boolean;
+  /**
+   * 协作上下文（P3 新增，**可选**）。
+   *
+   * 缺省 = 协作未启用：`isDelegateBlockedFor` 只走旧逻辑（契约 C2，与 v1.4.2 一致）。
+   * P4 会话创建时注入：Leader → `{ mode:'team', role:'main', depth:0 }`，
+   * 子代理 → `role:'worker'`，`depth` 为实际层级。
+   */
+  delegateContext?: DelegateContext;
 }
 
 export interface RunSubagentOptions {
@@ -231,7 +239,7 @@ export async function runSubagent(
   const writeCapable = isWriterSubagentType(def.type) && deps.writeEnabled !== false;
   const allowsWildcard = def.allowedTools.has('*');
   const toolFilter: TaskLoopToolFilter = (tool) => {
-    if (isDelegateBlockedFor(def.type, tool.name)) return false;
+    if (isDelegateBlockedFor(def.type, tool.name, deps.delegateContext)) return false;
     if (!writeCapable && isEditTool(tool.name)) return false;
     return allowsWildcard || def.allowedTools.has(tool.name);
   };

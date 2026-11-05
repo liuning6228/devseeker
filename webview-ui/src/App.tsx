@@ -19,8 +19,16 @@ import type {
   EmbedConfigPayload,
   ApprovalPolicyConfigPayload,
   GeneralPrefsPayload,
+  CollabConfigSnapshot,
+  CollabConfigKey,
+  TeamSnapshotPayload,
+  ThreadSummaryPayload,
+  ThreadMessagePayload,
+  ProgressSnapshotPayload,
+  WorkEventPayload,
 } from './protocol';
 import { MessageList } from './components/MessageList';
+import { ProgressPanel } from './components/chat/ProgressPanel.js';
 import { Composer } from './components/Composer';
 import { StatusBar, ContextBadge } from './components/StatusBar';
 import { SessionDrawer } from './components/SessionDrawer';
@@ -155,6 +163,12 @@ function AppWithNav(): JSX.Element {
    * `general_prefs` 才变——写入失败时开关不会先变再弹回去。
    */
   const [generalPrefs, setGeneralPrefs] = useState<GeneralPrefsPayload | null>(null);
+  /**
+   * 设置 → 协作当前值（FR-12）。
+   *
+   * 同 generalPrefs：只从宿主回推写入，不做乐观 UI。
+   */
+  const [collabConfig, setCollabConfig] = useState<CollabConfigSnapshot | null>(null);
   // ask_user_question 弹窗状态（提升到 AppWithNav 层级，确保所有视图下都能弹窗）
   const [askQuestion, setAskQuestion] = useState<AskQuestionPayload | null>(null);
   // approval_request 审批弹窗状态（非聊天视图时展示独立覆盖层；支持多个并发）
@@ -178,6 +192,9 @@ function AppWithNav(): JSX.Element {
       }
       if (msg?.type === 'general_prefs') {
         setGeneralPrefs(msg.payload as GeneralPrefsPayload);
+      }
+      if (msg?.type === 'collab_config') {
+        setCollabConfig(msg.payload as CollabConfigSnapshot);
       }
       if (msg?.type === 'ask_question') {
         setAskQuestion(msg.payload as AskQuestionPayload);
@@ -297,7 +314,7 @@ function AppWithNav(): JSX.Element {
             <AppInner onNavigate={handleNavigate} currentView={currentView} />
           </div>
           {currentView === 'settings' && (
-            <SettingsView config={settingsModelConfig} searchConfig={settingsSearchConfig} embedConfig={settingsEmbedConfig} approvalConfig={settingsApprovalConfig} generalPrefs={generalPrefs} nickname={state.nickname} onBack={() => handleNavigate('chat')} />
+            <SettingsView config={settingsModelConfig} searchConfig={settingsSearchConfig} embedConfig={settingsEmbedConfig} approvalConfig={settingsApprovalConfig} generalPrefs={generalPrefs} collabConfig={collabConfig} onUpdateCollabConfig={(field: CollabConfigKey, value: number | boolean) => postToHost({ type: 'update_collab_config', field, value })} nickname={state.nickname} onBack={() => handleNavigate('chat')} />
           )}
           {currentView === 'history' && (
             <HistoryView
@@ -352,6 +369,118 @@ const NOOP_PLACEHOLDER = null as unknown as React.FC<{onBack?: () => void}>;
 
 function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => void; currentView: View }): JSX.Element {
   const [state, dispatch] = useReducer(reducer, initialState);
+  /** 团队列表（FR-13）：由宿主 teams_snapshot 推送（侧栏组织架构区数据源） */
+  const [teams, setTeams] = useState<readonly TeamSnapshotPayload[]>([]);
+  /** 窗口列表（Thread 视图）：由宿主 threads_snapshot 推送 */
+  const [threads, setThreads] = useState<readonly ThreadSummaryPayload[]>([]);
+  /** 当前打开的窗口与它的消息 */
+  const [activeThreadKey, setActiveThreadKey] = useState<string | undefined>(undefined);
+  const [threadMessages, setThreadMessages] = useState<readonly ThreadMessagePayload[]>([]);
+  /** 团队进度（FR-7）：只在关键节点推送 */
+  const [progress, setProgress] = useState<ProgressSnapshotPayload | null>(null);
+  /** 工作事件（时间线「工作」泳道） */
+  const [workEvents, setWorkEvents] = useState<readonly WorkEventPayload[]>([]);
+  /** 临时提示（宿主推的 hold/clarify 原因） */
+  const [collabToast, setCollabToast] = useState<string>('');
+  /**
+   * 协作配置（AppInner 自持）。
+   *
+   * 为什么不复用 AppWithNav 的同名 state：Composer 在 AppInner 里，
+   * 而 AppWithNav 的状态不会自动流下来。两边各自监听 collab_config 更直白。
+   */
+  const [collabConfig, setCollabConfig] = useState<CollabConfigSnapshot | null>(null);
+  /** 当前协作三模式（默认专家） */
+  const [collabMode, setCollabMode] = useState<'qa' | 'expert' | 'team'>('expert');
+  /** 当前对话的团队（团队模式下发给谁） */
+  const [currentTeamId, setCurrentTeamId] = useState<string | undefined>(undefined);
+  /** 未读数（FR-8.3）：前端对比 messageCount 增量维护 */
+  const [unreadByThread, setUnreadByThread] = useState<Record<string, number>>({});
+  /** 上一次的 messageCount 快照（用于算增量） */
+  const prevThreadCounts = useRef<Record<string, number>>({});
+  /** 当前打开的线程（供消息回调读最新值，避免闭包陈旧） */
+  const activeThreadKeyRef = useRef<string | undefined>(undefined);
+
+  /** 切模式：瞬时生效，无确认（FR-1.4） */
+  const handleSelectCollabMode = useCallback((m: 'qa' | 'expert' | 'team') => {
+    setCollabMode(m);
+    // 映射到宿主内部 mode：qa → ask（工具白名单在权限层收窄）；expert/team → agent
+    const internal: 'agent' | 'ask' = m === 'qa' ? 'ask' : 'agent';
+    postToHost({ type: 'set_mode', mode: internal });
+  }, []);
+
+  useEffect(() => {
+    function onTeamsMessage(ev: MessageEvent) {
+      const msg = ev.data;
+      if (msg?.type === 'teams_snapshot') {
+        setTeams((msg.teams ?? []) as readonly TeamSnapshotPayload[]);
+      }
+      if (msg?.type === 'threads_snapshot') {
+        const next = (msg.threads ?? []) as readonly ThreadSummaryPayload[];
+        setThreads(next);
+        // 未读增量：新消息数 - 上次快照数；当前打开的线程不计未读
+        const prev = prevThreadCounts.current;
+        const inc: Record<string, number> = {};
+        for (const t of next) {
+          // 首次见到该线程时 old = 当前值，不产生未读
+          const old = prev[t.threadKey] ?? t.messageCount;
+          const d = t.messageCount - old;
+          if (d > 0 && t.threadKey !== activeThreadKeyRef.current) inc[t.threadKey] = d;
+        }
+        prevThreadCounts.current = Object.fromEntries(next.map((t) => [t.threadKey, t.messageCount]));
+        if (Object.keys(inc).length > 0) {
+          setUnreadByThread((cur) => {
+            const out = { ...cur };
+            for (const [k, v] of Object.entries(inc)) out[k] = (out[k] ?? 0) + v;
+            return out;
+          });
+        }
+      }
+      if (msg?.type === 'thread_messages') {
+        setThreadMessages((msg.messages ?? []) as readonly ThreadMessagePayload[]);
+      }
+      if (msg?.type === 'progress_snapshot') {
+        setProgress(msg.payload as ProgressSnapshotPayload);
+      }
+      if (msg?.type === 'collab_config') {
+        setCollabConfig(msg.payload as CollabConfigSnapshot);
+      }
+      if (msg?.type === 'work_events_snapshot') {
+        setWorkEvents((msg.events ?? []) as readonly WorkEventPayload[]);
+      }
+      if (msg?.type === 'export_collab_result') {
+        setCollabToast(msg.message as string);
+        setTimeout(() => setCollabToast(''), msg.ok ? 9000 : 6000);
+      }
+      if (msg?.type === 'team_feedback_result') {
+        const p = msg.payload as { action?: string; reason?: string; candidates?: string[] };
+        if (p.action === 'hold' && p.reason) {
+          setCollabToast(p.reason);
+          setTimeout(() => setCollabToast(''), 5000);
+        }
+        if (p.action === 'clarify' && p.candidates && p.candidates.length > 0) {
+          setCollabToast(`主智能体在确认：${p.candidates.join('  ')}`);
+          setTimeout(() => setCollabToast(''), 8000);
+        }
+      }
+      if (msg?.type === 'team_plan_ready') {
+        // 必须由 AppInner 自己的 reducer 处理：卡片渲染读的正是 AppState.messages。
+        // （AppWithNav 的 dispatch 属于 ExtensionStateContext，写进去不会出现在消息流里）
+        dispatch({ type: 'ORG_PLAN', teamId: msg.teamId, plan: msg.plan });
+      }
+    }
+    window.addEventListener('message', onTeamsMessage);
+    return () => window.removeEventListener('message', onTeamsMessage);
+  }, []);
+
+  // 会话就绪/切换时主动拉一次侧栏数据（team / thread / work_event）。
+  // 不拉的话侧栏只会显示「还没有团队」—— 因为宿主只在事件发生时推送。
+  // 注意：panel.ts 明确「不再自动设置 currentSession = latest」，
+  // 所以新开面板时 currentSessionId 为 undefined，必须用 'default' 兑底，
+  // 否则「新建团队」会静默失败。
+  const sidebarSessionId = state.currentSessionId ?? 'default';
+  useEffect(() => {
+    postToHost({ type: 'get_teams', sessionId: sidebarSessionId });
+  }, [sidebarSessionId]);
   // 昵称来自 ExtensionState 上下文（由 AppWithNav 的 nickname 消息分发维护）；
   // 聊天 reducer（AppState）不含昵称，两者职责分离
   const { state: extState } = useExtensionState();
@@ -1139,9 +1268,73 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             onDelete={handleDeleteSession}
             onDeleteMultiple={(ids) => postToHost({ type: 'delete_sessions', sessionIds: ids })}
             postToHost={postToHost}
+            teams={teams}
+            threads={threads}
+            collabMode={collabMode}
+            threadUnread={unreadByThread}
+            activeThreadKey={activeThreadKey}
+            threadMessages={threadMessages}
+            onSelectThread={(key) => {
+              if (!key) {
+                setActiveThreadKey(undefined);
+                setThreadMessages([]);
+                return;
+              }
+              // 先清空，避免切换瞬间显示上一个窗口的残留消息
+              setActiveThreadKey(key);
+              activeThreadKeyRef.current = key;
+              // 打开即已读（FR-8.3.4）
+              setUnreadByThread((cur) => ({ ...cur, [key]: 0 }));
+              setThreadMessages([]);
+              postToHost({ type: 'get_thread_messages', threadKey: key });
+            }}
+            timelineItems={[
+              ...workEvents.map((e) => ({
+                id: e.eventId,
+                lane: 'work' as const,
+                ts: e.ts,
+                title: e.title,
+                ...(e.detail ? { detail: e.detail } : {}),
+              })),
+              ...threadMessages.map((m) => ({
+                id: m.messageId,
+                lane: 'chat' as const,
+                ts: m.ts,
+                title: `${m.senderName}：${m.text.replace(/\s+/g, ' ').slice(0, 40)}`,
+              })),
+            ].sort((a, b) => a.ts - b.ts)}
+            onCreateTeam={(name) => {
+              // 与下方 get_teams 用同一个 sessionId 兑底，保证写入与读取同键
+              postToHost({ type: 'team_create', sessionId: sidebarSessionId, name });
+            }}
+            onStartPlanning={(teamId) => {
+              postToHost({ type: 'team_start_planning', sessionId: sidebarSessionId, teamId });
+            }}
+            onExportCollab={() => {
+              postToHost({ type: 'export_collab', sessionId: sidebarSessionId });
+            }}
           />
         )}
         <div className="app__main flex flex-col flex-1 min-w-0 min-h-0">
+          {collabToast && (
+            <div
+              role="status"
+              style={{
+                padding: '5px 10px', fontSize: 11,
+                background: 'var(--vscode-inputValidation-warningBackground, rgba(210,153,34,.15))',
+                borderBottom: '1px solid var(--vscode-editorWarning-foreground, #d29922)',
+              }}
+            >
+              {collabToast}
+            </div>
+          )}
+          {progress && (
+            <ProgressPanel
+              percent={progress.percent}
+              summary={progress.summary}
+              updatedAt={progress.updatedAt}
+            />
+          )}
           {state.messages.length > 0 && (
             <TaskHeader
               userMessage={(() => {
@@ -1232,6 +1425,15 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
         onSelectProvider={handleSelectProvider}
         mode={state.modeStatus}
         onSelectMode={handleSelectMode}
+        collabEnabled={collabConfig?.enabled === true}
+        collabMode={collabMode}
+        onSelectCollabMode={handleSelectCollabMode}
+        teams={teams.map((t) => ({ teamId: t.teamId, name: t.name }))}
+        currentTeamId={currentTeamId}
+        onSelectTeam={setCurrentTeamId}
+        agentNames={Array.from(new Set(
+          teams.flatMap((t) => [t.name, ...(t.members ?? []).map((m) => m.name)]),
+        ))}
         cost={costLine}
         usage={usageLine}
         contextBadge={state.lastContextStats ? <ContextBadge stats={state.lastContextStats} /> : null}

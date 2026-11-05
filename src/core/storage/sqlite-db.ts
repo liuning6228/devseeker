@@ -54,7 +54,7 @@ export interface SqliteStmtLike {
 }
 
 /** 当前最新 schema 版本；每次新增迁移递增。 */
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 // ─────────── better-sqlite3 包装层 ───────────
 
@@ -532,6 +532,107 @@ function applyPragmas(db: SqliteDatabaseLike): void {
  * 后续新增版本时：
  *   if (v < 2) { db.exec(migrations_for_v2); db.pragma('user_version = 2'); }
  */
+/**
+ * v3 schema：多智能体协作（threads / thread_messages / mailboxes / mention_obligations / work_events）。
+ *
+ * 全部 `IF NOT EXISTS` 保证幂等；只新增表，不改现有 4 表。
+ * 主对话仍存 `sessions.messages`，本组表只承载「多 agent 通信」与「工作事件」。
+ */
+export const SCHEMA_V3 = /* sql */ `
+CREATE TABLE IF NOT EXISTS threads (
+  thread_key    TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL,
+  kind          TEXT NOT NULL,
+  mode          TEXT NOT NULL,
+  participants  TEXT NOT NULL,
+  group_info    TEXT,
+  seq           INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  archived      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_threads_session ON threads(session_id, archived, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS thread_messages (
+  thread_key  TEXT NOT NULL,
+  seq         INTEGER NOT NULL,
+  message_id  TEXT NOT NULL,
+  ts          INTEGER NOT NULL,
+  sender_id   TEXT NOT NULL,
+  payload     TEXT NOT NULL,
+  PRIMARY KEY (thread_key, seq),
+  UNIQUE (thread_key, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tm_ts ON thread_messages(thread_key, ts);
+
+CREATE TABLE IF NOT EXISTS mailboxes (
+  entry_id     TEXT PRIMARY KEY,
+  agent_id     TEXT NOT NULL,
+  message_id   TEXT NOT NULL,
+  thread_key   TEXT NOT NULL,
+  priority     TEXT NOT NULL,
+  state        TEXT NOT NULL,
+  queued_at    INTEGER NOT NULL,
+  delivered_at INTEGER,
+  consumed_at  INTEGER,
+  safe_point   TEXT,
+  impact       TEXT,
+  coalesced    INTEGER DEFAULT 1,
+  UNIQUE (agent_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mb_pending ON mailboxes(agent_id, state, priority, queued_at);
+
+CREATE TABLE IF NOT EXISTS mention_obligations (
+  obligation_id       TEXT PRIMARY KEY,
+  thread_key          TEXT NOT NULL,
+  message_id          TEXT NOT NULL,
+  mentioned_agent_id  TEXT NOT NULL,
+  issuer_id           TEXT NOT NULL,
+  created_at          INTEGER NOT NULL,
+  deadline_at         INTEGER NOT NULL,
+  state               TEXT NOT NULL,
+  answer_message_id   TEXT,
+  escalated_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ob_pending ON mention_obligations(state, deadline_at);
+
+CREATE TABLE IF NOT EXISTS work_events (
+  event_id      TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL,
+  agent_id      TEXT NOT NULL,
+  type          TEXT NOT NULL,
+  ts            INTEGER NOT NULL,
+  turn          INTEGER NOT NULL DEFAULT 0,
+  payload       TEXT NOT NULL,
+  trigger_msgs  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_we_session ON work_events(session_id, ts);
+`;
+
+/**
+ * v4 schema：团队阶段与方案（FR-2 四阶段）。
+ *
+ * 为什么单独建表而不塞进 `threads.group_info`：
+ * - `threads` 是「对话容器」，`teams` 是「组织结构」，生命周期不同；
+ * - 团队需要在没有 Thread 时也存在（刚创建、还没聊过）；
+ * - `phase` 与 `plan` 是团队级状态，不应跟着某个 Thread 走。
+ */
+export const SCHEMA_V4 = /* sql */ `
+CREATE TABLE IF NOT EXISTS teams (
+  team_id     TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  phase       TEXT NOT NULL,
+  leader_id   TEXT NOT NULL,
+  member_ids  TEXT NOT NULL DEFAULT '[]',
+  plan_json   TEXT,
+  clarified   INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_teams_session ON teams(session_id, updated_at DESC);
+`;
+
 export function applyMigrations(db: SqliteDatabaseLike): void {
   const row = db.pragma('user_version') as Array<{ user_version: number }> | number;
   // better-sqlite3 pragma(string) 默认返回对象数组；加 `, { simple: true }` 返回数字。
@@ -553,6 +654,16 @@ export function applyMigrations(db: SqliteDatabaseLike): void {
       DROP TABLE IF EXISTS vec_meta;
     `);
     db.pragma('user_version = 2');
+  }
+  if (current < 3) {
+    // 多智能体协作 v3：只新增 5 张表，与现有 sessions / total_cost / usage / meta 并存
+    db.exec(SCHEMA_V3);
+    db.pragma('user_version = 3');
+  }
+  if (current < 4) {
+    // 团队阶段与方案（FR-2）
+    db.exec(SCHEMA_V4);
+    db.pragma('user_version = 4');
   }
 }
 

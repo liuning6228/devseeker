@@ -18,6 +18,23 @@ export interface ComposerProps {
   /** 当前 mode 状态 */
   mode?: ModeStatusPayload;
   onSelectMode?: (mode: 'agent' | 'plan' | 'debug' | 'ask') => void;
+  /**
+   * 协作是否启用（FR-1）。
+   *
+   * true 时底部模式选择器变为三模式（智能问答 / 专家 / 团队），
+   * 且**不弹确认对话框**（FR-1.4：切换瞬时生效）。
+   * false 时保持原四模式 + 原确认流程（契约 C8：关闭态零变化）。
+   */
+  collabEnabled?: boolean;
+  /** 当前协作模式 */
+  collabMode?: 'qa' | 'expert' | 'team';
+  onSelectCollabMode?: (mode: 'qa' | 'expert' | 'team') => void;
+  /** 团队列表（仅团队模式显示选择器，FR-13.4） */
+  teams?: readonly { teamId: string; name: string }[];
+  currentTeamId?: string;
+  onSelectTeam?: (teamId: string) => void;
+  /** 可 @ 的成员名（FR-4.1，团队模式下列表优先展示） */
+  agentNames?: readonly string[];
   /** 成本文本（如 `本次 ¥0.003 · cache 42%`） */
   cost?: string;
   /** usage 文本（如 `in 12 · out 340`） */
@@ -59,6 +76,13 @@ export function Composer({
   provider,
   onSelectProvider,
   mode,
+  collabEnabled,
+  collabMode,
+  onSelectCollabMode,
+  teams,
+  currentTeamId,
+  onSelectTeam,
+  agentNames,
   onSelectMode,
   cost,
   usage,
@@ -333,6 +357,19 @@ export function Composer({
   const modeList = mode?.available ?? [];
   const currentMode = mode?.current ?? 'agent';
 
+  /** 协作三模式（FR-1）：启用协作时取代原四模式 */
+  const COLLAB_MODE_OPTIONS = [
+    { id: 'qa', label: '智能问答' },
+    { id: 'expert', label: '专家模式' },
+    { id: 'team', label: '团队模式' },
+  ] as const;
+  const displayOptions: ReadonlyArray<{ id: string; label: string }> = collabEnabled
+    ? COLLAB_MODE_OPTIONS
+    : (modeList.length > 0
+      ? modeList.map((m) => ({ id: m.id, label: m.label }))
+      : [{ id: 'agent', label: '智能体' }]);
+  const displayMode = collabEnabled ? (collabMode ?? 'expert') : currentMode;
+
   // Step 7: 选择上下文后替换 @query 为引用文本
   const handleContextSelect = useCallback((item: ContextSearchItem) => {
     const el = textareaRef.current;
@@ -342,9 +379,10 @@ export function Composer({
     if (lastAtIndex >= 0) {
       const prefix = text.slice(0, lastAtIndex);
       const suffix = text.slice(cursorPos);
-      const ref = item.type === 'file' ? `@${item.path}`
-        : item.type === 'symbol' ? `@${item.path}#${item.name}`
-        : `@memory:${item.name}`;
+      const ref = item.type === 'agent' ? `@${item.name}`
+        : item.type === 'file' ? `@${item.path}`
+          : item.type === 'symbol' ? `@${item.path}#${item.name}`
+            : `@memory:${item.name}`;
       setText(prefix + ref + ' ' + suffix);
     }
     setShowContextPicker(false);
@@ -426,10 +464,11 @@ export function Composer({
         disabled={disabled}
         rows={2}
       />
-      {/* Step 7: @ 上下文选择器弹出层 */}
+      {/* Step 7: @ 上下文选择器弹出层（团队模式下额外置顶成员） */}
       {showContextPicker && (
         <ContextPicker
           query={contextQuery}
+          agents={agentNames}
           onSelect={handleContextSelect}
           onClose={() => { setShowContextPicker(false); setContextQuery(''); }}
         />
@@ -467,32 +506,55 @@ export function Composer({
       <div className="composer__footer">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
+            {/* 团队选择（仅团队模式）：决定这条消息发给哪个团队的主智能体 */}
+            {collabEnabled && collabMode === 'team' && (
+              teams && teams.length > 0 ? (
+                <>
+                  <span style={{ fontSize: 11, opacity: 0.6, flexShrink: 0 }}>发给</span>
+                  <select
+                    className="composer__select"
+                    value={currentTeamId ?? teams[0]?.teamId ?? ''}
+                    onChange={(e) => onSelectTeam?.(e.target.value)}
+                    aria-label="选择对话团队"
+                    title="选择与哪一个团队的主智能体对话"
+                  >
+                    {teams.map((t) => (
+                      <option key={t.teamId} value={t.teamId}>{t.name}</option>
+                    ))}
+                  </select>
+                </>
+              ) : (
+                <span style={{ fontSize: 10, opacity: 0.5 }}>还没有团队</span>
+              )
+            )}
             {/* 模式选择：始终显示，无数据时显示"智能体" */}
             <select
               className="composer__select"
-              value={currentMode}
+              value={displayMode}
               title={
-                mode?.lastChangeReason
-                  ? `模式: ${currentMode} · 上次切换原因: ${mode.lastChangeReason}`
-                  : `模式: ${currentMode}`
+                collabEnabled
+                  ? `模式: ${displayMode}`
+                  : mode?.lastChangeReason
+                    ? `模式: ${currentMode} · 上次切换原因: ${mode.lastChangeReason}`
+                    : `模式: ${currentMode}`
               }
               onChange={(e) => {
-                const v = e.target.value as 'agent' | 'plan' | 'debug' | 'ask';
-                // Step 6: 切换到不同模式时弹出确认对话框
+                const v = e.target.value;
+                // 协作三模式：瞬时切换，**无确认弹窗**（FR-1.4）
+                // 专家模式本身具备完整能力，团队暂停不造成能力损失，不存在需二次确认的降级
+                if (collabEnabled) {
+                  onSelectCollabMode?.(v as 'qa' | 'expert' | 'team');
+                  return;
+                }
                 if (v !== currentMode) {
-                  setPendingModeSwitch({ from: currentMode, to: v });
+                  setPendingModeSwitch({ from: currentMode, to: v as 'agent' | 'plan' | 'debug' | 'ask' });
                 }
               }}
-              aria-label="选择智能体模式"
+              aria-label="选择模式"
             >
-              {modeList.length > 0
-                ? modeList.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))
-                : <option value="agent">智能体</option>
-              }
+              {displayOptions.map((m) => (
+                <option key={m.id} value={m.id}>{m.label}</option>
+              ))}
             </select>
             {/* Provider 选择：始终显示，无数据时显示"自动" */}
             <select
@@ -582,8 +644,8 @@ export function Composer({
           </div>
         </div>
       </div>
-      {/* Step 6: 模式切换确认对话框 */}
-      {pendingModeSwitch && (
+      {/* 模式切换确认对话框（仅非协作模式保留；协作模式按 FR-1.4 不弹） */}
+      {!collabEnabled && pendingModeSwitch && (
         <div className="composer__mode-switch-overlay" onClick={() => setPendingModeSwitch(null)}>
           <div className="composer__mode-switch-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="composer__mode-switch-title">确认模式切换</div>

@@ -44,7 +44,11 @@ export interface ContextSearchItem {
   id: string;
   name: string;
   path: string;
-  type: 'file' | 'symbol' | 'memory';
+  /**
+   * `agent` 为团队模式下的成员（FR-4.1）。
+   * 这类项**由前端本地生成**，不走 `context_search` 后端搜索。
+   */
+  type: 'file' | 'symbol' | 'memory' | 'agent';
   /** 符号类型（仅 type=symbol） */
   kind?: string;
   /** 文件行号（仅 type=symbol） */
@@ -407,7 +411,21 @@ export type WebviewInboundMessage =
    * `field` 只允许 `completions` / `wikiLlmSummary` / `telemetry`；非法值一律拒绝。
    * 宿主写盘后必回推 `general_prefs`（不做乐观 UI：Switch 的 checked 只信任回推值）。
    */
-  | { type: 'update_general_pref'; field: GeneralPrefKey; value: boolean };
+  | { type: 'update_general_pref'; field: GeneralPrefKey; value: boolean }
+  /** 设置 → 协作：写单个字段（值由宿主夹取后回推 collab_config） */
+  | { type: 'update_collab_config'; field: CollabConfigKey; value: number | boolean }
+  /** 新建团队（同时创建主智能体，FR-2.6） */
+  | { type: 'team_create'; sessionId: string; name: string }
+  /** 用户发出「开始组建」信号：requirement → planning */
+  | { type: 'team_start_planning'; sessionId: string; teamId: string }
+  /** 用户对方案的回复（自由文本，由宿主分类） */
+  | { type: 'team_submit_feedback'; sessionId: string; teamId: string; text: string }
+  /** 拉取团队列表 */
+  | { type: 'get_teams'; sessionId: string }
+  /** 拉取某窗口的消息（点开窗口时） */
+  | { type: 'get_thread_messages'; threadKey: string }
+  /** 导出协作记录为 JSONL（FR-9.3） */
+  | { type: 'export_collab'; sessionId: string };
 
 // ─────────── Todo（W7e4 ·   todo_write 对齐） ───────────
 
@@ -480,6 +498,134 @@ export interface GeneralPrefsPayload {
 }
 
 export type GeneralPrefKey = keyof GeneralPrefsPayload;
+
+// ─────────── 多智能体协作（FR-12） ───────────
+
+/** 协作模式：智能问答 / 专家 / 团队 */
+export type CollabMode = 'qa' | 'expert' | 'team';
+
+/**
+ * 协作配置快照（宿主 → webview）。
+ *
+ * 只在三处推送：ready、进入设置页、写盘确认。
+ * 宿主侧不做内存镜像，读取始终走 `readCollabConfig()`（同 general-prefs 纪律）。
+ */
+export interface CollabConfigSnapshot {
+  /** 总开关。false 时所有协作路径短路，行为与 v1.4.2 逐字节等价 */
+  readonly enabled: boolean;
+  /** 默认模式 */
+  readonly mode: CollabMode;
+  /** 单团队子智能体数量上限（不含主智能体），合法区间 1–50 */
+  readonly maxSubAgents: number;
+}
+
+/**
+ * 协作配置可写字段。
+ *
+ * 新增设置项时**只在此追加一个值**，不新增消息类型（避免 10+ 个相似 inbound 消息）。
+ */
+export type CollabConfigKey = 'enabled' | 'team.maxSubAgents';
+
+// ─────────── 团队组建（FR-2） ───────────
+
+export type TeamPhasePayload = 'requirement' | 'planning' | 'executing';
+
+/** 团队成员（组织架构树渲染用） */
+export interface TeamMemberPayload {
+  readonly id: string;
+  readonly name: string;
+  readonly role: string;
+  /** pending = 方案已列入但尚未创建；active = 已创建 */
+  readonly state: 'pending' | 'active';
+}
+
+/** 团队快照（宿主 → webview，组织架构视图渲染用） */
+export interface TeamSnapshotPayload {
+  readonly teamId: string;
+  readonly name: string;
+  /** 主智能体的 agentId（名称固定为团队名，参见 FR-2.8） */
+  readonly leaderId: string;
+  readonly phase: TeamPhasePayload;
+  readonly memberIds: readonly string[];
+  /** 成员详情；缺省时前端降级为只显数量 */
+  readonly members?: readonly TeamMemberPayload[];
+  /** 当前方案版本；无方案时缺省 */
+  readonly planVersion?: number;
+  /** 已配置的子智能体上限（UI 用于超限提示） */
+  readonly maxSubAgents: number;
+}
+
+/** 方案成员（扁平结构，避免 shared 反向依赖 core） */
+export interface OrgPlanMemberPayload {
+  readonly name: string;
+  readonly role: string;
+  readonly duty: string;
+  readonly reason: string;
+}
+
+/** 组织架构方案（以消息形式呈现，FR-2.2） */
+export interface OrgPlanPayload {
+  readonly version: number;
+  readonly goal: string;
+  readonly rationale: string;
+  readonly parallelism: number;
+  readonly members: readonly OrgPlanMemberPayload[];
+}
+
+/** 线程摘要（侧栏窗口列表用） */
+export interface ThreadSummaryPayload {
+  readonly threadKey: string;
+  readonly kind: 'user-agent' | 'agent-agent' | 'group';
+  /** 显示标题，如「Alpha ↔ Agent-1」或「#dev」 */
+  readonly title: string;
+  readonly participantNames: readonly string[];
+  readonly messageCount: number;
+  /** 最后一条正文摘要（≤ 60 字） */
+  readonly lastText: string;
+  readonly lastTs: number;
+}
+
+/** 线程消息（窗口详情视图用） */
+export interface ThreadMessagePayload {
+  readonly messageId: string;
+  readonly senderId: string;
+  readonly senderName: string;
+  readonly text: string;
+  readonly ts: number;
+}
+
+/** 工作事件（时间线「工作」泳道） */
+export interface WorkEventPayload {
+  readonly eventId: string;
+  readonly type: string;
+  readonly ts: number;
+  /** 展示标题，如「阶段变更」「裁决」 */
+  readonly title: string;
+  /** 副标题（因果链 / 目标等） */
+  readonly detail?: string;
+}
+
+/** 进度快照（FR-7：5 字段，主智能体总结，非数据聚合） */
+export interface ProgressSnapshotPayload {
+  readonly teamId: string;
+  /** 0–100，允许回退 */
+  readonly percent: number;
+  /** 一句话（≤60 字） */
+  readonly summary: string;
+  readonly updatedAt: number;
+}
+
+/** 反馈处理结果（宿主 → webview，用于 Toast/追问卡片） */
+type TeamFeedbackAction = 'create' | 'revise' | 'clarify' | 'hold';
+
+export interface TeamFeedbackResultPayload {
+  readonly teamId: string;
+  readonly action: TeamFeedbackAction;
+  /** action='clarify' 时的候选理解（最后一项固定为安全出口） */
+  readonly candidates?: readonly string[];
+  /** action='hold' 或拒绕时的说明 */
+  readonly reason?: string;
+}
 
 /** 联网搜索配置推送 payload */
 export interface SearchConfigPayload {
@@ -852,4 +998,27 @@ export type WebviewOutboundMessage =
   /** 首启状态推送（Extension → Webview，回应 get_first_run_status） */
   | { type: 'first_run_status'; isFirstRun: boolean }
   /** 设置 → 通用 →「能力开关」当前值（ready / 进入设置 / 写盘确认三处回推） */
-  | { type: 'general_prefs'; payload: GeneralPrefsPayload };
+  | { type: 'general_prefs'; payload: GeneralPrefsPayload }
+  /** 设置 → 协作当前值（ready / 进入设置 / 写盘确认三处回推） */
+  | { type: 'collab_config'; payload: CollabConfigSnapshot }
+  /** 团队列表快照（ready / 新建 / 阶段变更后推送） */
+  | { type: 'teams_snapshot'; sessionId: string; teams: readonly TeamSnapshotPayload[] }
+  /** 线程列表快照（有 agent 间消息时推送） */
+  | { type: 'threads_snapshot'; sessionId: string; threads: readonly ThreadSummaryPayload[] }
+  /** 某窗口的消息列表（回推 get_thread_messages） */
+  | { type: 'thread_messages'; threadKey: string; messages: readonly ThreadMessagePayload[] }
+  /** 方案出炉（Leader 输出后推送，前端渲染 org_plan 卡片） */
+  | { type: 'team_plan_ready'; teamId: string; plan: OrgPlanPayload; text: string }
+  /** 反馈处理结果（决定 create / revise / clarify / hold） */
+  | { type: 'team_feedback_result'; payload: TeamFeedbackResultPayload }
+  /** 团队进度（FR-7：只在关键节点推送） */
+  | { type: 'progress_snapshot'; payload: ProgressSnapshotPayload }
+  /** 工作事件列表（时间线「工作」泳道数据源） */
+  | { type: 'work_events_snapshot'; sessionId: string; events: readonly WorkEventPayload[] }
+  /** 导出完成（FR-9.3）：dir = 产物目录，供 UI 提示/打开 */
+  | {
+    type: 'export_collab_result';
+    ok: boolean;
+    dir?: string;
+    message: string;
+  };

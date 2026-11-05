@@ -1,0 +1,157 @@
+/**
+ * Copyright (c) 2026 DevSeeker Contributors
+ *
+ * MIT License - see LICENSE file for details
+ */
+
+/**
+ * 窗口详情（FR-3.3）：点开某个 Thread 后显示它的历史消息。
+ *
+ * 为什么先放在侧栏内联而不是主区域：
+ * 主区域当前承载「人与主智能体的对话」，贸然替换会打断用户正在进行的会话。
+ * 侧栏内联是低风险的第一步；等 P6 有了多窗口切换器再迁到主区域。
+ */
+
+import type { ThreadMessagePayload } from '../../protocol.js';
+
+export interface ThreadViewProps {
+  /** 窗口标题（如 "Alpha ↔ Agent-1"） */
+  readonly title: string;
+  readonly messages: readonly ThreadMessagePayload[];
+  readonly onClose?: () => void;
+  /** 线程形态（AC-3.1.2：群聊才显示成员条） */
+  readonly kind?: 'user-agent' | 'agent-agent' | 'group';
+  /** 参与者名（群聊时渲染成成员条） */
+  readonly participants?: readonly string[];
+}
+
+function hhmm(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/**
+ * 渲染正文并把 `@xxx` 高亮（AC-4.1.2）。
+ *
+ * 为什么用正则而不是设计器：@ 提及是纯文本约定，
+ * 后端存的就是带 @ 的原文，前端不该再维护第二套结构。
+ */
+function renderWithMentions(text: string): React.ReactNode {
+  const parts = text.split(/(@[\w\u4e00-\u9fa5][\w\u4e00-\u9fa5-]*)/g);
+  return parts.map((p, i) =>
+    p.startsWith('@') ? (
+      <span
+        key={i}
+        style={{
+          color: 'var(--vscode-textLink-foreground, #3794ff)',
+          fontWeight: 600,
+          // 只靠颜色 + 字重区分，不做底色（深色主题下底色 + 同色字会看不清）
+          padding: '0 1px',
+          borderRadius: 2,
+        }}
+      >
+        {p}
+      </span>
+    ) : (
+      <TextFragment key={i} text={p} />
+    ),
+  );
+}
+
+/** @ 高亮时正文要保持原样式，拆出来避免内联 style 污染 */
+function TextFragment({ text }: { text: string }): JSX.Element {
+  return <>{text}</>;
+}
+
+export function ThreadView({
+  title, messages, onClose, kind, participants,
+}: ThreadViewProps): JSX.Element {
+  return (
+    <div
+      style={{
+        borderTop: '1px solid var(--vscode-panel-border, rgba(128,128,128,.25))',
+        marginTop: 4,
+      }}
+    >
+      <div className="session-drawer__header">
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={title}>
+          {title}
+        </span>
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭窗口详情"
+            style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'inherit', opacity: 0.6, fontSize: 12 }}
+          >
+            ×
+          </button>
+        )}
+      </div>
+
+      {/* AC-3.1.2：群聊才显示成员条（两个人不需要） */}
+      {kind === 'group' && participants && participants.length > 0 && (
+        <div
+          role="list"
+          aria-label="群成员"
+          style={{
+            display: 'flex', flexWrap: 'wrap', gap: 4,
+            padding: '0 8px 6px', fontSize: 10,
+          }}
+        >
+          {participants.map((p) => (
+            <span
+              key={p}
+              role="listitem"
+              style={{
+                padding: '1px 6px', borderRadius: 8,
+                border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
+                opacity: 0.8,
+              }}
+            >
+              {p}
+            </span>
+          ))}
+          <span style={{ marginLeft: 'auto', opacity: 0.45 }}>{participants.length} 人</span>
+        </div>
+      )}
+
+      {/* AC-2.4.3：子智能体窗口只读，入口就是这行说明 */}
+      <div
+        style={{
+          fontSize: 9, opacity: 0.45, padding: '0 8px 4px',
+          display: 'flex', alignItems: 'center', gap: 4,
+        }}
+        title="这个窗口是智能体之间的对话记录"
+      >
+        <span aria-hidden>🔒</span>
+        智能体间对话 · 只读（要与团队沟通，请用底部输入框）
+      </div>
+
+      <div style={{ maxHeight: 260, overflowY: 'auto', padding: '4px 8px 8px' }}>
+        {messages.length === 0 && (
+          <div style={{ fontSize: 10, opacity: 0.5, padding: '6px 0' }}>这个窗口还没有消息。</div>
+        )}
+        {messages.map((m) => (
+          <div key={m.messageId} style={{ marginBottom: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 5, fontSize: 10, opacity: 0.6 }}>
+              <span style={{ fontWeight: 600 }}>{m.senderName}</span>
+              <span style={{ marginLeft: 'auto' }}>{hhmm(m.ts)}</span>
+            </div>
+            <div
+              style={{
+                fontSize: 11,
+                lineHeight: 1.5,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                paddingLeft: 2,
+              }}
+            >
+              {renderWithMentions(m.text)}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

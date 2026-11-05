@@ -84,7 +84,17 @@ export interface SubagentState {
   durationMs?: number;
 }
 
-export type MessagePart = TextPart | ToolCallPart;
+/**
+ * 组织架构方案卡（FR-2.2）—— 方案以消息形式呈现，用户看完直接回消息审批。
+ */
+export interface OrgPlanPart {
+  kind: 'org_plan';
+  teamId: string;
+  plan: import('../protocol').OrgPlanPayload;
+  state: 'pending' | 'approved' | 'superseded';
+}
+
+export type MessagePart = TextPart | ToolCallPart | OrgPlanPart;
 
 export interface UiMessage {
   id: string;
@@ -135,8 +145,33 @@ export interface PendingPreview {
   toolCallId: string;
 }
 
+/**
+ * 单线程的消息桶（P5）。
+ *
+ * 为什么桶里也存 `taskStatus`：并行子代理各自有独立运行态，
+ * 切到另一个窗口时不能沿用别人的“运行中”状态。
+ */
+export interface ThreadBucket {
+  readonly threadKey: string;
+  readonly messages: UiMessage[];
+  readonly taskStatus: TaskStatus;
+  /** 未读数（非活跃线程累计） */
+  readonly unread: number;
+  /** 已同步到的最大 seq（补洞基线） */
+  readonly lastSeq: number;
+}
+
 export interface AppState {
   messages: UiMessage[];
+  /**
+   * 多线程分桶（P5）。
+   *
+   * **协作关闭时恒为 `undefined`** —— 所有旧路径不受影响（契约 C3）。
+   * 开启后，新消息同时写旧字段与对应桶，兼容期两套共存。
+   */
+  threads?: Record<string, ThreadBucket>;
+  /** 当前活跃线程 key；`undefined` = 单会话模式 */
+  activeThreadKey?: string;
   taskStatus: TaskStatus;
   currentTaskId?: string;
   /** 方案 B：当前流式消息的 streamId，由 turn_start 设置，用于 StreamController DOM 锚点绑定 */
@@ -240,7 +275,15 @@ export type Action =
    * 轮次收敛：把某轮流式文本写回对应消息（由 streamId 定位）。
    * 取代旧的 TEXT_FINISH（后者只能写"最后一条"，多轮场景会写错消息）。
    */
-  | { type: 'TURN_FINALIZE'; streamId: string; text: string };
+  | { type: 'TURN_FINALIZE'; streamId: string; text: string }
+  /** 方案出炉：追加一条带 org_plan part 的助手消息（FR-2.2） */
+  | { type: 'ORG_PLAN'; teamId: string; plan: import('../protocol').OrgPlanPayload }
+  /** 追加消息到指定线程桶（不影响 state.messages） */
+  | { type: 'THREAD_APPEND'; threadKey: string; message: UiMessage }
+  /** 切换活跃线程（undefined = 回到单会话模式） */
+  | { type: 'THREAD_SET_ACTIVE'; threadKey?: string }
+  /** 标记某线程已读 */
+  | { type: 'THREAD_MARK_READ'; threadKey: string };
 
 /* ─────────── Reducer ─────────── */
 
@@ -249,6 +292,49 @@ const nextId = (prefix: string): string => `${prefix}-${Date.now()}-${++uid}`;
 
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
+    case 'THREAD_APPEND': {
+      const threads = { ...(state.threads ?? {}) };
+      const prev = threads[action.threadKey] ?? {
+        threadKey: action.threadKey,
+        messages: [],
+        taskStatus: state.taskStatus,
+        unread: 0,
+        lastSeq: 0,
+      };
+      const isActive = state.activeThreadKey === action.threadKey;
+      threads[action.threadKey] = {
+        ...prev,
+        messages: [...prev.messages, action.message],
+        unread: isActive ? 0 : prev.unread + 1,
+        lastSeq: prev.lastSeq + 1,
+      };
+      return { ...state, threads };
+    }
+    case 'THREAD_SET_ACTIVE':
+      return { ...state, activeThreadKey: action.threadKey };
+    case 'THREAD_MARK_READ': {
+      const bucket = state.threads?.[action.threadKey];
+      if (!bucket || bucket.unread === 0) return state;
+      return {
+        ...state,
+        threads: { ...state.threads, [action.threadKey]: { ...bucket, unread: 0 } },
+      };
+    }
+    case 'ORG_PLAN': {
+      return {
+        ...state,
+        messages: [
+          ...state.messages,
+          {
+            id: nextId('orgplan'),
+            role: 'assistant',
+            parts: [
+              { kind: 'org_plan', teamId: action.teamId, plan: action.plan, state: 'pending' },
+            ],
+          },
+        ],
+      };
+    }
     case 'USER_SEND':
       return {
         ...state,

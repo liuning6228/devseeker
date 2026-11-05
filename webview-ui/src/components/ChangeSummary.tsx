@@ -349,6 +349,8 @@ export function aggregateChangedFiles(
           revertState?: { ok: boolean };
         }
       | { kind: 'text'; text: string }
+      /** 组织架构方案卡：本函数不处理 diff，但要能容纳该 part（否则 App 传参会报类型错） */
+      | { kind: 'org_plan'; teamId: string; plan: unknown; state: string }
     >;
   }>,
   restoredDiffs?: Readonly<Record<string, ToolDiffPayload>>,

@@ -1,0 +1,116 @@
+/**
+ * Copyright (c) 2026 DevSeeker Contributors
+ *
+ * MIT License - see LICENSE file for details
+ */
+
+import { describe, expect, it } from 'vitest';
+import { parseOrgPlan, renderPlanMessage } from '../../src/core/collab/prompts.js';
+
+const CTX = { teamId: 'alpha', maxSubAgents: 12, now: 1000 };
+
+const GOOD = JSON.stringify({
+  goal: '重构支付模块',
+  rationale: '三条线并行',
+  parallelism: 2,
+  members: [
+    { name: 'Agent-1', role: '后端实现', duty: '通道适配', reason: '后端最复杂' },
+    { name: 'Agent-2', role: '质量验证', duty: '回归用例', reason: '跨线验证' },
+  ],
+});
+
+describe('parseOrgPlan（容错解析）', () => {
+  it('纯 JSON 直接解析', () => {
+    const p = parseOrgPlan(GOOD, CTX);
+    expect(p).not.toBeNull();
+    expect(p!.members).toHaveLength(2);
+    expect(p!.teamId).toBe('alpha');
+    expect(p!.version).toBe(1);
+  });
+
+  it('剥掉 markdown 围栏', () => {
+    const p = parseOrgPlan('```json\n' + GOOD + '\n```', CTX);
+    expect(p).not.toBeNull();
+    expect(p!.members).toHaveLength(2);
+  });
+
+  it('前后有解释文字时截取首个 JSON 对象', () => {
+    const p = parseOrgPlan(`好的，方案如下：\n${GOOD}\n以上，请确认。`, CTX);
+    expect(p).not.toBeNull();
+    expect(p!.rationale).toBe('三条线并行');
+  });
+
+  it('非法 JSON → null（不猜）', () => {
+    expect(parseOrgPlan('{ 这不是 json }', CTX)).toBeNull();
+    expect(parseOrgPlan('完全没有 JSON', CTX)).toBeNull();
+    expect(parseOrgPlan('', CTX)).toBeNull();
+  });
+
+  it('缺 members → null', () => {
+    expect(parseOrgPlan(JSON.stringify({ rationale: 'x' }), CTX)).toBeNull();
+  });
+
+  it('缺 rationale → null', () => {
+    expect(parseOrgPlan(JSON.stringify({ members: [{ role: 'x' }] }), CTX)).toBeNull();
+  });
+
+  it('members 为空数组 → null', () => {
+    expect(parseOrgPlan(JSON.stringify({ rationale: 'x', members: [] }), CTX)).toBeNull();
+  });
+
+  it('超过 maxSubAgents 被截断', () => {
+    const many = JSON.stringify({
+      rationale: 'x',
+      members: Array.from({ length: 20 }, (_, i) => ({ name: `A${i}`, role: `r${i}` })),
+    });
+    const p = parseOrgPlan(many, { ...CTX, maxSubAgents: 5 });
+    expect(p!.members).toHaveLength(5);
+  });
+
+  it('parallelism 越界被夹取', () => {
+    const over = JSON.stringify({ rationale: 'x', parallelism: 99, members: [{ role: 'a' }, { role: 'b' }] });
+    expect(parseOrgPlan(over, CTX)!.parallelism).toBe(2);
+
+    const zero = JSON.stringify({ rationale: 'x', parallelism: 0, members: [{ role: 'a' }] });
+    expect(parseOrgPlan(zero, CTX)!.parallelism).toBe(1);
+  });
+
+  it('成员缺 name 时自动补一个（不丢成员）', () => {
+    const p = parseOrgPlan(JSON.stringify({ rationale: 'x', members: [{ role: '后端' }] }), CTX);
+    expect(p!.members[0]?.name).toMatch(/^Agent-/);
+    expect(p!.members[0]?.role).toBe('后端');
+  });
+
+  it('过滤掉没有 role 的脏成员', () => {
+    const p = parseOrgPlan(
+      JSON.stringify({ rationale: 'x', members: [{ role: 'ok' }, { name: 'bad' }] }),
+      CTX,
+    );
+    expect(p!.members).toHaveLength(1);
+  });
+});
+
+describe('renderPlanMessage（可导出文本，FR-8）', () => {
+  const plan = parseOrgPlan(GOOD, CTX)!;
+
+  it('包含版本、目标、依据、并行度', () => {
+    const text = renderPlanMessage(plan);
+    expect(text).toContain('组织架构方案 v1');
+    expect(text).toContain('重构支付模块');
+    expect(text).toContain('三条线并行');
+    expect(text).toContain('并行度：2');
+  });
+
+  it('每个成员都列出职责与理由', () => {
+    const text = renderPlanMessage(plan);
+    expect(text).toContain('Agent-1 — 后端实现');
+    expect(text).toContain('职责：通道适配');
+    expect(text).toContain('需要它的原因：后端最复杂');
+  });
+
+  it('结尾给出明确的回复指引', () => {
+    const text = renderPlanMessage(plan);
+    expect(text).toContain('回复「可以」我就创建');
+    expect(text).toContain('不要前端');
+  });
+});

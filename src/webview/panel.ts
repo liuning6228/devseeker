@@ -57,6 +57,31 @@ import { detectReasoningNeed, detectDebugNeed, detectDebugNeedSemantic } from '.
 import type { DebugTier } from '../core/router/reasoning-probe.js';
 import { getCostTrackerRef, type CostTrackerRef } from '../core/cost/shared.js';
 import { applyGeneralPref, readGeneralPrefs, pickConfigTarget } from '../ui/general-prefs.js';
+import { readCollabConfig, writeCollabConfig } from '../ui/collab-config.js';
+import { TeamStore } from '../core/collab/team-store.js';
+import { ThreadStore } from '../core/collab/thread-store.js';
+import { deriveThreadKey } from '../core/collab/thread-key.js';
+import { WorkEventStore, makeEventId } from '../core/collab/work-event-store.js';
+import type { WorkEventType } from '../core/collab/types.js';
+import {
+  approvePlan,
+  beginPlanning,
+  buildClarifyCandidates,
+  canTransition,
+  markClarified,
+  revisePlan,
+  type TeamSnapshot,
+} from '../core/collab/team.js';
+import { evaluateFeedback } from '../core/collab/feedback.js';
+import { classifyImpact } from '../core/collab/chat-impact.js';
+import { exportCollab, describeExport } from '../core/collab/export.js';
+import {
+  MentionObligationStore,
+  makeObligationId,
+  MENTION_TIMEOUT_MS,
+} from '../core/collab/mention-obligation.js';
+import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js';
+import { parseOrgPlan, renderPlanMessage } from '../core/collab/prompts.js';
 import { UsageJsonlStore } from '../core/cost/usage-store.js';
 import { createOnce } from '../core/util/once.js';
 import {
@@ -177,6 +202,9 @@ import { formatApprovedPlanXml, appendPlanToSystemPrompt, formatSpecXml, formatS
 import { SpecManager, type SpecDocument } from '../core/task/spec-manager.js';
 import { createOrchestratorState, advancePhase, type OrchestratorState } from '../core/task/plan-orchestrator.js';
 import { SendMessageTool } from '../core/tools/send_message.js';
+import { GroupCreateTool } from '../core/tools/group_create.js';
+import { GroupAddMemberTool } from '../core/tools/group_add_member.js';
+import { GroupRenameTool } from '../core/tools/group_rename.js';
 import { continuableRegistry } from '../core/subagent/index.js';
 import { doesTaskNeedPlanning, type PlanDecision } from '../core/modes/decision-tree.js';
 import type { PlanWrittenOutcome } from '../core/tools/create_plan.js';
@@ -319,6 +347,20 @@ export class DualMindChatPanel {
   private readonly sessionStore: SqliteSessionStore;
   private readonly usageStore: SqliteUsageStore;
   private sqliteDb: SqliteDatabaseLike;
+  /** 团队存储（惰性初始化：initDb 完成前不建实例） */
+  private teamStoreInstance: TeamStore | null = null;
+  /**
+   * 团队流程内部强制 team 语义。
+   *
+   * 为什么需要：用户配置的默认 mode 可能是 qa/expert，但「审批通过后创建子智能体」
+   * 必然是 team 行为；不覆盖会被 `canSpawn=false` 拦住。
+   */
+  private collabModeOverride: 'qa' | 'expert' | 'team' | null = null;
+  private get teamStore(): TeamStore | null {
+    if (!this.sqliteDb) return null;
+    if (!this.teamStoreInstance) this.teamStoreInstance = new TeamStore(this.sqliteDb);
+    return this.teamStoreInstance;
+  }
   /** initDb() 失败后的降级标记：会话库不可用，历史/成本不落盘（P1-2 可见化） */
   private storageDegraded = false;
   private readonly terminalManager: VscodeTerminalManager;
@@ -755,8 +797,43 @@ export class DualMindChatPanel {
     //   W14.4 · getRegistry 注入内置+自定义合成 registry
     this.toolRegistry.register(
       new AgentTool({
-        getRunnerDeps: (): SubagentRunnerDeps => this.buildSubagentRunnerDeps(),
+        getRunnerDeps: (): SubagentRunnerDeps => {
+          const deps = this.buildSubagentRunnerDeps();
+          // 协作开关关闭时不传 ctx —— `isDelegateBlockedFor` 完全走旧逻辑（契约 C2）
+          const cfg = readCollabConfig();
+          if (!cfg.enabled) return deps;
+          return {
+            ...deps,
+            delegateContext: {
+              mode: this.collabModeOverride ?? cfg.mode,
+              role: 'main',
+              depth: 0,
+              maxDepth: 1,
+            },
+          };
+        },
         getRegistry: () => this.getSubagentRegistry(),
+      }),
+    );
+
+    // ★ GroupCreateTool（FR-3.4）：Leader 可建群
+    this.toolRegistry.register(
+      new GroupCreateTool({
+        onCreateGroup: ({ name, memberIds }) => this.createGroup(name, memberIds),
+      }),
+    );
+
+    // ★ GroupAddMemberTool（AC-3.4.3）：往已有群加人
+    this.toolRegistry.register(
+      new GroupAddMemberTool({
+        onAddMembers: ({ groupId, memberIds }) => this.addGroupMembers(groupId, memberIds),
+      }),
+    );
+
+    // ★ GroupRenameTool（AC-3.4.2）：群改名，threadKey 不变
+    this.toolRegistry.register(
+      new GroupRenameTool({
+        onRenameGroup: ({ groupId, newName }) => this.renameGroup(groupId, newName),
       }),
     );
 
@@ -765,17 +842,178 @@ export class DualMindChatPanel {
       new SendMessageTool({
         findRunningAgent: (agentId) => {
           const entry = continuableRegistry.find(agentId);
-          if (!entry) return undefined;
-          return {
-            resume: entry.resume,
-            description: entry.description,
-          };
+          if (entry) {
+            return { resume: entry.resume, description: entry.description };
+          }
+          // ★ 主子通道：子 agent 向主 agent 发消息（FR-2.5 / AC-2.6）
+          //
+          // 为什么必须在这里：`continuableRegistry` 只登记子代理，
+          // 主 agent 不在里面 —— 不补这个分支，子 agent 发给 leader 会直接
+          // 报「未找到可继续子代理」，请示链路完全断掉。
+          //
+          // 实现方式：转成 steering 注入主 loop，在下一个轮次边界被消费。
+          if (agentId === 'leader' || agentId === 'main' || agentId === '主智能体') {
+            const loop = this.taskLoop;
+            if (!loop) {
+              return {
+                description: '主智能体（当前空闲）',
+                resume: async () => ({
+                  summary: '主智能体当前空闲，消息已记录到窗口，未即时处理',
+                  toolCalls: 0,
+                }),
+              };
+            }
+            return {
+              description: '主智能体',
+              resume: async (message: string) => {
+                const ok = loop.steerUser(message);
+                return {
+                  summary: ok
+                    ? '已转达给主智能体，将在下一个轮次边界处理'
+                    : '主智能体未接受该消息（空内容）',
+                  toolCalls: 0,
+                };
+              },
+            };
+          }
+          return undefined;
         },
         registerContinuableAgent: (agentId, handler) => {
           continuableRegistry.register(agentId, handler.resume, handler.description, true);
+          // ★ 真实 agentId 回写（FR-4 投递的前提）
+          //
+          // 子代理首次注册是**唯一**能拿到真 agentId 的时机。
+          // 不回写的话 `team.members[].id` 永远是 `member-team-x-1` 这种假 id，
+          // @ 提及无法映射到能接收消息的 agent。
+          this.claimPendingMember(agentId, handler.description);
         },
         unregisterContinuableAgent: (agentId) => {
           continuableRegistry.unregister(agentId);
+        },
+        // 消息落库（P5）：把 agent 间对话写进 ThreadStore，侧栏窗口才有数据源。
+        // 协作关闭时不写（开关关闭直接返回）。
+        // 已知限制：ToolContext 不携带 agentId，sender 一律记为 Leader。
+        onMessageSent: ({ to, message }) => {
+          if (!readCollabConfig().enabled) return;
+          const db = this.sqliteDb;
+          if (!db) return;
+
+          const sessionId = this.currentSession?.id ?? 'default';
+          const senderId = 'leader';
+          const threadKey = deriveThreadKey({
+            kind: 'agent-agent',
+            participantIds: [senderId, to],
+          });
+          const now = Date.now();
+          const sender = { id: senderId, name: senderId, type: 'agent' as const, role: 'main' as const };
+          const receiver = { id: to, name: to, type: 'agent' as const, role: 'worker' as const };
+
+          const threads = new ThreadStore(db);
+          threads.ensureThread({
+            threadKey, sessionId, kind: 'agent-agent', mode: 'team',
+            participants: [sender, receiver], now,
+          });
+
+          // ★ @ 提及投递（FR-4.1）：正文里的 @name 映射到真实 agentId，
+          // 除主收件人外额外投一份。此时 team.members 已被 claimPendingMember
+          // 回写成真 agentId，映射才成立。
+          const mentions = [...message.matchAll(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5-]*)/g)]
+            .map((m) => m[1])
+            .filter((n): n is string => !!n);
+          const team = this.teamStore
+            ?.list(sessionId)
+            .find((t) => (t.members ?? []).some((mm) => mentions.includes(mm.name)));
+          const mentionIds = mentions
+            .map((n) => team?.members?.find((mm) => mm.name === n)?.id)
+            .filter((id): id is string => !!id && id !== to && id !== senderId);
+          const recipientIds = Array.from(new Set([to, ...mentionIds]));
+          const messageId = `msg-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+          threads.appendMessage({
+            threadKey,
+            messageId,
+            ts: now,
+            sender,
+            recipientIds,
+            kind: 'text',
+            content: { text: message, ...(mentions.length > 0 ? { mentions } : {}) },
+            delivery: { priority: 'P2', requiresReply: mentions.length > 0 },
+          });
+
+          // ★ @ 回复义务（FR-4.2）：每被 @ 一人就欠一条回应，60s 未回则上报
+          const obligations = new MentionObligationStore(db);
+          for (const n of mentions) {
+            const mentionedId = team?.members?.find((mm) => mm.name === n)?.id;
+            if (!mentionedId) continue;
+            obligations.create({
+              obligationId: makeObligationId(messageId, mentionedId),
+              threadKey,
+              messageId,
+              mentionedAgentId: mentionedId,
+              issuerId: senderId,
+              createdAt: now,
+              timeoutMs: MENTION_TIMEOUT_MS,
+            });
+          }
+          // 发送者在该线程的 pending 义务 → 视为已回应（AC-4.2.1）
+          obligations.markAnswered(senderId, threadKey, messageId);
+
+          // 写完立即刷新侧栏窗口列表，否则用户要等下一次重开面板才看得到
+          this.pushThreads(sessionId);
+
+          // ★ 阻塞升级与裁决路由（FR-2.5）
+          // 判定用与 CollabBridge 一致的规则（同一个 classifyImpact）。
+          let impact = classifyImpact(message);
+
+          // ★ AC-4.2.3：no-op 强制转 blocked
+          // 被 @ 者的判定结果不得为 no-op；若模型仍返回 no-op，系统自动生成兜底回复。
+          // 检查本线程是否有尚未回应的 @ 义务（排除 sender 自己）。
+          if (impact.kind === 'no-op') {
+            const pendingObs = obligations.pendingInThread(threadKey, senderId);
+            if (pendingObs.length > 0) {
+              impact = { kind: 'blocked', summary: '[AC-4.2.3 兜底] 被 @ 者回应为空泛确认，系统强制转为待处理' };
+              // 自动写一条兜底回复（代替被 @ 者表态）
+              const fallbackId = `msg-fallback-${now.toString(36)}`;
+              const mentionedNames = pendingObs
+                .map((o) => team?.members?.find((mm) => mm.id === o.mentionedAgentId)?.name)
+                .filter((n): n is string => !!n);
+              threads.appendMessage({
+                threadKey,
+                messageId: fallbackId,
+                ts: now + 1,
+                sender: receiver,
+                recipientIds: [senderId],
+                kind: 'text',
+                content: { text: `[系统兜底] ${mentionedNames.join('、') || '被 @ 者'}已收到请示，将在下一轮给出实质性回应。` },
+                delivery: { priority: 'P1', requiresReply: false },
+              });
+              // 标记这些义务为已回应（兜底也算回应，避免重复触发）
+              for (const o of pendingObs) {
+                obligations.markAnswered(o.mentionedAgentId, threadKey, fallbackId);
+              }
+            }
+          }
+
+          if (impact.kind === 'blocked') {
+            const routing = routeDecision(message);
+
+            // v2.0：所有请示一律交给主智能体决定（包括破坏性操作、范围变更、需要外部信息）
+            // 分类结果仅用于日志审计，不用于拦截
+            this.taskLoop?.steerUser(`[子智能体请教] ${senderId}：${impact.summary}（分类：${routing.kind}）`);
+            // 记一条 decision 事件（AC-2.5.2：裁决人/问题/结论/依据）
+            this.recordWorkEvent(sessionId, 'decision', buildDecisionPayload({
+              decidedBy: 'leader',
+              question: impact.summary,
+              conclusion: '已转主智能体在下一轮自行裁决',
+              basis: routing.reason || `分类：${routing.kind}，由主智能体全权处理`,
+            }));
+          } else if (impact.kind === 'replan') {
+            this.recordWorkEvent(sessionId, 'plan_change', {
+              teamId: '',
+              from: senderId,
+              summary: impact.summary,
+            });
+          }
         },
       }),
     );
@@ -1716,6 +1954,706 @@ export class DualMindChatPanel {
     });
   }
 
+  // ─────────── 团队组建（FR-2 四阶段） ───────────
+
+  /** 取本会话最后一条 assistant 的纯文本（用于解析组织架构方案） */
+  private lastAssistantText(sessionId: string): string | null {
+    try {
+      const session = this.sessionStore.getSession(sessionId);
+      const messages = (session?.messages ?? []) as ReadonlyArray<{
+        role?: string;
+        content?: unknown;
+      }>;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        if (m?.role !== 'assistant') continue;
+        if (typeof m.content === 'string' && m.content.trim()) return m.content;
+        // 多模态 content（数组）时取最后一个 text 块
+        if (Array.isArray(m.content)) {
+          for (let j = m.content.length - 1; j >= 0; j--) {
+            const blk = m.content[j] as { type?: string; text?: string };
+            if (blk?.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
+              return blk.text;
+            }
+          }
+        }
+      }
+      return null;
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'lastAssistantText failed');
+      return null;
+    }
+  }
+
+  /** 工作事件类型 → 展示标题 */
+  private static readonly WORK_EVENT_LABEL: Record<string, string> = {
+    phase_change: '阶段变更',
+    plan_change: '方案变更',
+    decision: '裁决',
+    blocker: '阻塞',
+    steering: '追加指令',
+    tool_call: '工具调用',
+    state_change: '状态变更',
+  };
+
+  /** 推送工作事件列表（时间线「工作」泳道） */
+  private pushWorkEvents(sessionId: string): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      const events = new WorkEventStore(db).list(sessionId, { limit: 200 }).map((e) => ({
+        eventId: e.eventId,
+        type: e.type,
+        ts: e.ts,
+        title: DualMindChatPanel.WORK_EVENT_LABEL[e.type] ?? e.type,
+        ...(typeof e.payload.to === 'string'
+          ? { detail: `${String(e.payload.from ?? '')} → ${e.payload.to}` }
+          : Object.keys(e.payload).length > 0
+            ? { detail: JSON.stringify(e.payload).slice(0, 80) }
+            : {}),
+      }));
+      this.post({ type: 'work_events_snapshot', sessionId, events });
+    } catch (e) {
+      log.warn({ err: String(e) }, 'pushWorkEvents failed');
+    }
+  }
+
+  /** 记录工作事件（双泳道时间线用）。旁路实现：失败不影响主流程。 */
+  private recordWorkEvent(
+    sessionId: string,
+    type: WorkEventType,
+    payload: Record<string, unknown> = {},
+  ): void {
+    const db = this.sqliteDb;
+    if (!db || !readCollabConfig().enabled) return;
+    try {
+      const now = Date.now();
+      new WorkEventStore(db).append({
+        eventId: makeEventId(type, now),
+        sessionId,
+        agentId: 'leader',
+        type,
+        ts: now,
+        payload,
+      });
+    } catch {
+      // 记录失败不能影响对话
+    }
+    // 写完立即刷新时间线
+    this.pushWorkEvents(sessionId);
+  }
+
+  /**
+   * 创建群聊（FR-3.4）。
+   *
+   * `threadKey = group--<groupId>`：成员变化只改 `participants`，不改 key，
+   * 保证历史不断（AC-3.4.2）。
+   */
+  private createGroup(
+    name: string,
+    memberIds: readonly string[],
+  ): { groupId: string; threadKey: string; memberCount: number } | null {
+    const db = this.sqliteDb;
+    if (!db || !readCollabConfig().enabled) return null;
+
+    const sessionId = this.currentSession?.id ?? 'default';
+    const team = this.teamStore
+      ?.list(sessionId)
+      .find((t) => t.phase === 'executing');
+    if (!team) return null; // 没有执行中的团队 → 不建群
+
+    // 成员必须属于本团队（跨团队建群只会得到空群）
+    const valid = new Set((team.members ?? []).map((m) => m.id));
+    const members = memberIds.filter((id) => valid.has(id));
+    if (members.length === 0) return null;
+
+    const now = Date.now();
+    const groupId = `g-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const threadKey = `group--${groupId}`;
+
+    const leader = {
+      id: team.leaderId, name: team.name, type: 'agent' as const, role: 'main' as const,
+    };
+    const participants = [
+      leader,
+      ...members.map((id) => {
+        const rec = (team.members ?? []).find((m) => m.id === id);
+        return {
+          id, name: rec?.name ?? id, type: 'agent' as const, role: 'worker' as const,
+        };
+      }),
+    ];
+
+    try {
+      const threads = new ThreadStore(db);
+      threads.ensureThread({
+        threadKey,
+        sessionId,
+        kind: 'group',
+        mode: 'team',
+        participants,
+        group: { groupId, name, ownerId: team.leaderId },
+        now,
+      });
+
+      // AC-3.4.3：建群本身写一条系统消息（可追溯）
+      threads.appendMessage({
+        threadKey,
+        messageId: `sys-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        ts: now,
+        sender: leader,
+        recipientIds: members,
+        kind: 'system',
+        content: {
+          text: `${team.name} 创建了群聊「#${name}」，邀请：${participants.slice(1).map((p) => p.name).join('、')}`,
+        },
+        delivery: { priority: 'P3', requiresReply: false },
+      });
+
+      this.recordWorkEvent(sessionId, 'state_change', {
+        teamId: team.teamId, kind: 'group_created', groupId, name, memberCount: participants.length,
+      });
+      this.pushThreads(sessionId);
+
+      return { groupId, threadKey, memberCount: participants.length };
+    } catch (e) {
+      log.warn({ err: String(e), name }, 'createGroup failed');
+      return null;
+    }
+  }
+
+  /**
+   * 文本触发组建（AC-2.7.5）。
+   *
+   * @returns `true` = 已当作组建信号处理，调用方不应再走普通消息流程
+   */
+  private tryStartPlanningByText(text: string | undefined): boolean {
+    const raw = (text ?? '').trim();
+    if (!raw) return false;
+    // 只在「说得很短」时当成指令：长段叙述里的“开始”通常是描述而非指令
+    if (raw.length > 30) return false;
+    if (!/开始组建|可以组建|组建吧|开始创建|开始吧|开始建团队/.test(raw)) return false;
+
+    const store = this.teamStore;
+    if (!store || !readCollabConfig().enabled) return false;
+    const sessionId = this.currentSession?.id ?? 'default';
+    const team = store.list(sessionId).find((t) => t.phase === 'requirement');
+    if (!team) return false;
+
+    this.handleTeamStartPlanning(sessionId, team.teamId);
+    return true;
+  }
+
+  /**
+   * 往已有群加人（AC-3.3.1 / AC-3.4.3）。
+   *
+   * `threadKey` 不变（`group--<groupId>`），只改 `participants`，
+   * 再写一条系统消息让时间线可追溯。
+   */
+  private addGroupMembers(
+    groupId: string,
+    memberIds: readonly string[],
+  ): { added: readonly string[]; memberCount: number } | null {
+    const db = this.sqliteDb;
+    if (!db || !readCollabConfig().enabled) return null;
+
+    const sessionId = this.currentSession?.id ?? 'default';
+    const team = this.teamStore?.list(sessionId).find((t) => t.phase === 'executing');
+    if (!team) return null;
+
+    const threadKey = `group--${groupId}`;
+    try {
+      const threads = new ThreadStore(db);
+      const thread = threads.getThread(threadKey);
+      if (!thread) return null;
+
+      // 已有参与者 + 本团队成员才可加
+      const teamMembers = team.members ?? [];
+      const existing = new Set(thread.participants.map((p) => p.id));
+      const toAdd = memberIds.filter((id) => {
+        if (existing.has(id)) return false;
+        return teamMembers.some((m) => m.id === id);
+      });
+      if (toAdd.length === 0) return null;
+
+      const now = Date.now();
+      const addedRecords = toAdd.map((id) => {
+        const rec = teamMembers.find((m) => m.id === id);
+        return { id, name: rec?.name ?? id, type: 'agent' as const, role: 'worker' as const };
+      });
+      const participants = [...thread.participants, ...addedRecords];
+
+      threads.updateParticipants(threadKey, participants, now);
+
+      // AC-3.4.3：成员变更写系统消息
+      const leader = thread.participants.find((p) => p.role === 'main') ?? thread.participants[0];
+      if (leader) {
+        threads.appendMessage({
+          threadKey,
+          messageId: `sys-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          ts: now,
+          sender: leader,
+          recipientIds: participants.filter((p) => p.id !== leader.id).map((p) => p.id),
+          kind: 'system',
+          content: {
+            text: `${addedRecords.map((r) => r.name).join('、')} 加入群聊`,
+          },
+          delivery: { priority: 'P3', requiresReply: false },
+        });
+      }
+
+      this.recordWorkEvent(sessionId, 'state_change', {
+        teamId: team.teamId, kind: 'group_members_added',
+        groupId, added: addedRecords.map((r) => r.name),
+      });
+      this.pushThreads(sessionId);
+
+      return { added: addedRecords.map((r) => r.id), memberCount: participants.length };
+    } catch (e) {
+      log.warn({ err: String(e), groupId }, 'addGroupMembers failed');
+      return null;
+    }
+  }
+
+  /**
+   * 群改名（AC-3.4.2 / AC-11.2.2）。
+   *
+   * `threadKey` 不变（`group--<groupId>`），只改 `group_info.name`，
+   * 再写一条系统消息让时间线可追溯。
+   */
+  private renameGroup(
+    groupId: string,
+    newName: string,
+  ): { oldName: string; newName: string; threadKey: string } | null {
+    const db = this.sqliteDb;
+    if (!db || !readCollabConfig().enabled) return null;
+
+    const sessionId = this.currentSession?.id ?? 'default';
+    const threadKey = `group--${groupId}`;
+    try {
+      const threads = new ThreadStore(db);
+      const oldName = threads.renameGroup(threadKey, newName, Date.now());
+      if (!oldName) return null;
+
+      // 写系统消息：「X 将群名改为 Y」
+      const thread = threads.getThread(threadKey);
+      if (thread) {
+        const leader = thread.participants.find((p) => p.role === 'main') ?? thread.participants[0];
+        const now = Date.now();
+        threads.appendMessage({
+          threadKey,
+          messageId: `sys-rename-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          ts: now,
+          sender: leader,
+          recipientIds: thread.participants.filter((p) => p.id !== leader.id).map((p) => p.id),
+          kind: 'system',
+          content: { text: `群名已从「${oldName}」改为「${newName}」` },
+          delivery: { priority: 'P3', requiresReply: false },
+        });
+      }
+
+      this.recordWorkEvent(sessionId, 'state_change', {
+        teamId: '', kind: 'group_renamed', groupId, oldName, newName,
+      });
+      this.pushThreads(sessionId);
+
+      return { oldName, newName, threadKey };
+    } catch (e) {
+      log.warn({ err: String(e), groupId, newName }, 'renameGroup failed');
+      return null;
+    }
+  }
+
+  /**
+   * 扫描超时的 @ 义务并上报（AC-4.2.2）。
+   *
+   * 触发时机：侧栏拉数据时（`get_teams`）。这样无需常驻定时器，
+   * 且用户打开侧栏就是在“看有没有事发生”，此时上报最合理。
+   */
+  private sweepExpiredObligations(sessionId: string): void {
+    const db = this.sqliteDb;
+    if (!db || !readCollabConfig().enabled) return;
+    try {
+      const expired = new MentionObligationStore(db).escalateExpired(Date.now());
+      if (expired.length === 0) return;
+      for (const e of expired) {
+        this.recordWorkEvent(sessionId, 'blocker', {
+          teamId: '',
+          kind: 'mention_timeout',
+          mentionedAgentId: e.mentionedAgentId,
+          threadKey: e.threadKey,
+        });
+      }
+      this.post({
+        type: 'team_feedback_result',
+        payload: {
+          teamId: '',
+          action: 'hold',
+          reason: `${expired.length} 条 @ 提及超过 60 秒未回应，已上报`,
+        },
+      });
+    } catch (e) {
+      log.warn({ err: String(e) }, 'sweepExpiredObligations failed');
+    }
+  }
+
+  /** 导出协作记录（FR-9.3）：产物在 `<workspaceRoot>/.devseeker/exports/` */
+  private async handleExportCollab(sessionId: string): Promise<void> {
+    const db = this.sqliteDb;
+    const store = this.teamStore;
+    if (!db || !store) {
+      this.post({ type: 'export_collab_result', ok: false, message: '存储未就绪，无法导出' });
+      return;
+    }
+    const workspaceRoot = getPrimaryRootPath();
+    if (!workspaceRoot) {
+      this.post({ type: 'export_collab_result', ok: false, message: '未打开工作区，无法导出' });
+      return;
+    }
+
+    try {
+      const threads = new ThreadStore(db);
+      const result = await exportCollab({
+        sessionId,
+        sessionTitle: this.currentSession?.title ?? sessionId,
+        threadStore: threads,
+        teamStore: store,
+        outRoot: path.join(workspaceRoot, '.devseeker', 'exports'),
+        // 影响判定存在 mailboxes.impact 上，按 messageId 反查
+        lookupImpact: (messageId) => {
+          try {
+            const rows = db
+              .prepare(`SELECT impact FROM mailboxes WHERE message_id = ? AND impact IS NOT NULL LIMIT 1`)
+              .all(messageId) as Array<{ impact: string | null }>;
+            return rows[0]?.impact ?? undefined;
+          } catch {
+            return undefined;
+          }
+        },
+      });
+      this.post({
+        type: 'export_collab_result',
+        ok: true,
+        dir: result.dir,
+        message: describeExport(result),
+      });
+    } catch (e) {
+      log.warn({ err: String(e) }, 'export_collab failed');
+      this.post({
+        type: 'export_collab_result',
+        ok: false,
+        message: `导出失败：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  }
+
+  /** 拉取某窗口的消息（点开窗口时，最多 200 条） */
+  private handleGetThreadMessages(threadKey: string): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      const store = new ThreadStore(db);
+      const messages = store.getMessages(threadKey, { limit: 200 }).map((m) => ({
+        messageId: m.messageId,
+        senderId: m.sender.id,
+        senderName: m.sender.name,
+        text: m.content.text,
+        ts: m.ts,
+      }));
+      this.post({ type: 'thread_messages', threadKey, messages });
+    } catch (e) {
+      log.warn({ err: String(e), threadKey }, 'handleGetThreadMessages failed');
+    }
+  }
+
+  /** 推送线程列表快照（侧栏窗口列表数据源） */
+  private pushThreads(sessionId: string): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      const store = new ThreadStore(db);
+      const threads = store.listThreads(sessionId).map((t) => {
+        // 取最后一条：afterSeq = seq - 1
+        const last = store.getMessages(t.threadKey, { afterSeq: Math.max(0, t.seq - 1), limit: 1 })[0];
+        const names = t.participants.map((p) => p.name);
+        return {
+          threadKey: t.threadKey,
+          kind: t.kind,
+          title: t.group ? `#${t.group.name}` : names.join(' ↔ '),
+          participantNames: names,
+          messageCount: t.seq,
+          lastText: (last?.content.text ?? '').replace(/\s+/g, ' ').slice(0, 60),
+          lastTs: last?.ts ?? t.updatedAt,
+        };
+      });
+      this.post({ type: 'threads_snapshot', sessionId, threads });
+    } catch (e) {
+      log.warn({ err: String(e) }, 'pushThreads failed');
+    }
+  }
+
+  /** 推送团队列表快照（组织架构视图数据源） */
+  private pushTeams(sessionId: string): void {
+    const store = this.teamStore;
+    if (!store) return; // initDb 未完成，静默跳过
+    const maxSubAgents = readCollabConfig().maxSubAgents;
+    const teams = store.list(sessionId).map((t) => ({
+      teamId: t.teamId,
+      name: t.name,
+      leaderId: t.leaderId,
+      phase: t.phase,
+      memberIds: t.memberIds,
+      maxSubAgents,
+      ...(t.members
+        ? { members: t.members.map((m) => ({ id: m.id, name: m.name, role: m.role, state: m.state })) }
+        : {}),
+      ...(t.plan ? { planVersion: t.plan.version } : {}),
+    }));
+    this.post({ type: 'teams_snapshot', sessionId, teams });
+  }
+
+  /**
+   /**
+    * 把真实 agentId 回写到一个 `pending` 成员上。
+    *
+    * 匹配策略（从精确到宽松）：
+    * 1. `description` 里含该成员的 `role`（Leader 通常会把职责写进 description）
+    * 2. `description` 里含该成员的 `name`
+    * 3. 兜底：按顺序认领第一个 pending
+    *
+    * **宁可认错也不能不认**：认错会导致 @ 投错人，不认则完全投不出去；
+    * 且 `org` 树上 pending 虚影会一直挂着，用户会以为创建失败了。
+    */
+   private claimPendingMember(agentId: string, description: string): void {
+     const store = this.teamStore;
+     if (!store) return;
+     const sessionId = this.currentSession?.id ?? 'default';
+   
+     try {
+       const team = store
+         .list(sessionId)
+         .find((t) => t.phase === 'executing' && (t.members ?? []).some((m) => m.state === 'pending'));
+       if (!team || !team.members) return;
+   
+       const desc = description ?? '';
+       const members = [...team.members];
+       let idx = members.findIndex((m) => m.state === 'pending' && desc.includes(m.role));
+       if (idx < 0) idx = members.findIndex((m) => m.state === 'pending' && desc.includes(m.name));
+       if (idx < 0) idx = members.findIndex((m) => m.state === 'pending');
+       if (idx < 0) return;
+   
+       const hit = members[idx];
+       if (!hit) return;
+       members[idx] = { ...hit, id: agentId, state: 'active' };
+       store.save(
+         { ...team, members, memberIds: members.map((m) => m.id) },
+         Date.now(),
+       );
+       this.recordWorkEvent(sessionId, 'state_change', {
+         teamId: team.teamId, member: hit.name, agentId, to: 'active',
+       });
+       this.pushTeams(sessionId);
+     } catch (e) {
+       log.warn({ err: String(e), agentId }, 'claimPendingMember failed');
+     }
+   }
+   
+   /**
+   * 新建团队（FR-2.6 原子性：团队与主智能体同时诞生）。
+   *
+   * 主智能体名称 = 团队名（FR-2.8）；agentId 由团队 id 派生，保证唯一。
+   */
+  private handleTeamCreate(sessionId: string, name: string): void {
+    const store = this.teamStore;
+    if (!store) {
+      // 不静默失败：用户点了按钮必须知道为什么没反应
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '本地存储未就绪（初始化中），请稍后重试' },
+      });
+      return;
+    }
+    const trimmed = (name ?? '').trim();
+    if (!trimmed) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '团队名不能为空' },
+      });
+      return;
+    }
+    const now = Date.now();
+    const teamId = `team-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    store.create({ teamId, sessionId, name: trimmed, leaderId: `leader-${teamId}`, now });
+    this.pushTeams(sessionId);
+  }
+
+  /** 用户发出「开始组建」信号：requirement → planning */
+  private handleTeamStartPlanning(sessionId: string, teamId: string): void {
+    const store = this.teamStore;
+    if (!store) return;
+    const team = store.get(teamId);
+    if (!team) return;
+    if (!canTransition(team.phase, 'planning')) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: {
+          teamId,
+          action: 'hold',
+          reason: `当前阶段为 ${team.phase}，已有方案在执行`,
+        },
+      });
+      return;
+    }
+    store.save(beginPlanning(team), Date.now());
+    this.pushTeams(sessionId);
+    this.recordWorkEvent(sessionId, 'phase_change', {
+      teamId, from: team.phase, to: 'planning',
+    });
+
+    // 触发 Leader 输出方案（FR-2.2）：把「生成方案」作为本轮用户输入。
+    // 不拼 buildPlanPrompt 的 goal（宿主拿不到对话语义），
+    // 让模型从本会话上下文推断，只固定输出格式。
+    const maxSub = readCollabConfig().maxSubAgents;
+    void this.startTask(
+      '可以开始组建了。请根据本会话已确认的需求，输出**组织架构方案 JSON**（只输出 JSON，不要解释、不要 markdown 围栏）：\n' +
+      '{"rationale":"分组依据（一句话）","parallelism":2,"members":[{"name":"Agent-1","role":"角色","duty":"职责","reason":"为什么需要它而不是主智能体兼任"}]}\n' +
+      `硬约束：成员数 1–${maxSub}；角色不可重叠；宁可少而精（2 个真并行优于 5 个互相等待）。`,
+    ).catch((e) => {
+      log.warn({ err: String(e) }, 'team planning task failed');
+    });
+  }
+
+  /**
+   * 处理用户对方案的反馈。
+   *
+   * 只做**分类与状态推进**；「调整后重出方案」需要模型参与，
+   * 这里只推 `revise` 事件，由 Leader 下一轮输出新方案
+   * （不在面板层凭空改分工）。
+   */
+  private handleTeamFeedback(sessionId: string, teamId: string, text: string): void {
+    const store = this.teamStore;
+    if (!store) return;
+    const team = store.get(teamId);
+    if (!team) return;
+    if (team.phase !== 'planning') {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId, action: 'hold', reason: '当前没有待审批的方案' },
+      });
+      return;
+    }
+
+    const { action } = evaluateFeedback(text, team.clarifiedOnce);
+
+    if (action === 'create') {
+      // 先从本会话最后一条 assistant 文本里解析方案（Leader 刚输出的那段 JSON）。
+      // 解析不到就不推进阶段 —— 宁可让用户重说一次，也不凭空建人。
+      const raw = this.lastAssistantText(sessionId);
+      const plan = raw
+        ? parseOrgPlan(raw, {
+          teamId,
+          maxSubAgents: readCollabConfig().maxSubAgents,
+          now: Date.now(),
+        })
+        : null;
+
+      if (!plan) {
+        this.post({
+          type: 'team_feedback_result',
+          payload: {
+            teamId,
+            action: 'hold',
+            reason: '没有找到可解析的组织架构方案，请让主智能体重新输出一次方案 JSON',
+          },
+        });
+        return;
+      }
+
+      // 存方案（版本 +1）并推进到 executing
+      const withPlan = revisePlan(team, {
+        goal: plan.goal,
+        rationale: plan.rationale,
+        parallelism: plan.parallelism,
+        members: plan.members,
+      });
+
+      // 立刻登记方案成员为 `pending`：org 树能立即显示「计划中」的人，
+      // 不必等子智能体真正创建完（创建是下一轮任务，可能失败）。
+      const withMembers: TeamSnapshot = {
+        ...withPlan,
+        members: withPlan.plan!.members.map((m, i) => ({
+          id: `member-${withPlan.teamId}-${i + 1}`,
+          name: m.name,
+          role: m.role,
+          state: 'pending' as const,
+        })),
+      };
+      store.save(approvePlan(withMembers), Date.now());
+
+      // 把方案推给前端渲染 org_plan 卡片
+      this.post({
+        type: 'team_plan_ready',
+        teamId,
+        plan: withPlan.plan!,
+        text: renderPlanMessage(withPlan.plan!),
+      });
+      this.post({ type: 'team_feedback_result', payload: { teamId, action: 'create' } });
+      this.pushTeams(sessionId);
+      this.recordWorkEvent(sessionId, 'phase_change', {
+        teamId, from: 'planning', to: 'executing', planVersion: withPlan.plan!.version,
+      });
+      // 批准即视为执行起点：推一个 0% 进度，否则主区域进度区一直是空的
+      this.post({
+        type: 'progress_snapshot',
+        payload: {
+          teamId,
+          percent: 0,
+          summary: '方案已批准，正在创建子智能体',
+          updatedAt: Date.now(),
+        },
+      });
+
+      // 真正创建：不越权代建，让 Leader 自己调 `create_agent`
+      // （权限已在 P3 放开：team + main → canSpawn）
+      this.collabModeOverride = 'team';
+      const approved = withPlan.plan!;
+      void this.startTask(
+        `方案 v${approved.version} 已批准。请按方案创建 ${approved.members.length} 个子智能体：\n` +
+        approved.members.map((m, i) => `${i + 1}. ${m.name} — ${m.role}：${m.duty}`).join('\n') +
+        '\n\n每个都用 create_agent 工具创建（subagent_type 用 Agent，description 写角色与职责）。' +
+        '在 tool_call 里把这些描述原样带上，不要自己改名或合并。',
+      ).catch((e) => {
+        log.warn({ err: String(e) }, 'team create-subagents task failed');
+      }).finally(() => {
+        // 只在本轮任务内生效，结束后立刻恢复，避免污染后续对话
+        this.collabModeOverride = null;
+      });
+      return;
+    }
+
+    if (action === 'clarify') {
+      const candidates = team.plan
+        ? buildClarifyCandidates(team.plan)
+        : ['① 都保留，先不动'];
+      store.save(markClarified(team), Date.now());
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId, action: 'clarify', candidates },
+      });
+      return;
+    }
+
+    if (action === 'revise') {
+      this.post({ type: 'team_feedback_result', payload: { teamId, action: 'revise' } });
+      return;
+    }
+
+    this.post({
+      type: 'team_feedback_result',
+      payload: { teamId, action: 'hold', reason: '未明确，保持现状' },
+    });
+  }
+
   /** 处理 webview 提交的审批策略变更：写 .devseeker/approval-policy.yaml 后回推（即改即写） */
   private async handleUpdateApprovalPolicy(values: {
     read_only?: 'auto' | 'confirm';
@@ -1910,6 +2848,7 @@ export class DualMindChatPanel {
         this.pushSearchConfig(); // 推送联网搜索配置，避免设置页 API Key 显示空白
         this.pushEmbedConfig(); // 推送索引配置，避免设置页索引配置显示空白
         this.pushApprovalPolicyConfig(); // 推送审批策略，避免设置页「审批」Tab 显示硬编码默认值
+        this.post({ type: 'collab_config', payload: readCollabConfig() }); // 推送协作配置（FR-12）
         this.pushCostSummary();
         this.pushSessionList();
         this.pushIndexStatus();
@@ -1926,6 +2865,9 @@ export class DualMindChatPanel {
         break;
 
       case 'send_user_input':
+        // AC-2.7.5：直接说「可以开始组建了」等同点击按钮。
+        // 只在 requirement 阶段生效，避免执行中误触。
+        if (this.tryStartPlanningByText(msg.text)) break;
         this.startTask(msg.text, msg.images).catch((e) => {
           const err = toAgentError(e);
           log.error({ code: err.code, msg: err.message }, 'startTask failed');
@@ -1968,6 +2910,7 @@ export class DualMindChatPanel {
         this.pushEmbedConfig();
         this.pushApprovalPolicyConfig();
         this.pushGeneralPrefs(); // 进入设置页时一并回推「能力开关」（webview 请求的这个消息）
+        this.post({ type: 'collab_config', payload: readCollabConfig() }); // 进入设置页时回推「协作」配置
         break;
 
       case 'update_model_config':
@@ -1988,6 +2931,42 @@ export class DualMindChatPanel {
 
       case 'update_approval_policy':
         void this.handleUpdateApprovalPolicy(msg.values);
+        break;
+
+      case 'update_collab_config':
+        // 不做乐观 UI：写盘后回推快照，webview 只信任回推值（同 general-prefs 纪律）
+        void writeCollabConfig(msg.field, msg.value).then((res) => {
+          this.post({ type: 'collab_config', payload: res.config });
+        });
+        break;
+
+      case 'get_teams':
+        // 一次请求拿全部侧栏数据：团队 + 窗口 + 时间线
+        this.pushTeams(msg.sessionId);
+        this.pushThreads(msg.sessionId);
+        this.pushWorkEvents(msg.sessionId);
+        // 顺带扫描 @ 超时（AC-4.2.2）—— 不注册常驻定时器（契约 C6）
+        this.sweepExpiredObligations(msg.sessionId);
+        break;
+
+      case 'export_collab':
+        void this.handleExportCollab(msg.sessionId);
+        break;
+
+      case 'get_thread_messages':
+        this.handleGetThreadMessages(msg.threadKey);
+        break;
+
+      case 'team_create':
+        this.handleTeamCreate(msg.sessionId, msg.name);
+        break;
+
+      case 'team_start_planning':
+        this.handleTeamStartPlanning(msg.sessionId, msg.teamId);
+        break;
+
+      case 'team_submit_feedback':
+        this.handleTeamFeedback(msg.sessionId, msg.teamId, msg.text);
         break;
 
       case 'update_embed_config':

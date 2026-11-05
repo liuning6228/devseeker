@@ -49,6 +49,20 @@ export interface SendMessageDeps {
   }) => void;
   /** 取消注册（子代理完全结束后调用） */
   unregisterContinuableAgent?: (agentId: string) => void;
+  /**
+   * 消息落库回调（协作开启时由 panel 注入）。
+   *
+   * 为什么只在**成功**后调用：发送失败的消息不应出现在聊天记录里，
+   * 否则用户会看到一条“发了但对方没收到”的幽灵消息。
+   *
+   * **已知限制**：`ToolContext` 不携带 `agentId`（它只有 workspaceRoot / signal /
+   * taskId / toolCallId），因此本回调无法得知真实发送者。当前由注入方假定
+   * 发送者为 Leader。子 agent → 子 agent 的对话在接线前不保证归属正确。
+   */
+  onMessageSent?: (input: {
+    readonly to: string;
+    readonly message: string;
+  }) => void;
 }
 
 const parameters = {
@@ -56,7 +70,10 @@ const parameters = {
   properties: {
     to: {
       type: 'string',
-      description: '目标子代理的 agentId（来自 Agent 工具返回的 agentId）',
+      description:
+        '目标 agentId。可以是子代理（来自 Agent 工具返回的 agentId），'
+        + '也可以填 `leader` 发给主智能体。'
+        + '当你卡住、需要裁决、或需要汇报进展时，发给 `leader`。',
     },
     message: {
       type: 'string',
@@ -73,7 +90,12 @@ const parameters = {
 
 export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
   readonly name = 'send_message';
-  readonly description = 'Send a follow-up message to a running or completed subagent. The subagent resumes with its existing conversation context plus your new message. Use this to continue a subagent instead of spawning a fresh one.';
+  readonly description =
+    'Send a message to another agent. Two directions are supported: '
+    + '(a) to a subagent by its agentId — it resumes with its existing context; '
+    + '(b) to `leader` (the main agent) — use this when you are blocked, need a '
+    + 'decision, or want to report progress. Messages to `leader` are delivered at '
+    + 'the next turn boundary and appear in the team chat window.';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'network';
 
@@ -101,6 +123,12 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
 
     try {
       const result = await agent.resume(args.message);
+      // 成功后再落库（ThreadStore）：失败不写，避免幽灵消息
+      try {
+        this.deps.onMessageSent?.({ to: args.to.trim(), message: args.message });
+      } catch {
+        // 落库失败不能影响工具结果：聊天记录是旁路，不是主链路
+      }
       const content = [
         `<send_message to="${escapeAttr(args.to)}">`,
         result.summary,

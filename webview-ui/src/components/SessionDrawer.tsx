@@ -1,5 +1,9 @@
 import { useState, useMemo } from 'react';
-import type { SessionSummary } from '../protocol';
+import type { SessionSummary, TeamSnapshotPayload, ThreadSummaryPayload, ThreadMessagePayload } from '../protocol';
+import { OrgTree } from './org/OrgTree.js';
+import { ThreadList } from './org/ThreadList.js';
+import { ThreadView } from './org/ThreadView.js';
+import { Timeline, type TimelineItem } from './org/Timeline.js';
 
 export interface SessionDrawerProps {
   sessions: SessionSummary[];
@@ -12,10 +16,48 @@ export interface SessionDrawerProps {
   onUpdateTags?: (sessionId: string, tags: string[]) => void;
   /** Step 13: 用于 postMessage 的类型传递 */
   postToHost?: (msg: any) => void;
+  /** 团队列表（FR-13：多团队）；缺省或空则不渲染团队区 */
+  teams?: readonly TeamSnapshotPayload[];
+  /** 窗口列表（Thread 视图）；缺省或空则不渲染窗口区 */
+  threads?: readonly ThreadSummaryPayload[];
+  /** 当前打开的窗口 key */
+  activeThreadKey?: string;
+  /** 当前窗口的消息（由宿主回推） */
+  threadMessages?: readonly ThreadMessagePayload[];
+  /** 点选窗口（空字符串 = 关闭详情） */
+  onSelectThread?: (threadKey: string) => void;
+  /** 双泳道时间线条目（工作事件 × 窗口消息，已按时间合并） */
+  timelineItems?: readonly TimelineItem[];
+  /** 新建团队 */
+  onCreateTeam?: (name: string) => void;
+  /** 开始组建（requirement → planning） */
+  onStartPlanning?: (teamId: string) => void;
+  /**
+   * 当前协作模式（FR-6.1.2）。
+   *
+   * `qa` 时不渲染「组织架构」Tab——智能问答不碰工作区，
+   * 展示组织结构会让人误以为它在管团队。
+   */
+  collabMode?: 'qa' | 'expert' | 'team';
+  /** 未读数映射（FR-8.3） */
+  threadUnread?: Readonly<Record<string, number>>;
+  /** 导出协作记录（FR-9.3） */
+  onExportCollab?: () => void;
 }
 
 export function SessionDrawer({
   sessions,
+  teams,
+  threads,
+  activeThreadKey,
+  threadMessages,
+  onSelectThread,
+  timelineItems,
+  onCreateTeam,
+  onStartPlanning,
+  collabMode,
+  threadUnread,
+  onExportCollab,
   currentSessionId,
   onLoad,
   onDelete,
@@ -28,6 +70,13 @@ export function SessionDrawer({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   // Step 13: 删除确认
   const [deleteConfirmIds, setDeleteConfirmIds] = useState<string[] | null>(null);
+  /** 侧栏内部视图（FR-6.5）：默认组织架构，用户手动切历史 */
+  const [tab, setTab] = useState<'org' | 'history'>('org');
+  /** 点 agent 节点筛选线程（AC-6.2.3） */
+  const [filterAgent, setFilterAgent] = useState<string | null>(null);
+  /** qa 模式无组织架构视图（FR-6.1.2） */
+  const orgTabAvailable = collabMode !== 'qa';
+  const effectiveTab: 'org' | 'history' = orgTabAvailable ? tab : 'history';
 
   // Step 13: 从 sessions 提取所有标签
   const allTags = useMemo(() => {
@@ -77,10 +126,81 @@ export function SessionDrawer({
     }
   };
 
-  if (sessions.length === 0) return null;
+  // 不因「无会话且无团队」而隐藏侧栏：新用户需要看到「还没有团队」的引导，
+  // 否则连入口都找不到。
 
   return (
     <aside className="session-drawer" aria-label="Sessions">
+      {/* 侧栏内部 Tab（FR-6.5）：默认组织架构；qa 模式隐藏组织架构（FR-6.1.2） */}
+      <div
+        role="tablist"
+        style={{ display: 'flex', gap: 2, padding: '6px 8px 2px' }}
+      >
+        {(orgTabAvailable
+          ? ([['org', '组织架构'], ['history', '历史会话']] as const)
+          : ([['history', '历史会话']] as const)
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            role="tab"
+            aria-selected={effectiveTab === id}
+            onClick={() => setTab(id)}
+            style={{
+              flex: 1,
+              fontSize: 11,
+              padding: '3px 0',
+              borderRadius: 4,
+              cursor: 'pointer',
+              border: '1px solid transparent',
+              background: effectiveTab === id
+                ? 'var(--vscode-button-secondaryBackground, rgba(128,128,128,.22))'
+                : 'transparent',
+              color: 'inherit',
+              opacity: effectiveTab === id ? 1 : 0.6,
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {orgTabAvailable && effectiveTab === 'org' && (
+        <OrgTree
+          teams={teams ?? []}
+          onCreate={onCreateTeam}
+          onStartPlanning={onStartPlanning}
+          onExport={onExportCollab}
+          onSelectAgent={setFilterAgent}
+          selectedAgent={filterAgent ?? undefined}
+        />
+      )}
+      {orgTabAvailable && effectiveTab === 'org' && (
+        <ThreadList
+          threads={threads ?? []}
+          activeKey={activeThreadKey}
+          onSelect={onSelectThread}
+          unread={threadUnread}
+          filterAgent={filterAgent ?? undefined}
+        />
+      )}
+      {orgTabAvailable && effectiveTab === 'org' && activeThreadKey && (
+        <ThreadView
+          title={(threads ?? []).find((t) => t.threadKey === activeThreadKey)?.title ?? activeThreadKey}
+          kind={(threads ?? []).find((t) => t.threadKey === activeThreadKey)?.kind}
+          participants={(threads ?? []).find((t) => t.threadKey === activeThreadKey)?.participantNames}
+          messages={threadMessages ?? []}
+          onClose={() => onSelectThread?.('')}
+        />
+      )}
+      {orgTabAvailable && effectiveTab === 'org' && (
+        <>
+          <div className="session-drawer__header">
+            <span>时间线</span>
+          </div>
+          <Timeline items={timelineItems ?? []} limit={50} />
+        </>
+      )}
+      <div style={{ display: effectiveTab === 'history' ? 'contents' : 'none' }}>
       <div className="session-drawer__header">
         <span>历史会话</span>
         <span className="session-drawer__count">{sessions.length}</span>
@@ -135,6 +255,7 @@ export function SessionDrawer({
           );
         })}
       </ul>
+      </div>
 
       {/* 删除确认对话框 */}
       {deleteConfirmIds && (

@@ -9,7 +9,7 @@ import { Switch } from '../ui/switch.js';
 import { Tab } from '../common/Tab.js';
 import { PROVIDER_DEFAULTS } from '../../providers.js';
 import { postToHost } from '../../vscode-api.js';
-import type { ModelConfigPayload, ModelLevelConfigPayload, SearchConfigPayload, EmbedConfigPayload, ApprovalPolicyConfigPayload, GeneralPrefsPayload, GeneralPrefKey } from '../../protocol.js';
+import type { ModelConfigPayload, ModelLevelConfigPayload, SearchConfigPayload, EmbedConfigPayload, ApprovalPolicyConfigPayload, GeneralPrefsPayload, GeneralPrefKey, CollabConfigSnapshot, CollabConfigKey } from '../../protocol.js';
 
 type SettingsViewProps = {
   /** 从 extension host 推送的当前模型配置 */
@@ -25,6 +25,10 @@ type SettingsViewProps = {
    * null = 尚未收到推送，此时开关一律置灰显示关，避免把「没读到」画成「已关闭」。
    */
   generalPrefs?: GeneralPrefsPayload | null;
+  /** 设置 → 协作当前值（FR-12），只来自宿主回推 */
+  collabConfig?: CollabConfigSnapshot | null;
+  /** 写协作配置（缺省时回退到 postToHost） */
+  onUpdateCollabConfig?: (field: CollabConfigKey, value: number | boolean) => void;
   /** 当前助手昵称（从 extension host 推送） */
   nickname?: string;
   onBack?: () => void;
@@ -36,6 +40,7 @@ const SETTINGS_TABS = [
   { id: 'vllm', label: '视觉模型' },
   { id: 'index', label: '索引配置' },
   { id: 'general', label: '通用' },
+  { id: 'collab', label: '协作' },
   { id: 'approval', label: '审批' },
 ];
 
@@ -117,8 +122,26 @@ type EmbedState = {
 
 const INITIAL_EMBED: EmbedState = { provider: 'local-bert', apiKey: '', baseUrl: '', model: '', dimension: '', batchSize: '', timeoutMs: '' };
 
-export function SettingsView({ config, searchConfig, embedConfig, approvalConfig, generalPrefs, nickname, onBack, className }: SettingsViewProps) {
+export function SettingsView({ config, searchConfig, embedConfig, approvalConfig, generalPrefs, collabConfig, onUpdateCollabConfig, nickname, onBack, className }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState('llm');
+  /** 协作上限的本地草稿（null = 显示宿主回推值） */
+  const [collabDraft, setCollabDraft] = useState<string | null>(null);
+  const [collabSaved, setCollabSaved] = useState(false);
+
+  /** 失焦/回车时提交（输入中不校验，避免打 12 时被夹到 1） */
+  const commitCollabMax = useCallback(() => {
+    const raw = collabDraft;
+    if (raw === null) return;
+    setCollabDraft(null);
+    const n = Number(raw);
+    // 非数值 / 非整数：不写，直接回到宿主值（误输入不落库）
+    if (!Number.isFinite(n) || !Number.isInteger(n)) return;
+    const write = onUpdateCollabConfig
+      ?? ((field: CollabConfigKey, value: number | boolean) => postToHost({ type: 'update_collab_config', field, value }));
+    write('team.maxSubAgents', n);
+    setCollabSaved(true);
+    setTimeout(() => setCollabSaved(false), 2000);
+  }, [collabDraft, onUpdateCollabConfig]);
   // Step 21: 配置搜索
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -981,6 +1004,70 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
         )}
 
         {/* ────────── 审批 ────────── */}
+        {activeTab === 'collab' && (
+          <Section title="团队模式">
+            {/* AC-12.1.3：总开关关闭时明确提示（不隐藏设置项） */}
+            {collabConfig && !collabConfig.enabled && (
+              <div
+                role="status"
+                style={{
+                  fontSize: 11, padding: '5px 8px', borderRadius: 4, marginBottom: 8,
+                  background: 'var(--vscode-inputValidation-warningBackground, rgba(210,153,34,.15))',
+                  border: '1px solid var(--vscode-editorWarning-foreground, #d29922)',
+                }}
+              >
+                协作功能未启用，修改将在启用后生效。
+              </div>
+            )}
+            <SettingRow
+              label="启用多智能体协作"
+              description="关闭时行为与旧版本完全一致（不建表、不改主循环）"
+            >
+              <Switch
+                checked={collabConfig?.enabled ?? false}
+                disabled={!collabConfig}
+                aria-label="启用多智能体协作"
+                onCheckedChange={(v: boolean) => {
+                  const write = onUpdateCollabConfig
+                    ?? ((field: CollabConfigKey, value: number | boolean) =>
+                      postToHost({ type: 'update_collab_config', field, value }));
+                  write('enabled', v);
+                }}
+              />
+            </SettingRow>
+            <SettingRow
+              label="子智能体数量上限"
+              description="单个团队可创建的子智能体数量上限（不含主智能体）· 1–50"
+            >
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={collabDraft ?? String(collabConfig?.maxSubAgents ?? 12)}
+                  onChange={(e) => setCollabDraft(e.target.value)}
+                  onBlur={commitCollabMax}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                  }}
+                  disabled={!collabConfig}
+                  aria-label="子智能体数量上限"
+                  className="w-20 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border"
+                />
+                <span className="text-xs text-vscode-fg/50">个</span>
+                {collabSaved && <span className="text-xs text-green-600">✓ 已保存</span>}
+              </div>
+            </SettingRow>
+            <p className="text-xs text-vscode-fg/40 py-1">
+              修改即时生效：只限制新建，不会解散已有团队。<br />
+              若当前团队已超上限，会在组织架构视图提示。
+            </p>
+            {!collabConfig && (
+              <p className="text-xs text-vscode-fg/40 py-1">正在读取配置…</p>
+            )}
+          </Section>
+        )}
+
         {activeTab === 'approval' && (
           <Section title="工具审批策略">
             <AutoApproveBar config={approvalConfig ?? null} />

@@ -1,0 +1,289 @@
+/**
+ * Copyright (c) 2026 DevSeeker Contributors
+ *
+ * MIT License - see LICENSE file for details
+ */
+
+/**
+ * 组织架构树（UI §7.2，FR-6.2）。
+ *
+ * 三级缩进（**不用竖线**，避免与待审批虚影的虚线边框冲突）：
+ * ```
+ * ▼ 团队 Alpha          执行中     ← 0px
+ *      Alpha  主智能体            ← 16px，600 字重
+ *        Agent-1  后端实现        ← 30px
+ *        Agent-2  质量验证  (待创建) ← 30px，虚线边框
+ * ```
+ *
+ * 折叠规则：
+ * - 点三角：折叠/展开，**不切换团队**；
+ * - 点团队名：折叠/展开（与三角一致，避免误以为是切团队）；
+ * - 折叠后只留团队行。
+ */
+
+import { useState } from 'react';
+import type { TeamSnapshotPayload } from '../../protocol.js';
+
+export interface OrgTreeProps {
+  readonly teams: readonly TeamSnapshotPayload[];
+  /** 当前对话中的团队（高亮） */
+  readonly currentTeamId?: string;
+  /** 新建团队回调（空态与列表底部都有入口） */
+  readonly onCreate?: (name: string) => void;
+  /** 「开始组建」回调（仅 requirement 阶段可见） */
+  readonly onStartPlanning?: (teamId: string) => void;
+  /** 导出协作记录（FR-9.3） */
+  readonly onExport?: () => void;
+  /** 点 agent 节点筛选线程（AC-6.2.3）；传 null 解除筛选 */
+  readonly onSelectAgent?: (agentName: string | null) => void;
+  /** 当前筛选的 agent（高亮） */
+  readonly selectedAgent?: string;
+}
+
+const PHASE_LABEL: Record<TeamSnapshotPayload['phase'], string> = {
+  requirement: '需求沟通',
+  planning: '待审批方案',
+  executing: '执行中',
+};
+
+const PHASE_COLOR: Record<TeamSnapshotPayload['phase'], string> = {
+  requirement: 'var(--vscode-descriptionForeground, #888)',
+  planning: 'var(--vscode-editorWarning-foreground, #d29922)',
+  executing: 'var(--vscode-testing-iconPassed, #3fb950)',
+};
+
+export function OrgTree({
+  teams, currentTeamId, onCreate, onStartPlanning, onExport, onSelectAgent, selectedAgent,
+}: OrgTreeProps): JSX.Element {
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  /** 新建团队的输入态 */
+  const [creating, setCreating] = useState(false);
+  const [draftName, setDraftName] = useState('');
+
+  const toggle = (teamId: string) =>
+    setCollapsed((prev) => ({ ...prev, [teamId]: !prev[teamId] }));
+
+  const submitCreate = () => {
+    const name = draftName.trim();
+    if (!name) return;
+    onCreate?.(name);
+    setDraftName('');
+    setCreating(false);
+  };
+
+  /** 新建入口（空态与底部共用） */
+  const createEntry = (
+    <>
+      {!creating ? (
+        <button
+          type="button"
+          onClick={() => setCreating(true)}
+          style={{
+            fontSize: 11, padding: '3px 8px', borderRadius: 4, cursor: 'pointer',
+            border: '1px dashed var(--vscode-panel-border, rgba(128,128,128,.4))',
+            background: 'transparent', color: 'inherit', opacity: 0.8,
+          }}
+        >
+          ＋ 新建团队
+        </button>
+      ) : (
+        <div style={{ display: 'flex', gap: 4 }}>
+          <input
+            autoFocus
+            value={draftName}
+            placeholder="团队名，如 Alpha"
+            onChange={(e) => setDraftName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') submitCreate();
+              if (e.key === 'Escape') { setCreating(false); setDraftName(''); }
+            }}
+            style={{
+              flex: 1, fontSize: 11, padding: '2px 6px', borderRadius: 4,
+              border: '1px solid var(--vscode-input-border, rgba(128,128,128,.5))',
+              background: 'var(--vscode-input-background, transparent)', color: 'inherit',
+            }}
+          />
+          <button
+            type="button"
+            onClick={submitCreate}
+            style={{ fontSize: 11, padding: '2px 8px', borderRadius: 4, cursor: 'pointer' }}
+          >
+            创建
+          </button>
+        </div>
+      )}
+    </>
+  );
+
+  if (teams.length === 0) {
+    return (
+      <div style={{ padding: '10px 10px', fontSize: 11, opacity: 0.6, lineHeight: 1.6 }}>
+        还没有团队。<br />
+        先创建一个，然后告诉主智能体你的目标。
+        <div style={{ marginTop: 8, opacity: 1 }}>{createEntry}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div role="tree" aria-label="组织架构" style={{ padding: '2px 6px 8px' }}>
+      {teams.map((t) => {
+        const open = !collapsed[t.teamId];
+        const isCurrent = t.teamId === currentTeamId;
+        const overLimit = t.memberIds.length > t.maxSubAgents;
+
+        return (
+          <div key={t.teamId} role="treeitem" aria-expanded={open}>
+            {/* 团队行 */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: 11,
+                fontWeight: 600,
+                padding: '3px 2px',
+                opacity: isCurrent ? 1 : 0.85,
+              }}
+            >
+              <span
+                role="button"
+                tabIndex={0}
+                aria-label={open ? '折叠' : '展开'}
+                onClick={() => toggle(t.teamId)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') toggle(t.teamId); }}
+                style={{ cursor: 'pointer', width: 10, flexShrink: 0, fontSize: 9, opacity: 0.7 }}
+              >
+                {open ? '▼' : '▶'}
+              </span>
+              <span
+                onClick={() => toggle(t.teamId)}
+                style={{ cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+              >
+                团队 {t.name}
+              </span>
+              {isCurrent && (
+                <span style={{ fontSize: 9, opacity: 0.5, flexShrink: 0 }}>当前</span>
+              )}
+              <span style={{ marginLeft: 'auto', fontSize: 10, opacity: 0.6, flexShrink: 0, color: PHASE_COLOR[t.phase] }}>
+                {PHASE_LABEL[t.phase]}
+              </span>
+            </div>
+
+            {open && (
+              <>
+                {/* 主智能体：名称 = 团队名（FR-2.8） */}
+                <div
+                  onClick={() => onSelectAgent?.(selectedAgent === t.name ? null : t.name)}
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: 5,
+                    padding: '2px 0 2px 16px', fontSize: 11, fontWeight: 600,
+                    cursor: onSelectAgent ? 'pointer' : 'default',
+                    borderRadius: 4,
+                    background: selectedAgent === t.name
+                      ? 'var(--vscode-list-activeSelectionBackground, rgba(128,128,128,.25))'
+                      : 'transparent',
+                  }}
+                  title={`${t.name}（主智能体）${onSelectAgent ? ' · 点击筛选线程' : ''}`}
+                >
+                  <span style={{ width: 5, height: 5, borderRadius: 3, background: PHASE_COLOR[t.phase], flexShrink: 0 }} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {t.name}
+                  </span>
+                  <span style={{ fontSize: 9, opacity: 0.55, flexShrink: 0 }}>主智能体</span>
+                </div>
+
+                {/* 子智能体 */}
+                {(t.members ?? []).map((m) => (
+                  <div
+                    key={m.id}
+                    onClick={() => onSelectAgent?.(selectedAgent === m.name ? null : m.name)}
+                    style={{
+                      display: 'flex', alignItems: 'center', gap: 5,
+                      paddingLeft: 30, fontSize: 11,
+                      cursor: onSelectAgent ? 'pointer' : 'default',
+                      ...(selectedAgent === m.name
+                        ? { background: 'var(--vscode-list-activeSelectionBackground, rgba(128,128,128,.25))', borderRadius: 4 }
+                        : {}),
+                      ...(m.state === 'pending'
+                        ? { border: '1px dashed var(--vscode-panel-border, rgba(128,128,128,.4))', borderRadius: 4, opacity: 0.65, margin: '1px 0 1px 30px', padding: '1px 5px' }
+                        : { padding: '1px 0 1px 30px' }),
+                    }}
+                    title={`${m.name} · ${m.role}${m.state === 'pending' ? ' · 待创建' : ''}${onSelectAgent ? ' · 点击筛选线程' : ''}`}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {m.name}
+                    </span>
+                    <span style={{ fontSize: 9, opacity: 0.55, flexShrink: 0 }}>{m.role}</span>
+                    {m.state === 'pending' && (
+                      <span style={{ fontSize: 9, opacity: 0.5, flexShrink: 0 }}>待创建</span>
+                    )}
+                  </div>
+                ))}
+
+                {/* 只有 id 没有详情时的降级显示 */}
+                {(!t.members || t.members.length === 0) && t.memberIds.length > 0 && (
+                  <div style={{ paddingLeft: 30, fontSize: 10, opacity: 0.5 }}>
+                    已创建 {t.memberIds.length} 个子智能体
+                  </div>
+                )}
+
+                {overLimit && (
+                  <div style={{ paddingLeft: 30, fontSize: 10, color: 'var(--vscode-editorWarning-foreground, #d29922)' }}>
+                    已超上限（{t.memberIds.length}/{t.maxSubAgents}），建议在设置→协作中调整
+                  </div>
+                )}
+
+                {/* 需求沟通阶段的唯一入口（FR-2.1） */}
+                {t.phase === 'requirement' && onStartPlanning && (
+                  <div style={{ paddingLeft: 16, marginTop: 4 }}>
+                    <button
+                      type="button"
+                      onClick={() => onStartPlanning(t.teamId)}
+                      title="让主智能体输出组织架构方案"
+                      style={{
+                        fontSize: 10, padding: '2px 8px', borderRadius: 4, cursor: 'pointer',
+                        border: '1px solid var(--vscode-button-background, #0e639c)',
+                        background: 'var(--vscode-button-background, #0e639c)',
+                        color: 'var(--vscode-button-foreground, #fff)',
+                      }}
+                    >
+                      开始组建
+                    </button>
+                    <span style={{ fontSize: 9, opacity: 0.5, marginLeft: 6 }}>
+                      主智能体会先输出方案供你审批
+                    </span>
+                  </div>
+                )}
+
+                {t.phase === 'planning' && (
+                  <div style={{ paddingLeft: 16, marginTop: 4, fontSize: 10, opacity: 0.6 }}>
+                    方案待审批 — 在对话里回「可以」或提调整
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        );
+      })}
+      {/* 列表底部：新建团队 + 导出 */}
+      <div style={{ padding: '6px 2px 0', display: 'flex', gap: 6, alignItems: 'center' }}>
+        {createEntry}
+        {onExport && (
+          <button
+            type="button"
+            onClick={onExport}
+            title="把全部窗口导出为 JSONL（可用 less/grep 直接读）"
+            style={{
+              fontSize: 10, padding: '3px 8px', borderRadius: 4, cursor: 'pointer',
+              border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.4))',
+              background: 'transparent', color: 'inherit', opacity: 0.75,
+            }}
+          >
+            导出记录
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

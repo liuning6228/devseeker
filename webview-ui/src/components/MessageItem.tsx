@@ -1,5 +1,6 @@
 import { Fragment, memo, useMemo, useRef, useState } from 'react';
 import type { MessagePart, ToolCallPart, UiMessage } from '../state/reducer';
+import { OrgPlanCard } from './chat/OrgPlanCard.js';
 import type { ApprovalRequestPayload } from '../protocol';
 import { ToolCard } from './ToolCard';
 import { SubagentGroupBar } from './chat/SubagentGroupBar';
@@ -144,6 +145,9 @@ function PartRenderer({
   onApprovalResponse?: (toolCallId: string, decision: 'allow_once' | 'remember' | 'deny' | 'redirect_terminal') => void;
   streamId?: string;
 }): JSX.Element {
+  if (part.kind === 'org_plan') {
+    return <OrgPlanCard teamId={part.teamId} plan={part.plan} state={part.state} />;
+  }
   if (part.kind === 'text') {
     const isStreaming = part.isStreaming;
     if (isStreaming) {

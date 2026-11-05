@@ -5,6 +5,68 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-11-05
+
+**重大更新**：新增多智能体协作系统，从「单 Agent 独战」升级为「团队协作」。
+
+### Added
+
+- **多智能体协作系统**（`src/core/collab/`）：
+  - **三种协作模式**：问答模式（只读研究）、专家模式（并行咨询）、团队模式（Leader + Worker 分工执行）
+  - **对话式团队组建**（FR-2）：四阶段流程（创建→需求沟通→方案审批→批量创建），支持文本触发组建（AC-2.7.5）
+  - **群聊功能**（FR-3）：`group_create` / `group_add_member` / `group_rename` 三个工具，群成员条 UI 实时显示
+  - **@ 提及与回复义务**（FR-4.2）：被 @ 者 60 秒未回应自动上报，no-op 强制转 blocked 并生成兜底回复（AC-4.2.3）
+  - **裁决路由**（AC-2.5.x · v2.0 调整）：子智能体请示自动分类（破坏性操作/范围变更/外部信息/实现细节四类），**所有请示一律交给主智能体决定**，分类结果仅用于日志审计
+  - **组织架构视图**（P5）：侧栏双 Tab（历史/组织架构），团队树可折叠，点成员筛选相关线程（AC-6.2.3）
+  - **进度面板**（P6）：主窗口实时显示团队工作进度，可折叠/展开
+  - **协作记录导出**（FR-9.3）：一键导出 JSONL，人话字段命名（from/to/text），支持影响判定追溯
+
+- **Thread 存储层**（`src/core/collab/thread-store.ts`）：
+  - SQLite 持久化（threads / thread_messages / mailboxes / mention_obligations / work_events 五张表）
+  - `threadKey` 派生（字典序排序，双向对称）
+  - 群改名不改 id（AC-3.4.2）
+
+- **权限模式化**（`src/core/collab/mode.ts`）：
+  - 3 模式 × 2 角色 × 7 能力矩阵
+  - `isDelegateBlockedFor` 可选 ctx，关闭态与 v1.4.2 逐字节等价（C2）
+
+- **Mailbox + 安全点**（`src/core/collab/mailbox.ts` + `collab-bridge.ts`）：
+  - 优先级过滤 + 合并窗口 + maxItems
+  - 接入现有 `steerUser` / `drainSteering` 通道，未改 `loop.ts`
+
+### Changed
+
+- **架构评审修复**（v1.5.3）：
+  - `findRunningAgent` 增加 leader 分支，主子通道打通
+  - `mailboxes.impact` 读取链路补齐，blocked 升级可见
+  - agentId 回写（`claimPendingMember`），@ 投递映射成立
+
+- **UI/UX 补齐**（v1.5.4）：
+  - @ 提及高亮渲染
+  - 子智能体窗口只读提示
+  - 进度面板可折叠
+  - 设置页协作未启用提示
+  - ContextPicker @ 补全成员列表
+
+### Fixed
+
+- **裁决路由正则优化**（v1.5.8）：三次修复正则过窄问题，覆盖「删除旧表」「加导出功能」「再多做一个」等场景
+- **权限不一致修复**（v1.6.0）：子 agent 不能建群（`canGroup` 加入 role 判断）
+- **ContextPicker 键盘导航 bug**：用 filteredRef 代替 items，修复 @ 后无输入不弹成员列表
+
+### 测试
+
+- 全量回归：**269 个测试文件、3796 个测试用例通过**
+- 新增测试：`decision.test.ts`（13 用例）、`mention-obligation.test.ts`（18 用例）、`group-rename.test.ts`（8 用例）、`thread-store.test.ts` 补充 renameGroup（4 用例）
+
+### 已知限制
+
+- 消息发送者归属：子 agent → 子 agent 消息 sender 一律记为 leader（待 ToolContext 加 agentId）
+- 私聊转群：当前不实现（数据迁移代价高，可用建群替代）
+- 真实会话冒烟：待人工在扩展宿主窗口内验证
+
+> 协作功能由总开关 `devSeeker.collab.enabled` 控制，默认 `false`，关闭态与 v1.4.2 行为一致。
+
 ## [1.4.2] - 2026-11-03
 
 修复长任务（尤其是子代理 Research / 大量 bash 输出）频繁失败的问题：上下文超过 Provider 窗口 90% 时

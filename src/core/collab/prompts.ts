@@ -1,0 +1,203 @@
+/**
+ * Copyright (c) 2026 DevSeeker Contributors
+ *
+ * MIT License - see LICENSE file for details
+ */
+
+/**
+ * 团队组建的 prompt 模板（FR-2 四阶段）。
+ *
+ * 三段 prompt 对应三个阶段：
+ * | 阶段 | prompt | 约束 |
+ * |---|---|---|
+ * | requirement | `REQUIREMENT_SYSTEM` | **只澄清需求，不提方案**（说了就是越界） |
+ * | planning | `buildPlanPrompt()` | 输出**严格 JSON** 的 `OrgPlan`，可直接解析 |
+ * | planning（审批后） | `FEEDBACK_SYSTEM` | 规则优先，LLM 只兜底长尾表达 |
+ *
+ * 为什么规则优先：`feedback.ts` 的规则能覆盖 90% 表达且**零延迟零成本**；
+ * LLM 只处理「规则判为 ambiguous 但用户其实说清楚了」的长尾（如大段自由描述）。
+ */
+
+import type { OrgPlan } from './team.js';
+
+/** 需求沟通阶段的 system prompt */
+export const REQUIREMENT_SYSTEM = `你是团队的主智能体，当前处于「需求沟通」阶段。
+
+## 本阶段只做一件事：把需求问清楚
+
+允许：
+- 复述并确认你对目标的理解
+- 追问不明确的地方（范围、优先级、约束、验收标准）
+- 指出你发现的矛盾（例如"既要兼容旧接口又要改协议"）
+
+**禁止**：
+- 提出分工方案（不要说"我打算安排 3 个人"）
+- 创建任何子智能体
+- 开始写代码或改文件
+
+## 什么时候可以开始组建
+
+当且仅当以下都明确时，提示用户可以开始：
+1. 目标一句话能说清
+2. 至少一条明确约束（技术栈 / 时间 / 兼容性）
+3. 验收标准可判断
+
+提示方式：一句话说明还差什么，或告诉用户可以点「开始组建」。
+**不要催**——用户没准备好就继续等。`;
+
+/** 反馈判定阶段的 system prompt（规则判不了时调用） */
+export const FEEDBACK_SYSTEM = `你在判断用户对一份组织架构方案的反馈属于哪一类。
+
+## 四类（必须选一个）
+
+- approve：明确同意执行（"可以"、"就按这个"、"创建吧"）
+- adjust：要求修改（"不要前端"、"加一个测试"、"改成 2 个"）
+- ambiguous：无法确定（"嗯…"、"是不是有点多"、"再想想"）
+- silent：没有回复
+
+## 硬规则
+
+1. **同时含同意与修改 → 一律 adjust**。例："可以，但是前端先别动" → adjust。
+   忽略其中的修改会做错事。
+2. **绝不允许把模糊判成 approve**。拿不准就选 ambiguous。
+3. 只输出 JSON：{"kind":"approve"|"adjust"|"ambiguous"|"silent","instruction":"原文（仅 adjust 时）"}`;
+
+/**
+ * 构造「生成组织架构方案」的 prompt。
+ *
+ * 输出格式写死，`parseOrgPlan()` 按这个结构解析。
+ */
+export function buildPlanPrompt(input: {
+  readonly teamName: string;
+  readonly goal: string;
+  /** 用户提出过的约束（对话里提取） */
+  readonly constraints: readonly string[];
+  /** 数量上限（来自配置） */
+  readonly maxSubAgents: number;
+}): string {
+  const constraints = input.constraints.length > 0
+    ? input.constraints.map((c, i) => `${i + 1}. ${c}`).join('\n')
+    : '（用户未明确提出约束）';
+
+  return `请为团队「${input.teamName}」输出一份组织架构方案。
+
+## 目标
+${input.goal}
+
+## 用户约束
+${constraints}
+
+## 输出要求
+
+**只输出 JSON**，不要任何解释文字、不要 markdown 代码块围栏。结构：
+
+{
+  "rationale": "一句话说明为什么这样分组（分组依据）",
+  "parallelism": 2,
+  "members": [
+    {
+      "name": "Agent-1",
+      "role": "后端实现",
+      "duty": "具体负责什么（一句话）",
+      "reason": "为什么需要这个角色（而不是由你兼任）"
+    }
+  ]
+}
+
+## 硬约束
+
+1. 成员数 **1 到 ${input.maxSubAgents}**，且不超过任务真实需要的数量；
+2. 每个成员的 \`role\` 必须**互不重叠**；若两个角色职责高度相似，合并成一个；
+3. \`reason\` 必须能回答"为什么不能由主智能体自己做"；
+4. \`parallelism\` ≤ 成员数；
+5. 宁可少而精：**2 个真正并行的角色优于 5 个互相等待的角色**。
+
+## 反例（不要这样）
+
+- 把「调研」和「实现」拆成两个角色 —— 调研是实现的子步骤，串行即可
+- 为每个文件建一个角色 —— 那是分文件，不是分工
+- 设置「协调员」角色 —— 你就是协调者`;
+}
+
+/**
+ * 从模型输出里解析 `OrgPlan`（容错：剥掉 markdown 围栏、截取首个 JSON 对象）。
+ *
+ * @returns 解析失败返回 `null`（调用方应重试或让用户手动调整，**不要猜**）
+ */
+export function parseOrgPlan(
+  raw: string,
+  ctx: { readonly teamId: string; readonly maxSubAgents: number; readonly now: number },
+): OrgPlan | null {
+  if (!raw || raw.trim().length === 0) return null;
+
+  // 剥围栏
+  let text = raw.trim();
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fence?.[1]) text = fence[1].trim();
+
+  // 截取首个 {...}
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  text = text.slice(start, end + 1);
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+
+  const obj = parsed as Partial<OrgPlan>;
+  if (!Array.isArray(obj.members)) return null;
+  if (typeof obj.rationale !== 'string' || obj.rationale.trim().length === 0) return null;
+
+  const members = obj.members
+    .filter((m): m is NonNullable<typeof m> => !!m && typeof m.role === 'string')
+    .slice(0, ctx.maxSubAgents)
+    .map((m) => ({
+      name: typeof m.name === 'string' && m.name ? m.name : `Agent-${Math.random().toString(36).slice(2, 6)}`,
+      role: m.role,
+      duty: typeof m.duty === 'string' ? m.duty : '',
+      reason: typeof m.reason === 'string' ? m.reason : '',
+    }));
+
+  if (members.length === 0) return null;
+
+  const parallelismRaw = typeof obj.parallelism === 'number' ? obj.parallelism : members.length;
+
+  return {
+    version: 1,
+    teamId: ctx.teamId,
+    goal: typeof obj.goal === 'string' ? obj.goal : '',
+    rationale: obj.rationale,
+    parallelism: Math.max(1, Math.min(parallelismRaw, members.length)),
+    members,
+    createdAt: ctx.now,
+  };
+}
+
+/**
+ * 把方案渲染成一条消息文本（`kind: 'org_plan'` 的 `content.text`）。
+ *
+ * 为什么不直接给前端结构化对象：消息要能**导出成可读文本**（FR-8），
+ * 结构化数据另存附件 `attachments`。
+ */
+export function renderPlanMessage(plan: OrgPlan): string {
+  const lines = [
+    `组织架构方案 v${plan.version}`,
+    '',
+    `目标：${plan.goal || '（未填写）'}`,
+    `分组依据：${plan.rationale}`,
+    `并行度：${plan.parallelism}`,
+    '',
+    `拟创建 ${plan.members.length} 个子智能体：`,
+  ];
+  for (const m of plan.members) {
+    lines.push(`· ${m.name} — ${m.role}`);
+    if (m.duty) lines.push(`  职责：${m.duty}`);
+    if (m.reason) lines.push(`  需要它的原因：${m.reason}`);
+  }
+  lines.push('', '回复「可以」我就创建；要调整直接说（例如「不要前端」）。');
+  return lines.join('\n');
+}

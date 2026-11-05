@@ -6,8 +6,8 @@
 ![Node](https://img.shields.io/badge/node-%3E%3D18-green)
 ![VSCode](https://img.shields.io/badge/VSCode-%3E%3D1.85-blueviolet)
 
-> 技术 leader 型 AI 编码助手 · 双模型智能路由 · 自主 Agent · VSCode 扩展
-> AI coding agent for tech leads · Dual-model routing · Autonomous agent · VSCode extension
+> 技术 leader 型 AI 编码助手 · 双模型智能路由 · 多智能体协作 · 自主 Agent · VSCode 扩展
+> AI coding agent for tech leads · Dual-model routing · Multi-agent collaboration · Autonomous agent · VSCode extension
 
 [English](#english) · [中文](#中文)
 
@@ -21,6 +21,8 @@ DevSeeker 是一款**自主 AI 编码 Agent**，不满足于"自动补全"——
 
 支持 DeepSeek / OpenAI / Anthropic / Qwen / Ollama 等多种模型，主推 **DeepSeek V4（编码）+ Qwen-VL-Max（视觉）** 双模型智能路由。
 
+**v2.0 新增多智能体协作系统**：一键组建 AI 团队，Leader 统筹规划、Worker 并行执行，支持群聊讨论、@ 提及、裁决升级、协作记录导出，让复杂项目的拆解与执行全程可控可追溯。
+
 <div align="center">
   <img src="logo.png" alt="DevSeeker" width="120">
 </div>
@@ -28,6 +30,21 @@ DevSeeker 是一款**自主 AI 编码 Agent**，不满足于"自动补全"——
 ---
 
 ### 功能特色
+
+#### 多智能体协作（v2.0 新增）
+
+从「单 Agent 独战」升级为「团队协作」：
+
+| 能力 | 说明 |
+|------|------|
+| **三种协作模式** | 问答模式（只读研究）、专家模式（并行咨询）、团队模式（Leader + Worker 分工执行） |
+| **对话式组建** | 输入「开始组建」即可启动团队创建流程，四阶段（需求→方案→审批→批量创建） |
+| **群聊讨论** | 多智能体群组讨论，成员条实时显示，历史消息完整保留 |
+| **@ 提及与回复义务** | @某人即创建回复义务，60 秒未回应自动上报，兜底机制确保无静默忽略 |
+| **裁决路由** | 子智能体请示自动分类：实现细节由 Leader 自决，破坏性操作/范围变更/外部信息必须升级到人 |
+| **组织架构视图** | 侧栏双 Tab（历史/组织架构），团队树可折叠，点成员筛选相关线程 |
+| **协作记录导出** | 一键导出 JSONL，人话字段命名（from/to/text），支持影响判定追溯 |
+| **进度面板** | 主窗口实时显示团队工作进度，可折叠 |
 
 #### 自主 Agent 循环
 
@@ -258,6 +275,7 @@ DevSeeker is an **autonomous AI coding agent** for VSCode. It understands your e
 
 ### Features
 
+- **Multi-Agent Collaboration (v2.0 NEW)**: Build AI teams on demand — Leader plans, Workers execute in parallel. Group chat, @mentions with reply obligations, decision routing, org tree view, and JSONL export.
 - **Autonomous Agent Loop**: Think → Plan → Act → Observe → Repeat
 - **Dual-Model Routing**: DeepSeek for coding + Qwen-VL for vision, auto-routed
 - **Semantic Code Index**: Offline embedding (local-bert) + BM25 fallback
