@@ -4,6 +4,7 @@ import { OrgTree } from './org/OrgTree.js';
 import { ThreadList } from './org/ThreadList.js';
 import { ThreadView } from './org/ThreadView.js';
 import { Timeline, type TimelineItem } from './org/Timeline.js';
+import { isOrgTabAvailable } from '../mode-options';
 
 export interface SessionDrawerProps {
   sessions: SessionSummary[];
@@ -33,12 +34,15 @@ export interface SessionDrawerProps {
   /** 开始组建（requirement → planning） */
   onStartPlanning?: (teamId: string) => void;
   /**
-   * 当前协作模式（FR-6.1.2）。
+   * 当前工作模式（FR-6.1.2）。
    *
-   * `qa` 时不渲染「组织架构」Tab——智能问答不碰工作区，
+   * `ask`（智能问答）时不渲染「组织架构」Tab——只读问答不碰工作区，
    * 展示组织结构会让人误以为它在管团队。
+   *
+   * v2.1 起判断依据从「协作模式 == qa」改为「工作模式 == ask」：
+   * 协作维度不再包含 qa，只读语义统一由工作模式承载。
    */
-  collabMode?: 'qa' | 'expert' | 'team';
+  workMode?: string;
   /** 未读数映射（FR-8.3） */
   threadUnread?: Readonly<Record<string, number>>;
   /** 导出协作记录（FR-9.3） */
@@ -55,7 +59,7 @@ export function SessionDrawer({
   timelineItems,
   onCreateTeam,
   onStartPlanning,
-  collabMode,
+  workMode,
   threadUnread,
   onExportCollab,
   currentSessionId,
@@ -74,8 +78,8 @@ export function SessionDrawer({
   const [tab, setTab] = useState<'org' | 'history'>('org');
   /** 点 agent 节点筛选线程（AC-6.2.3） */
   const [filterAgent, setFilterAgent] = useState<string | null>(null);
-  /** qa 模式无组织架构视图（FR-6.1.2） */
-  const orgTabAvailable = collabMode !== 'qa';
+  /** 智能问答无组织架构视图（FR-6.1.2） */
+  const orgTabAvailable = isOrgTabAvailable(workMode ?? 'agent');
   const effectiveTab: 'org' | 'history' = orgTabAvailable ? tab : 'history';
 
   // Step 13: 从 sessions 提取所有标签

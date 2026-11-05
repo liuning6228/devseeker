@@ -5,6 +5,41 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-11-05
+
+修复 v2.0.0 的一个交互回归：**开启协作后，底部的「工作模式」选择器被协作三模式替换**，导致「规划师」「调试专家」不可达。
+
+根因在 `webview-ui/src/components/Composer.tsx` 的 `displayOptions` 三元表达式：
+
+```ts
+const displayOptions = collabEnabled ? COLLAB_MODE_OPTIONS : modeList...
+```
+
+三个连带问题：
+
+1. **能力丢失**：团队组建的四阶段流程（创建→沟通→方案→批准）本身就是规划行为，但开协作后「规划师」选不到；
+2. **同名不同义**：协作的 `qa` 与工作模式的 `ask` 在 UI 上都叫「智能问答」，背后是两套权限实现（`collab/mode.ts` 能力矩阵 vs `modes/index.ts` 的 safetyLevel 过滤）；
+3. **默认值跳变**：`collabMode` 默认 `expert`，一开协作就从「智能体」变成「专家模式」，用户没点过任何东西。
+
+### Changed
+
+- **工作模式 × 协作规模正交**（新增 `webview-ui/src/mode-options.ts`）：
+  - 「工作模式」选择器**始终是四模式**：智能体 / 规划师 / 调试专家 / 智能问答
+  - 「协作规模」作为独立下拉：单人 / 专家并行 / 团队，**仅在智能体模式下可见**
+  - 规划师 / 调试专家 有固定的只读、排障流程，不叠加组队；智能问答本身不派活
+- `collabMode` 默认值由 `expert` 改为 `off`，消除开协作即切模式的静默变化
+- 侧栏「组织架构」Tab 的显隐依据由「协作模式 == qa」改为「工作模式 == ask」（`SessionDrawer` 的 prop 随之由 `collabMode` 改为 `workMode`）
+- 工作模式切换恢复确认弹窗（v2.0 在协作开启时跳过了确认，但工作模式会改变工具白名单，应当确认）
+
+### 测试
+
+- 新增 `webview-ui/src/mode-options.test.ts`（18 用例）
+- 全量回归：**270 个测试文件、3814 个测试用例通过**
+
+### 已知限制
+
+- 宿主侧 `src/core/collab/mode.ts` 仍保留 `qa` 档位（`CollabMode` 类型未收窄）。它由宿主内部使用，与 UI 已无耦合；收窄需同步 `team.ts` / `prompts.ts` / `qa-mode.ts`，留待后续批次。
+
 ## [2.0.0] - 2026-11-05
 
 **重大更新**：新增多智能体协作系统，从「单 Agent 独战」升级为「团队协作」。
