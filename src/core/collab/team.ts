@@ -207,6 +207,29 @@ export function revisePlan(team: TeamSnapshot, next: Omit<OrgPlan, 'version' | '
 }
 
 /**
+ * 方案指纹（v2.3.2）——判断“这一轮 Leader 输出的方案是否与已存的相同”。
+ *
+ * 为什么需要：方案出炉时要立即入库并推卡片（否则用户看不到可批准的卡片），
+ * 而每轮任务结束都会尝试采集，`team.plan` 已存在时不能无脑再 revise，
+ * 否则一次普通问答就会让版本从 v1 涨到 v5。
+ *
+ * 指纹只含**会影响分工的字段**（成员名 + 角色），不含 rationale/createdAt：
+ * 改文案不该被当成“新方案”。
+ */
+export function planSignature(plan: Pick<OrgPlan, 'members'> | undefined): string {
+  if (!plan) return '';
+  return plan.members.map((m) => `${m.name}\u0000${m.role}`).join('\u0001');
+}
+
+/** 两个方案的分工是否一致（用于避免重复推卡片 / 重复升版） */
+export function isSamePlan(
+  a: Pick<OrgPlan, 'members'> | undefined,
+  b: Pick<OrgPlan, 'members'> | undefined,
+): boolean {
+  return planSignature(a) === planSignature(b);
+}
+
+/**
  * 应用「批准」：`planning → executing`，并把方案成员登记为待创建。
  *
  * 注意：本函数**只推进状态**，真正创建子智能体由调用方执行

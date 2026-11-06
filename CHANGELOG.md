@@ -5,6 +5,53 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.2] - 2026-11-06
+
+修「团队创建依然没有完成」的真正卡点：**方案出炉后不推卡片，用户没有可点的批准按钮**。
+
+### 现象与证据
+
+现场库（`DraftPort/.devseeker/data/devseeker.sqlite`）：
+
+```
+teams:  team-mw4y4nz6-bjno  session=s-mw502og5-…  phase=planning  plan_json=null  member_ids=[]
+日志:   21:18:20 adopted orphan collab data into session {teams:1, threads:1}   ← 2.3.1 的认领已生效
+        21:25:01 checkpoint label="可以开始组建了…"                          ← 方案已输出
+```
+
+也就是说：团队建了、会话归属对了、Leader 也输出了合格的方案 JSON
+（用现场文本跑 `parseOrgPlan` → 4 个成员全部解析成功），
+**但 `plan_json` 仍为 null，也没有 `team_plan_ready` 卡片**。
+
+### 根因
+
+方案解析与卡片推送都写在 `handleTeamFeedback` 的 `create` 分支里——
+只有用户**先打字批准**才会执行。而用户看到的是纯文本 JSON，界面上既无卡片也无按钮，
+自然无从批准；卡在这里就以为“团队没创建成功”。顺序是反的：
+先出卡片 → 用户点击批准 → 才建人。
+
+### Fixed
+
+- 新增 `panel.capturePlanFromAssistant()`：任务收尾（`runWithProvider` 的 finally，
+  在 session 落库之后）与 `handleLoadSession` 各采集一次，解析成功就
+  **入库 + 推 `team_plan_ready` 卡片 + 记 `plan_change` 事件**。
+- 幂等靠 `team.ts` 新增的 `planSignature()` / `isSamePlan()`：指纹只含
+  「成员名 + 角色」，分工没变就不重推卡片、不重复升版（否则一次普通问答会把 v1 推到 v5）。
+- 解析失败不再静默：推一条 `hold` 提示告诉用户“重新出方案或说要改哪里”。
+- `handleTeamFeedback` 改为复用已入库方案：分工相同则不再 `revisePlan`，
+  避免“批准”让版本凭空 +1。
+
+### 现场验证
+
+- 真实会话最后一条含方案的 assistant 文本（1558 字）→ `parseOrgPlan` 解析出
+  4 个成员（门禁与迁移治理 / 工具装配链 / 环境与真机夹具 / 证据包与台账认定）、`parallelism=3`。
+- 加载该会话即会补采集 → 卡片出现 → 可点击批准。
+
+### 测试
+
+- `team.test.ts` +5（指纹相同/角色变化/新增成员/顺序变化/undefined）
+- 全量回归见输出
+
 ## [2.3.1] - 2026-11-06
 
 修一个**团队建了却在发第一条消息后消失**的真实故障（用户现场日志 + 数据库已验证）。

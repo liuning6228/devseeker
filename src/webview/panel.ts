@@ -74,6 +74,7 @@ import {
   markClarified,
   MAX_DELEGATION_DEPTH,
   pickPendingMemberIndex,
+  isSamePlan,
   revisePlan,
   type TeamSnapshot,
 } from '../core/collab/team.js';
@@ -3240,6 +3241,78 @@ export class DualMindChatPanel {
   }
 
   /**
+   * v2.3.2 · 方案出炉即入库 + 推卡片。
+   *
+   * ## 为什么必须在这里做
+   *
+   * 旧实现只在「用户表示批准」时才解析方案，卡片（`team_plan_ready`）
+   * 也只在批准那一刻才推。于是 Leader 输出了方案 JSON，界面上却没有卡片、
+   * 没有可点的批准按钮——用户只能自己打字说“可以”，绝大多数人直接以为
+   * **团队没创建成功**。
+   *
+   * ## 幂等
+   *
+   * 每轮任务结束都会调一次；用 `isSamePlan` 比对已存方案，分工没变就不重复推、
+   * 不重复升版（否则一次普通问答会把 v1 推成 v5）。
+   */
+  private capturePlanFromAssistant(sessionId: string): void {
+    const store = this.teamStore;
+    if (!store) return;
+    try {
+      const team = store.list(sessionId).find((t) => t.phase === 'planning');
+      if (!team) return;
+      const raw = this.lastAssistantText(sessionId);
+      if (!raw) return;
+      const plan = parseOrgPlan(raw, {
+        teamId: team.teamId,
+        maxSubAgents: readCollabConfig().maxSubAgents,
+        now: Date.now(),
+      });
+      if (!plan) {
+        // 解析不到不要静默：告诉用户下一步怎么办，否则又变成“点了没反应”
+        this.post({
+          type: 'team_feedback_result',
+          payload: {
+            teamId: team.teamId,
+            action: 'hold',
+            reason: '方案没能解析成结构化 JSON。请回复“重新出方案”，或手动告诉主智能体要调整哪里',
+          },
+        });
+        return;
+      }
+
+      if (isSamePlan(team.plan, plan)) return; // 分工未变：不重推、不升版
+
+      const withPlan = revisePlan(team, {
+        goal: plan.goal,
+        rationale: plan.rationale,
+        parallelism: plan.parallelism,
+        members: plan.members,
+      });
+      store.save(withPlan, Date.now());
+
+      this.post({
+        type: 'team_plan_ready',
+        teamId: team.teamId,
+        plan: withPlan.plan!,
+        text: renderPlanMessage(withPlan.plan!),
+      });
+      this.pushTeams(sessionId);
+      this.recordWorkEvent(sessionId, 'plan_change', {
+        teamId: team.teamId,
+        version: withPlan.plan!.version,
+        members: withPlan.plan!.members.length,
+      });
+      log.info(
+        { teamId: team.teamId, version: withPlan.plan!.version },
+        'org plan captured from assistant output',
+      );
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'capturePlanFromAssistant failed');
+    }
+  }
+
+  /**
    * 处理用户对方案的反馈。
    *
    * 只做**分类与状态推进**；「调整后重出方案」需要模型参与，
@@ -3285,13 +3358,17 @@ export class DualMindChatPanel {
         return;
       }
 
-      // 存方案（版本 +1）并推进到 executing
-      const withPlan = revisePlan(team, {
-        goal: plan.goal,
-        rationale: plan.rationale,
-        parallelism: plan.parallelism,
-        members: plan.members,
-      });
+      // 存方案（版本 +1）并推进到 executing。
+      // v2.3.2 · 方案出炉时已入库（capturePlanFromAssistant）；分工没变就不再升版，
+      // 否则“批准”会让版本凭空从 v1 涨到 v2。
+      const withPlan = team.plan && isSamePlan(team.plan, plan)
+        ? team
+        : revisePlan(team, {
+          goal: plan.goal,
+          rationale: plan.rationale,
+          parallelism: plan.parallelism,
+          members: plan.members,
+        });
 
       // 立刻登记方案成员为 `pending`：org 树能立即显示「计划中」的人，
       // 不必等子智能体真正创建完（创建是下一轮任务，可能失败）。
@@ -4212,6 +4289,8 @@ export class DualMindChatPanel {
     this.currentSession = s;
     // v2.3.1 · 加载会话时认领历史遗留的 'default' 协作数据（时间守卫不会抢更早的会话）
     this.adoptOrphanCollabData(s.id, s.createdAt);
+    // v2.3.2 · 会话里可能已经有“方案已输出但没入卡片”的卡死状态 → 补采集一次
+    this.capturePlanFromAssistant(s.id);
     this.costTracker.resetSession();
     this.skillDedup.clear(); // W9.11 · 切换会话清除 ALREADY LOADED 记录
     // v2.1.6 · 换会话 = 新的对话上下文，防震荡与频率计数全部清零
@@ -5566,6 +5645,8 @@ export class DualMindChatPanel {
         this.gcCollabMailbox();
         // v2.1.7 · 进度兜底（Leader 未上报时告知用户本轮结束）
         this.finalizeTeamProgress();
+        // v2.3.2 · 方案出炉即入库并推卡片（否则用户看不到可批准的卡片）
+        this.capturePlanFromAssistant(this.currentSession?.id ?? 'default');
         // Checkpoint：任务结束后落盘（即使失败也记，便于回滚半成品）
         if (coordinator && this.currentSession) {
           const snapshot = loop.getHistorySnapshot().filter((m) => m.role !== 'system');

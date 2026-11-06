@@ -13,9 +13,11 @@ import {
   canTransition,
   guardCreateSubAgent,
   isExecutablePlan,
+  isSamePlan,
   markClarified,
   MAX_DELEGATION_DEPTH,
   pickPendingMemberIndex,
+  planSignature,
   revisePlan,
   type OrgPlan,
   type TeamSnapshot,
@@ -228,5 +230,37 @@ describe('pickPendingMemberIndex（v2.1 agentId 回写匹配）', () => {
 
   it('空列表 → -1', () => {
     expect(pickPendingMemberIndex([], 'x')).toBe(-1);
+  });
+});
+
+describe('planSignature / isSamePlan（v2.3.2 方案采集幂等）', () => {
+  const m = (name: string, role: string) => ({ name, role, duty: 'd', reason: 'r' });
+
+  it('分工相同 → 指纹相同（不因 rationale/版本变化而误判为新方案）', () => {
+    const a = { members: [m('Agent-1', '后端'), m('Agent-2', '测试')] };
+    const b = { members: [m('Agent-1', '后端'), m('Agent-2', '测试')] };
+    expect(isSamePlan(a, b)).toBe(true);
+  });
+
+  it('角色变化 → 视为新方案', () => {
+    expect(isSamePlan({ members: [m('Agent-1', '后端')] }, { members: [m('Agent-1', '前端')] }))
+      .toBe(false);
+  });
+
+  it('新增成员 → 视为新方案', () => {
+    expect(isSamePlan({ members: [m('A', 'x')] }, { members: [m('A', 'x'), m('B', 'y')] }))
+      .toBe(false);
+  });
+
+  it('顺序不同 → 视为新方案（顺序即分工语义）', () => {
+    const a = { members: [m('A', 'x'), m('B', 'y')] };
+    const b = { members: [m('B', 'y'), m('A', 'x')] };
+    expect(isSamePlan(a, b)).toBe(false);
+  });
+
+  it('undefined 视为“没有方案”，与任何非空方案都不同', () => {
+    expect(planSignature(undefined)).toBe('');
+    expect(isSamePlan(undefined, { members: [m('A', 'x')] })).toBe(false);
+    expect(isSamePlan(undefined, undefined)).toBe(true);
   });
 });
