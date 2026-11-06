@@ -23,6 +23,10 @@ export interface ThreadViewProps {
   readonly kind?: 'user-agent' | 'agent-agent' | 'group';
   /** 参与者名（群聊时渲染成成员条） */
   readonly participants?: readonly string[];
+  /** v2.2.1 · 更早的历史是否还有（FR-8.2 R4 按需加载） */
+  readonly hasMoreBefore?: boolean;
+  /** v2.2.1 · 点击「加载更早」 */
+  readonly onLoadMore?: () => void;
 }
 
 function hhmm(ts: number): string {
@@ -64,7 +68,7 @@ function TextFragment({ text }: { text: string }): JSX.Element {
 }
 
 export function ThreadView({
-  title, messages, onClose, kind, participants,
+  title, messages, onClose, kind, participants, hasMoreBefore, onLoadMore,
 }: ThreadViewProps): JSX.Element {
   return (
     <div
@@ -88,6 +92,29 @@ export function ThreadView({
           </button>
         )}
       </div>
+
+      {/* v2.2.1 · 更早的历史按需加载（FR-8.2 R4）；不自动拉，避免打断阅读位置 */}
+      {hasMoreBefore && onLoadMore && (
+        <div style={{ padding: '4px 10px' }}>
+          <button
+            type="button"
+            onClick={onLoadMore}
+            style={{
+              width: '100%',
+              fontSize: 10,
+              padding: '2px 0',
+              cursor: 'pointer',
+              background: 'transparent',
+              border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
+              borderRadius: 3,
+              color: 'inherit',
+              opacity: 0.75,
+            }}
+          >
+            加载更早的消息
+          </button>
+        </div>
+      )}
 
       {/* AC-3.1.2：群聊才显示成员条（两个人不需要） */}
       {kind === 'group' && participants && participants.length > 0 && (

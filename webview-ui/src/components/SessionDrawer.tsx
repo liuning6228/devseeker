@@ -24,6 +24,10 @@ export interface SessionDrawerProps {
   activeThreadKey?: string;
   /** 当前窗口的消息（由宿主回推） */
   threadMessages?: readonly ThreadMessagePayload[];
+  /** v2.2.1 · 当前窗口是否还有更早的历史（FR-8.2 R4） */
+  threadHasMoreBefore?: boolean;
+  /** v2.2.1 · 加载更早的消息 */
+  onLoadMoreThreadMessages?: () => void;
   /** 点选窗口（空字符串 = 关闭详情） */
   onSelectThread?: (threadKey: string) => void;
   /** 双泳道时间线条目（工作事件 × 窗口消息，已按时间合并） */
@@ -32,6 +36,8 @@ export interface SessionDrawerProps {
   onCreateTeam?: (name: string) => void;
   /** 开始组建（requirement → planning） */
   onStartPlanning?: (teamId: string) => void;
+  /** v2.2.0 · 删除团队（FR-13 多团队） */
+  onDeleteTeam?: (teamId: string) => void;
   /**
    * 当前协作模式（FR-6.1.2）。
    *
@@ -41,6 +47,13 @@ export interface SessionDrawerProps {
   collabMode?: 'qa' | 'expert' | 'team';
   /** 未读数映射（FR-8.3） */
   threadUnread?: Readonly<Record<string, number>>;
+  /**
+   * v2.1.9 · Leader 邮箱待处理消息数（FR-8.3：侧栏可见、不弹窗）。
+   *
+   * 场景：Leader 空闲时子代理的请示会堆在信箱里，要等下一次任务第 1 轮才被消费。
+   * 不做 Toast / 声音 / 闪烁（FR-8.3 R5），只给一个可点击的数字。
+   */
+  leaderPending?: number;
   /** 导出协作记录（FR-9.3） */
   onExportCollab?: () => void;
 }
@@ -51,11 +64,15 @@ export function SessionDrawer({
   threads,
   activeThreadKey,
   threadMessages,
+  threadHasMoreBefore,
+  onLoadMoreThreadMessages,
   onSelectThread,
   timelineItems,
   onCreateTeam,
   onStartPlanning,
+  onDeleteTeam,
   collabMode,
+  leaderPending,
   threadUnread,
   onExportCollab,
   currentSessionId,
@@ -169,10 +186,27 @@ export function SessionDrawer({
           teams={teams ?? []}
           onCreate={onCreateTeam}
           onStartPlanning={onStartPlanning}
+          onDeleteTeam={onDeleteTeam}
           onExport={onExportCollab}
           onSelectAgent={setFilterAgent}
           selectedAgent={filterAgent ?? undefined}
         />
+      )}
+      {orgTabAvailable && effectiveTab === 'org' && (leaderPending ?? 0) > 0 && (
+        <div
+          className="drawer-org-inbox"
+          title="子智能体发来的请示还在 Leader 邮箱里，等待下一个轮边界处理"
+          style={{
+            margin: '6px 8px',
+            padding: '4px 8px',
+            fontSize: 11,
+            borderRadius: 4,
+            border: '1px solid var(--vscode-charts-orange, #d18616)',
+            color: 'var(--vscode-charts-orange, #d18616)',
+          }}
+        >
+          主智能体待处理 {(leaderPending ?? 0) > 99 ? '99+' : leaderPending}
+        </div>
       )}
       {orgTabAvailable && effectiveTab === 'org' && (
         <ThreadList
@@ -189,6 +223,8 @@ export function SessionDrawer({
           kind={(threads ?? []).find((t) => t.threadKey === activeThreadKey)?.kind}
           participants={(threads ?? []).find((t) => t.threadKey === activeThreadKey)?.participantNames}
           messages={threadMessages ?? []}
+          hasMoreBefore={threadHasMoreBefore}
+          onLoadMore={onLoadMoreThreadMessages}
           onClose={() => onSelectThread?.('')}
         />
       )}

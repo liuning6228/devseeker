@@ -24,10 +24,17 @@ import type {
   TeamSnapshotPayload,
   ThreadSummaryPayload,
   ThreadMessagePayload,
+  ThreadMessagesPayload,
   ProgressSnapshotPayload,
+  CollabInboxPayload,
   WorkEventPayload,
 } from './protocol';
 import { MessageList } from './components/MessageList';
+import {
+  findSeqGaps,
+  mergeBySeq,
+  THREAD_MESSAGE_PAGE,
+} from '../../src/core/collab/thread-gap';
 import { ProgressPanel } from './components/chat/ProgressPanel.js';
 import { Composer } from './components/Composer';
 import { StatusBar, ContextBadge } from './components/StatusBar';
@@ -376,6 +383,16 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   /** 当前打开的窗口与它的消息 */
   const [activeThreadKey, setActiveThreadKey] = useState<string | undefined>(undefined);
   const [threadMessages, setThreadMessages] = useState<readonly ThreadMessagePayload[]>([]);
+  /**
+   * v2.2.1 · 线程消息的内存镜像 + 分页/空洞状态（FR-8.2）。
+   *
+   * 为什么用 ref 而不是 state：空洞补拉需要拿“当前已有哪些 seq”去算，
+   * 在 setState 回调里发网络请求会把副作用带进渲染路径。
+   */
+  const threadMessagesRef = useRef<ThreadMessagePayload[]>([]);
+  const [threadHasMoreBefore, setThreadHasMoreBefore] = useState(false);
+  /** 已请求过但还没回来的空洞，避免重复拉 */
+  const pendingGapRef = useRef<Set<string>>(new Set());
   /** 团队进度（FR-7）：只在关键节点推送 */
   const [progress, setProgress] = useState<ProgressSnapshotPayload | null>(null);
   /** 工作事件（时间线「工作」泳道） */
@@ -395,6 +412,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [currentTeamId, setCurrentTeamId] = useState<string | undefined>(undefined);
   /** 未读数（FR-8.3）：前端对比 messageCount 增量维护 */
   const [unreadByThread, setUnreadByThread] = useState<Record<string, number>>({});
+  /** v2.1.9 · Leader 待处理消息数（侧栏徽标，FR-8.3「侧栏可见、不弹窗」） */
+  const [leaderPending, setLeaderPending] = useState(0);
   /** 上一次的 messageCount 快照（用于算增量） */
   const prevThreadCounts = useRef<Record<string, number>>({});
   /** 当前打开的线程（供消息回调读最新值，避免闭包陈旧） */
@@ -406,6 +425,22 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
     // 映射到宿主内部 mode：qa → ask（工具白名单在权限层收窄）；expert/team → agent
     const internal: 'agent' | 'ask' = m === 'qa' ? 'ask' : 'agent';
     postToHost({ type: 'set_mode', mode: internal });
+    // v2.1.2 · 把协作模式真正下发给宿主（设计 §8.2）。
+    // 之前只发 set_mode，宿主拿不到 CollabMode，`readCollabConfig().mode` 永远停在 qa，
+    // 导致 send_message / group_* / create_agent 全部被权限矩阵拦住。
+    postToHost({ type: 'collab_mode_switch', mode: m });
+  }, []);
+
+  /**
+   * v2.1.3 · 挂载即同步一次协作模式。
+   *
+   * 宿主侧 `runtimeCollabMode` 初始为 null，而配置默认值是 `'qa'`；
+   * 不同步的话 UI 显示「专家」而宿主按「只读问答」拦掉所有 Agent 派发。
+   */
+  useEffect(() => {
+    postToHost({ type: 'collab_mode_switch', mode: collabMode });
+    // 仅挂载同步一次；后续切换由 handleSelectCollabMode 下发
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -436,10 +471,47 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
         }
       }
       if (msg?.type === 'thread_messages') {
-        setThreadMessages((msg.messages ?? []) as readonly ThreadMessagePayload[]);
+        const payload = msg.payload as ThreadMessagesPayload;
+        if (!payload || payload.threadKey !== activeThreadKeyRef.current) return;
+
+        // replace = 首屏/重载（已按 seq 升序）；append = 空洞补拉或加载更早
+        const merged = payload.mode === 'append'
+          ? mergeBySeq(threadMessagesRef.current, payload.messages)
+          : [...payload.messages].sort((a, b) => a.seq - b.seq);
+
+        threadMessagesRef.current = merged;
+        setThreadMessages(merged);
+        setThreadHasMoreBefore(payload.hasMoreBefore);
+
+        // FR-8.2 R3 · 空洞自动补拉：只补「中间/尾部」缺口；
+        // 前导缺口属“更早的历史”，交给用户点「加载更早」，不自动拉。
+        if (merged.length > 0) {
+          const gaps = findSeqGaps(merged.map((m) => m.seq), {
+            expectedStart: merged[0]!.seq,
+            expectedEnd: payload.totalCount,
+          });
+          const gap = gaps[0];
+          if (gap) {
+            const key = `${payload.threadKey}:${gap.from}-${gap.to}`;
+            if (!pendingGapRef.current.has(key)) {
+              pendingGapRef.current.add(key);
+              postToHost({
+                type: 'get_thread_messages',
+                threadKey: payload.threadKey,
+                afterSeq: gap.from - 1,
+                limit: Math.min(THREAD_MESSAGE_PAGE, gap.to - gap.from + 1),
+              });
+            }
+          }
+        }
       }
       if (msg?.type === 'progress_snapshot') {
         setProgress(msg.payload as ProgressSnapshotPayload);
+      }
+      // v2.1.9 · 协作收件箱：Leader 待处理数（计数由宿主算好，前端只展示）
+      if (msg?.type === 'collab_inbox') {
+        const payload = msg.payload as CollabInboxPayload;
+        setLeaderPending(payload.leaderPending ?? 0);
       }
       if (msg?.type === 'collab_config') {
         setCollabConfig(msg.payload as CollabConfigSnapshot);
@@ -1271,13 +1343,38 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             teams={teams}
             threads={threads}
             collabMode={collabMode}
+            leaderPending={leaderPending}
+            onDeleteTeam={(teamId) => {
+              // v2.2.0 · 删团队：需要 sessionId（宿主按会话校验归属）
+              const sessionId = state.currentSessionId;
+              if (!sessionId) return;
+              postToHost({ type: 'delete_team', sessionId, teamId });
+            }}
             threadUnread={unreadByThread}
             activeThreadKey={activeThreadKey}
             threadMessages={threadMessages}
+            threadHasMoreBefore={threadHasMoreBefore}
+            onLoadMoreThreadMessages={() => {
+              // v2.2.1 · 向更早方向分页（FR-8.2 R4）
+              const key = activeThreadKeyRef.current;
+              const first = threadMessagesRef.current[0];
+              if (!key || !first) return;
+              postToHost({
+                type: 'get_thread_messages',
+                threadKey: key,
+                beforeSeq: first.seq,
+                limit: THREAD_MESSAGE_PAGE,
+              });
+            }}
             onSelectThread={(key) => {
               if (!key) {
                 setActiveThreadKey(undefined);
+                // v2.2.1 · ref 也要清：否则关闭后迟到的 thread_messages 仍被认为属于当前窗口
+                activeThreadKeyRef.current = undefined;
                 setThreadMessages([]);
+                threadMessagesRef.current = [];
+                setThreadHasMoreBefore(false);
+                pendingGapRef.current.clear();
                 return;
               }
               // 先清空，避免切换瞬间显示上一个窗口的残留消息
@@ -1286,6 +1383,9 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
               // 打开即已读（FR-8.3.4）
               setUnreadByThread((cur) => ({ ...cur, [key]: 0 }));
               setThreadMessages([]);
+              threadMessagesRef.current = [];
+              setThreadHasMoreBefore(false);
+              pendingGapRef.current.clear();
               postToHost({ type: 'get_thread_messages', threadKey: key });
             }}
             timelineItems={[

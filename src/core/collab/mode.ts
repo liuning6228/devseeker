@@ -52,7 +52,10 @@ export const MODE_CAPABILITIES: Readonly<Record<CollabMode, ModeCapability>> = {
     runsWorkLoop: true,
     toolProfile: 'full',
     talksToUser: true,
-    canSpawn: false,         // FR-1.2：专家是合体，不建子智能体
+    // FR-11.1 R4：专家模式允许 create_agent / Agent（受深度约束）。
+    // 之前写 false，与设计 §7.2 的 MODE_ALLOW.expert 直接矛盾，
+    // 导致专家模式下 Leader 无法派生任何子代理。
+    canSpawn: true,
     canDirectMessage: true,
     canGroup: true,
   },
@@ -92,6 +95,12 @@ export function can(
   role: AgentRole,
   capability: BooleanCapability,
 ): boolean {
+  // 派生类能力：worker 在任何模式下都不放行。
+  // 这是深度守卫之外的第二道闸（设计 §7.2「团队模式只有 Leader 可派生」的推广）：
+  // expert 放开了 canSpawn 之后，若只靠 depth 守卫，一旦调用方把 depth 传错
+  // 就会出现无限递归派生。
+  if (capability === 'canSpawn' && role === 'worker') return false;
+
   if (
     mode === 'team'
     && (capability === 'talksToUser' || capability === 'canSpawn' || capability === 'canGroup')

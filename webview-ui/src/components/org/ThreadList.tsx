@@ -108,6 +108,15 @@ export function ThreadList({
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {t.title}
                 </span>
+                {/* v2.2.1 · 超过一页的历史：标“按需加载”（FR-8.1 R2），不推全量 */}
+                {t.hasMore && (
+                  <span
+                    title={`共 ${t.messageCount} 条，打开后按需加载更早的历史`}
+                    style={{ fontSize: 9, opacity: 0.45, flexShrink: 0 }}
+                  >
+                    …
+                  </span>
+                )}
                 <span style={{ marginLeft: 'auto', fontSize: 9, opacity: 0.45, flexShrink: 0 }}>
                   {relativeTime(t.lastTs)}
                 </span>

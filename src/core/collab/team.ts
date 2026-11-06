@@ -221,3 +221,33 @@ export function approvePlan(team: TeamSnapshot): TeamSnapshot {
 export function markClarified(team: TeamSnapshot): TeamSnapshot {
   return { ...team, clarifiedOnce: true };
 }
+
+/**
+ * v2.1 · 从 `pending` 成员里挑出该被真实 agentId 认领的那个。
+ *
+ * 为什么需要：团队成员在方案批准时就以占位 id（`member-<teamId>-N`）写进快照，
+ * 真正的 agentId 只在子代理**开跑**时才诞生。两者必须对上号，否则
+ * - 组织架构树永远停在「计划中」；
+ * - `@name` 映射到占位 id，义务与投递全部投不出去。
+ *
+ * 匹配策略（从精确到宽松）：
+ * 1. `description` 含成员 `role`（Leader 通常把职责写进 description）
+ * 2. `description` 含成员 `name`
+ * 3. 兜底：认领第一个 `pending`
+ *
+ * **宁可认错也不能不认**：认错会导致 @ 投错人，不认则完全投不出去。
+ *
+ * @returns 成员下标；没有 pending 成员时返回 -1
+ */
+export function pickPendingMemberIndex(
+  members: readonly TeamMemberRecord[],
+  description: string,
+): number {
+  const desc = description ?? '';
+  let idx = members.findIndex((m) => m.state === 'pending' && m.role.length > 0 && desc.includes(m.role));
+  if (idx < 0) {
+    idx = members.findIndex((m) => m.state === 'pending' && m.name.length > 0 && desc.includes(m.name));
+  }
+  if (idx < 0) idx = members.findIndex((m) => m.state === 'pending');
+  return idx;
+}

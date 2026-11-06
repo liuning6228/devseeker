@@ -238,3 +238,212 @@ describe('ThreadStore（P1 存储层）', () => {
     });
   });
 });
+
+describe('ThreadStore.deleteSession / deleteAll（v2.1 级联清理）', () => {
+  let db: SqliteDatabaseLike;
+  let store: ThreadStore;
+  let tmpDir: string;
+
+  const count = (table: string, where = '1=1', ...args: unknown[]): number => {
+    const row = db
+      .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`)
+      .get(...args) as { n: number };
+    return row.n;
+  };
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'ds-collab-del-'));
+    db = await makeDb(tmpDir);
+    applyMigrations(db);
+    store = new ThreadStore(db);
+  });
+
+  afterEach(() => {
+    try {
+      db?.close();
+    } catch {
+      /* 忽略关闭错误 */
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  /** 建一个会话的完整协作数据（线程 + 消息 + 投递 + 义务 + 工作事件） */
+  function seed(sessionId: string, threadKey: string): void {
+    store.ensureThread({
+      threadKey, sessionId, kind: 'group', mode: 'team',
+      participants: [LEADER, A1], now: 1000,
+    });
+    store.appendMessage(msg(threadKey, `${sessionId}-m1`, LEADER, ['agent-1'], 1001));
+    db.prepare(
+      `INSERT INTO mention_obligations
+         (obligation_id, thread_key, message_id, mentioned_agent_id, issuer_id, created_at, deadline_at, state)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
+    ).run(`ob-${sessionId}`, threadKey, `${sessionId}-m1`, 'agent-1', 'leader', 1001, 61001);
+    db.prepare(
+      `INSERT INTO work_events (event_id, session_id, agent_id, type, ts, turn, payload)
+       VALUES (?, ?, ?, 'state_change', ?, 0, '{}')`,
+    ).run(`we-${sessionId}`, sessionId, 'leader', 1001);
+  }
+
+  it('删会话 → 五张表中该会话的数据全部清空', () => {
+    seed('s1', 'group--g1');
+    expect(count('threads', 'session_id = ?', 's1')).toBe(1);
+    expect(count('thread_messages', 'thread_key = ?', 'group--g1')).toBe(1);
+    expect(count('mailboxes', 'thread_key = ?', 'group--g1')).toBe(1);
+    expect(count('mention_obligations', 'thread_key = ?', 'group--g1')).toBe(1);
+    expect(count('work_events', 'session_id = ?', 's1')).toBe(1);
+
+    expect(store.deleteSession('s1')).toBe(1);
+
+    expect(count('threads', 'session_id = ?', 's1')).toBe(0);
+    expect(count('thread_messages', 'thread_key = ?', 'group--g1')).toBe(0);
+    expect(count('mailboxes', 'thread_key = ?', 'group--g1')).toBe(0);
+    expect(count('mention_obligations', 'thread_key = ?', 'group--g1')).toBe(0);
+    expect(count('work_events', 'session_id = ?', 's1')).toBe(0);
+  });
+
+  it('只删目标会话，其它会话不受影响', () => {
+    seed('s1', 'group--g1');
+    seed('s2', 'group--g2');
+    store.deleteSession('s1');
+    expect(count('threads', 'session_id = ?', 's1')).toBe(0);
+    expect(count('threads', 'session_id = ?', 's2')).toBe(1);
+    expect(count('thread_messages', 'thread_key = ?', 'group--g2')).toBe(1);
+    expect(count('mailboxes', 'thread_key = ?', 'group--g2')).toBe(1);
+  });
+
+  it('会话没有线程时返回 0，且不抛错', () => {
+    expect(store.deleteSession('s-none')).toBe(0);
+  });
+
+  it('deleteAll 清空全部协作数据', () => {
+    seed('s1', 'group--g1');
+    seed('s2', 'group--g2');
+    store.deleteAll();
+    for (const t of ['threads', 'thread_messages', 'mailboxes', 'mention_obligations', 'work_events']) {
+      expect(count(t), t).toBe(0);
+    }
+  });
+});
+
+describe('ThreadStore.deleteThread（v2.2.0 删团队级联）', () => {
+  let db: SqliteDatabaseLike;
+  let store: ThreadStore;
+  let tmpDir: string;
+
+  const count = (table: string, where: string, ...args: unknown[]): number => {
+    const row = db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`).get(...args) as { n: number };
+    return row.n;
+  };
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'ds-thread-del-'));
+    db = await makeDb(tmpDir);
+    applyMigrations(db);
+    store = new ThreadStore(db);
+  });
+
+  afterEach(() => {
+    try { db?.close(); } catch { /* ignore */ }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function seed(threadKey: string, sessionId = 's1'): void {
+    store.ensureThread({
+      threadKey, sessionId, kind: 'group', mode: 'team',
+      participants: [LEADER, A1], now: 1000,
+    });
+    store.appendMessage(msg(threadKey, `${threadKey}-m1`, LEADER, ['agent-1'], 1001));
+    db.prepare(
+      `INSERT INTO mention_obligations
+         (obligation_id, thread_key, message_id, mentioned_agent_id, issuer_id, created_at, deadline_at, state)
+       VALUES (?, ?, ?, 'agent-1', 'leader', 1, 2, 'pending')`,
+    ).run(`ob-${threadKey}`, threadKey, `${threadKey}-m1`);
+  }
+
+  it('只删目标线程：四张表该线程行清空，兄弟线程不受影响', () => {
+    seed('group--g1');
+    seed('group--g2');
+
+    store.deleteThread('group--g1');
+
+    expect(count('threads', 'thread_key = ?', 'group--g1')).toBe(0);
+    expect(count('thread_messages', 'thread_key = ?', 'group--g1')).toBe(0);
+    expect(count('mailboxes', 'thread_key = ?', 'group--g1')).toBe(0);
+    expect(count('mention_obligations', 'thread_key = ?', 'group--g1')).toBe(0);
+
+    expect(count('threads', 'thread_key = ?', 'group--g2')).toBe(1);
+    expect(count('thread_messages', 'thread_key = ?', 'group--g2')).toBe(1);
+    expect(count('mailboxes', 'thread_key = ?', 'group--g2')).toBe(1);
+  });
+
+  it('删除不存在的线程不抛错', () => {
+    expect(() => store.deleteThread('group--nobody')).not.toThrow();
+  });
+});
+
+describe('ThreadStore.getPage（v2.2.1 FR-8.2 分页）', () => {
+  let db: SqliteDatabaseLike;
+  let store: ThreadStore;
+  let tmpDir: string;
+  const KEY = 'group--page';
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'ds-thread-page-'));
+    db = await makeDb(tmpDir);
+    applyMigrations(db);
+    store = new ThreadStore(db);
+    store.ensureThread({
+      threadKey: KEY, sessionId: 's1', kind: 'group', mode: 'team',
+      participants: [LEADER, A1], now: 1000,
+    });
+  });
+
+  afterEach(() => {
+    try { db?.close(); } catch { /* ignore */ }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function seedMessages(n: number): void {
+    for (let i = 0; i < n; i++) {
+      store.appendMessage(msg(KEY, `m${i + 1}`, LEADER, ['agent-1'], 2000 + i));
+    }
+  }
+
+  it('首屏取最新一页（不是最老一页）', () => {
+    seedMessages(250);
+    const page = store.getPage(KEY, { beforeSeq: 251, limit: 200 });
+    expect(page.messages).toHaveLength(200);
+    expect(page.messages[0]!.seq).toBe(51);
+    expect(page.messages[199]!.seq).toBe(250);
+    expect(page.hasMoreBefore).toBe(true);
+  });
+
+  it('向更早分页：拿完之后 hasMoreBefore 变 false', () => {
+    seedMessages(250);
+    const page = store.getPage(KEY, { beforeSeq: 51, limit: 200 });
+    expect(page.messages).toHaveLength(50);
+    expect(page.messages[0]!.seq).toBe(1);
+    expect(page.hasMoreBefore).toBe(false);
+  });
+
+  it('增量（空洞补拉）：afterSeq + limit 精确取一段', () => {
+    seedMessages(20);
+    const page = store.getPage(KEY, { afterSeq: 10, limit: 3 });
+    expect(page.messages.map((m) => m.seq)).toEqual([11, 12, 13]);
+    // 前面还有历史
+    expect(page.hasMoreBefore).toBe(true);
+  });
+
+  it('空线程 → 空数组且 hasMoreBefore=false', () => {
+    const page = store.getPage(KEY, { beforeSeq: 1, limit: 200 });
+    expect(page.messages).toEqual([]);
+    expect(page.hasMoreBefore).toBe(false);
+  });
+
+  it('返回结果按 seq 升序（即使底层是 DESC 取的）', () => {
+    seedMessages(10);
+    const page = store.getPage(KEY, { afterSeq: 2, limit: 5 });
+    expect(page.messages.map((m) => m.seq)).toEqual([3, 4, 5, 6, 7]);
+  });
+});

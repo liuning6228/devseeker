@@ -43,12 +43,9 @@ export interface SendMessageDeps {
     description: string;
   } | undefined;
   /** 注册一个"可被 SendMessage"的子代理 */
-  registerContinuableAgent?: (agentId: string, handler: {
-    resume: (message: string) => Promise<{ summary: string; toolCalls: number }>;
-    description: string;
-  }) => void;
-  /** 取消注册（子代理完全结束后调用） */
-  unregisterContinuableAgent?: (agentId: string) => void;
+  /* v2.1.6 · 已移除 `registerContinuableAgent` / `unregisterContinuableAgent`：
+     它们在全仓零调用点，真正注册入口是 `AgentTool` 的 `onSpawned` 回调。
+     保留空字段会让人误以为还有第二条注册链路。 */
   /**
    * 消息落库回调（协作开启时由 panel 注入）。
    *
@@ -60,9 +57,26 @@ export interface SendMessageDeps {
    * 发送者为 Leader。子 agent → 子 agent 的对话在接线前不保证归属正确。
    */
   onMessageSent?: (input: {
+    /** v2.1.3 · 真实发送者（来自 `ToolContext.agentId`，缺省为 `leader`） */
+    readonly from: string;
     readonly to: string;
     readonly message: string;
   }) => void;
+  /**
+   * 发送守卫（设计 §7.3）：频率 / 长度 / 作用域 / 子直连用户。
+   *
+   * 设计上这 6 条守卫由 `collab/send-guard.ts` 的 `guardSend()` 实现，
+   * 但那边一直零调用 —— 守卫形同虚设。
+   * 未提供回调时完全放行（关闭态零变化）。
+   */
+  guardSend?: (input: {
+    readonly from: string;
+    readonly to: string;
+    readonly message: string;
+  }) => {
+    readonly allowed: boolean;
+    readonly reason?: string;
+  };
 }
 
 const parameters = {
@@ -101,7 +115,7 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
 
   constructor(private readonly deps: SendMessageDeps) {}
 
-  async execute(args: SendMessageArgs, _ctx: ToolContext): Promise<ToolResult> {
+  async execute(args: SendMessageArgs, ctx: ToolContext): Promise<ToolResult> {
     if (!args || typeof args !== 'object') {
       return { ok: false, content: 'Error: 参数必须为对象', errorCode: ErrorCodes.TOOL_ARGS_INVALID };
     }
@@ -110,6 +124,19 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
     }
     if (typeof args.message !== 'string' || !args.message.trim()) {
       return { ok: false, content: 'Error: message 不能为空', errorCode: ErrorCodes.TOOL_ARGS_INVALID };
+    }
+
+    // v2.1.3 · 真实发送者：主 loop = leader，子代理 = agent-<hex>
+    const from = ctx.agentId ?? 'leader';
+
+    // v2.1.2 · 发送守卫（设计 §7.3）。先守后发：被拦的消息不投递、不落库。
+    const guard = this.deps.guardSend?.({ from, to: args.to.trim(), message: args.message });
+    if (guard && !guard.allowed) {
+      return {
+        ok: false,
+        content: `Error: 发送被拒绝 —— ${guard.reason ?? '未通过发送守卫'}`,
+        errorCode: ErrorCodes.TOOL_ARGS_INVALID,
+      };
     }
 
     const agent = this.deps.findRunningAgent(args.to.trim());
@@ -125,7 +152,7 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
       const result = await agent.resume(args.message);
       // 成功后再落库（ThreadStore）：失败不写，避免幽灵消息
       try {
-        this.deps.onMessageSent?.({ to: args.to.trim(), message: args.message });
+        this.deps.onMessageSent?.({ from, to: args.to.trim(), message: args.message });
       } catch {
         // 落库失败不能影响工具结果：聊天记录是旁路，不是主链路
       }

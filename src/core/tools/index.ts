@@ -166,6 +166,12 @@ export {
   planHash,
 } from './create_plan.js';
 export { UpdatePlanTool, type UpdatePlanArgs, type UpdatePlanToolDeps } from './update_plan.js';
+// v2.1.7 · 团队进度上报（设计 §6.11 / FR-7）
+export {
+  ReportProgressTool,
+  type ReportProgressArgs,
+  type ReportProgressDeps,
+} from './report_progress.js';
 export { SearchWebTool, type SearchWebToolDeps } from './search_web.js';
 export {
   FetchContentTool,

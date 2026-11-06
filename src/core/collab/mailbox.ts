@@ -207,6 +207,28 @@ export class Mailbox {
     return row?.n ?? 0;
   }
 
+  /**
+   * v2.1.9 · 按线程统计待处理条目（UI 徽标用）。
+   *
+   * 只数 `queued`：`delivered` 已经在安全点被取走（正待注入上下文），
+   * 再算进去会让徽标“消不掉”。
+   */
+  pendingByThread(agentId: string): {
+    total: number;
+    byThread: Array<{ threadKey: string; count: number }>;
+  } {
+    const rows = this.db
+      .prepare(
+        `SELECT thread_key AS threadKey, COUNT(*) AS n FROM mailboxes
+          WHERE agent_id = ? AND state = 'queued'
+          GROUP BY thread_key
+          ORDER BY n DESC`,
+      )
+      .all(agentId) as Array<{ threadKey: string; n: number }>;
+    const byThread = rows.map((r) => ({ threadKey: r.threadKey, count: r.n }));
+    return { total: byThread.reduce((s, r) => s + r.count, 0), byThread };
+  }
+
   /** 读取条目当前状态（测试 / UI 用） */
   getEntry(agentId: string, messageId: string): MailboxEntry | undefined {
     const row = this.db
@@ -240,6 +262,69 @@ export class Mailbox {
           WHERE agent_id = ? AND message_id = ?`,
       )
       .run(Date.now(), impactJson ?? null, agentId, messageId);
+  }
+
+  /**
+   * v2.1.4 · 事件驱动清理（设计 §6.9 的“无定时器”折中）。
+   *
+   * 三类行需要清：
+   * 1. 已结算（`consumed` / `digested`）且超过保留期（默认 7 天）；
+   * 2. 长期未被消费的 **P3** 闲聊（默认 24h）；
+   * 3. 每 agent 已结算行超上限（默认 500）时删最旧的。
+   *
+   * **不动 `queued` 的 P0/P1/P2** —— 那是“还没被模型看到”的消息，
+   * 清了等于静默丢消息。
+   *
+   * 调用方：面板在 `ready`（启动）与任务收尾时各调一次（不加定时器，契约 C6）。
+   */
+  gc(opts: {
+    readonly now: number;
+    readonly settledTtlMs?: number;
+    readonly staleQueuedTtlMs?: number;
+    readonly maxSettledPerAgent?: number;
+  }): { deletedSettled: number; deletedStaleP3: number; deletedOverCap: number } {
+    const settledTtl = opts.settledTtlMs ?? 7 * 24 * 60 * 60 * 1000;
+    const staleTtl = opts.staleQueuedTtlMs ?? 24 * 60 * 60 * 1000;
+    const maxSettled = Math.max(1, opts.maxSettledPerAgent ?? 500);
+
+    const settled = this.db
+      .prepare(
+        `DELETE FROM mailboxes
+          WHERE state IN ('consumed','digested')
+            AND COALESCE(delivered_at, queued_at) < ?`,
+      )
+      .run(opts.now - settledTtl) as { changes?: number };
+
+    const stale = this.db
+      .prepare(
+        `DELETE FROM mailboxes
+          WHERE state = 'queued' AND priority = 'P3' AND queued_at < ?`,
+      )
+      .run(opts.now - staleTtl) as { changes?: number };
+
+    let overCap = 0;
+    const agents = this.db
+      .prepare(`SELECT DISTINCT agent_id FROM mailboxes WHERE state IN ('consumed','digested')`)
+      .all() as Array<{ agent_id: string }>;
+    for (const { agent_id } of agents) {
+      const res = this.db
+        .prepare(
+          `DELETE FROM mailboxes WHERE entry_id IN (
+             SELECT entry_id FROM mailboxes
+              WHERE agent_id = ? AND state IN ('consumed','digested')
+              ORDER BY COALESCE(delivered_at, queued_at) DESC, entry_id DESC
+              LIMIT -1 OFFSET ?
+           )`,
+        )
+        .run(agent_id, maxSettled) as { changes?: number };
+      overCap += res.changes ?? 0;
+    }
+
+    return {
+      deletedSettled: settled.changes ?? 0,
+      deletedStaleP3: stale.changes ?? 0,
+      deletedOverCap: overCap,
+    };
   }
 }
 

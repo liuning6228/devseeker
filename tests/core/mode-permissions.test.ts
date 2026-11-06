@@ -43,14 +43,18 @@ describe('MODE_CAPABILITIES 矩阵（3 模式 × 2 角色 × 6 能力 = 36 断�
     }
   });
 
-  it('expert：全能力，但 canSpawn = false（合体不派生）', () => {
-    for (const role of ROLES) {
-      expect(can('expert', role, 'runsWorkLoop')).toBe(true);
-      expect(can('expert', role, 'talksToUser')).toBe(true);
-      expect(can('expert', role, 'canSpawn')).toBe(false);
-      expect(can('expert', role, 'canDirectMessage')).toBe(true);
-      expect(can('expert', role, 'canGroup')).toBe(true);
-    }
+  it('expert：全能力，Leader 可派生（FR-11.1 R4），worker 不可（防递归）', () => {
+    expect(can('expert', 'main', 'runsWorkLoop')).toBe(true);
+    expect(can('expert', 'main', 'talksToUser')).toBe(true);
+    // v2.1.2：设计 §7.2 的 MODE_ALLOW.expert 含 agent/create_agent
+    expect(can('expert', 'main', 'canSpawn')).toBe(true);
+    expect(can('expert', 'main', 'canDirectMessage')).toBe(true);
+    expect(can('expert', 'main', 'canGroup')).toBe(true);
+
+    // worker 在任何模式下都不能派生（`can()` 里的第二道闸）
+    expect(can('expert', 'worker', 'canSpawn')).toBe(false);
+    expect(can('expert', 'worker', 'canDirectMessage')).toBe(true);
+    expect(can('expert', 'worker', 'canGroup')).toBe(true);
   });
 
   it('team：主智能体可面向用户/派生/建群，子智能体不可（FR-2.4）', () => {
@@ -140,12 +144,15 @@ describe('isDelegateBlockedFor · 模式放行', () => {
     maxDepth = 2,
   ): DelegateContext => ({ mode, role, depth, maxDepth });
 
-  it('专家模式：send_message / group_* 放行；派生类仍拦（合体不派生）', () => {
+  it('专家模式：通信/派生均放行（FR-11.1 R4），但受深度守卫约束', () => {
     expect(isDelegateBlockedFor('Agent', 'send_message', ctxOf('expert'))).toBe(false);
     expect(isDelegateBlockedFor('Agent', 'group_create', ctxOf('expert'))).toBe(false);
-    // FR-1.2：专家是合体，canSpawn=false → agent / create_agent 仍拦
-    expect(isDelegateBlockedFor('Agent', 'agent', ctxOf('expert'))).toBe(true);
-    expect(isDelegateBlockedFor('Agent', 'create_agent', ctxOf('expert'))).toBe(true);
+    // v2.1.2：设计 §7.2 MODE_ALLOW.expert 含 agent / create_agent，
+    // FR-11.1 R4 也明确「专家模式下允许 create_agent（受深度约束）」
+    expect(isDelegateBlockedFor('Agent', 'agent', ctxOf('expert'))).toBe(false);
+    expect(isDelegateBlockedFor('Agent', 'create_agent', ctxOf('expert'))).toBe(false);
+    // 深度到顶 → 仍拦
+    expect(isDelegateBlockedFor('Agent', 'create_agent', ctxOf('expert', 'main', 2, 2))).toBe(true);
   });
 
   it('团队模式子 agent：send_message 放行，create_agent 拦', () => {

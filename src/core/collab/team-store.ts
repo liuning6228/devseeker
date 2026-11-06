@@ -131,4 +131,16 @@ export class TeamStore {
   delete(teamId: string): void {
     this.db.prepare(`DELETE FROM teams WHERE team_id = ?`).run(teamId);
   }
+
+  /**
+   * v2.1.8 · 清空全部团队（「清除所有会话历史」时用）。
+   *
+   * 之前清历史只删了 `sessions` 与协作线程，`teams` 行会残留，
+   * 侧栏重新拉取时旧团队又会回来。
+   */
+  deleteAll(): number {
+    const before = this.db.prepare(`SELECT COUNT(*) AS n FROM teams`).get() as { n: number };
+    this.db.prepare(`DELETE FROM teams`).run();
+    return before.n;
+  }
 }

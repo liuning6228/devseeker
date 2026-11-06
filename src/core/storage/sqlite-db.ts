@@ -722,6 +722,11 @@ export function setMetaString(db: SqliteDatabaseLike, key: string, value: string
   ).run(key, value);
 }
 
+/** 删除一条 meta 记录（键不存在时静默成功） */
+export function deleteMetaString(db: SqliteDatabaseLike, key: string): void {
+  db.prepare('DELETE FROM meta WHERE key = ?').run(key);
+}
+
 /** 决定 workspace 下 sqlite db 的默认路径：`<root>/.devseeker/data/devseeker.sqlite` */
 export function defaultSqlitePath(workspaceRoot: string): string {
   return path.join(workspaceRoot, '.devseeker', 'data', 'devseeker.sqlite');

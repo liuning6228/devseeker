@@ -80,3 +80,29 @@ export function isValidMaxSubAgents(raw: unknown): boolean {
   return Number.isFinite(n) && Number.isInteger(n)
     && n >= MAX_SUB_AGENTS_LOWER && n <= MAX_SUB_AGENTS_UPPER;
 }
+
+/**
+ * v2.1.6 · 解析当前生效的协作模式（优先级：内部覆盖 > UI 同步 > 默认）。
+ *
+ * 为什么抽成纯函数：这个优先级曾经出现过真实故障 ——
+ * 宿主 `runtimeCollabMode` 为 null 时回落到 `cfg.mode`（恒为 `'qa'`），
+ * 而 UI 显示的是「专家」，结果所有 `Agent` 派发被按只读拦掉。
+ *
+ * 回落到 `expert` 而不是 `qa` 的理由：
+ * - `qa` 是「智能问答」的语义，合作者开启协作后默认不该是只读；
+ * - UI 本地默认也是 `expert`，两边必须一致；
+ * - 关闭态不会走到这里（`enabled=false` 时所有协作路径已短路）。
+ */
+export function resolveEffectiveCollabMode(input: {
+  /** 内部流程强制（如团队创建期间的 `team`） */
+  readonly override?: CollabMode | null;
+  /** UI 通过 `collab_mode_switch` 同步过来的模式 */
+  readonly runtime?: CollabMode | null;
+  readonly enabled: boolean;
+  /** 配置默认值（无配置项时恒为 `qa`） */
+  readonly configMode: CollabMode;
+}): CollabMode {
+  if (input.override) return input.override;
+  if (input.runtime) return input.runtime;
+  return input.enabled ? 'expert' : input.configMode;
+}

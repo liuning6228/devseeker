@@ -146,3 +146,34 @@ describe('TeamStore（P4 数据层）', () => {
     expect(store.get('nope')).toBeUndefined();
   });
 });
+
+describe('TeamStore.deleteAll（v2.1.8 清历史时清团队）', () => {
+  let db: SqliteDatabaseLike;
+  let tmpDir: string;
+  let store: TeamStore;
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'ds-team-delall-'));
+    db = await openSqliteDatabase({ dbPath: join(tmpDir, 'team.sqlite') });
+    if (db instanceof InMemoryDb) throw new Error('SQLite 不可用');
+    applyMigrations(db);
+    store = new TeamStore(db);
+  });
+
+  afterEach(() => {
+    try { db?.close(); } catch { /* ignore */ }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('清空全部并返回删除条数', () => {
+    store.create({ teamId: 't1', sessionId: 's1', name: 'A', leaderId: 'l1', now: 1 });
+    store.create({ teamId: 't2', sessionId: 's2', name: 'B', leaderId: 'l2', now: 2 });
+    expect(store.deleteAll()).toBe(2);
+    expect(store.list('s1')).toHaveLength(0);
+    expect(store.list('s2')).toHaveLength(0);
+  });
+
+  it('空表 → 返回 0', () => {
+    expect(store.deleteAll()).toBe(0);
+  });
+});

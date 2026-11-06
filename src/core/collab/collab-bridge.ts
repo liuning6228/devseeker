@@ -34,6 +34,7 @@ import type { Mailbox, MailboxDrainResult } from './mailbox.js';
 import type { ThreadStore } from './thread-store.js';
 import type { ChatMessage, MailboxEntry } from './types.js';
 import { classifyImpact, serializeImpact, type ChatImpact } from './chat-impact.js';
+import { ContextBudgeter, type ChatInjectionItem } from './context-budget.js';
 
 /** 一条待注入的协作消息（已补齐正文） */
 export interface SteeringItem {
@@ -42,7 +43,7 @@ export interface SteeringItem {
 }
 
 export interface SteeringBuildResult {
-  /** 写入 `loop.steerUser()` 的文本 */
+  /** 写入 `loop.steerUser()` / `history` 的文本（`<chat_injection>` XML） */
   readonly text: string;
   /** 本次消费的条目数（合并后） */
   readonly count: number;
@@ -50,6 +51,12 @@ export interface SteeringBuildResult {
   readonly items: readonly SteeringItem[];
   /** 被合并吸收的条数 */
   readonly coalesced: number;
+  /** P3 闲聊被略过的条数（设计 §6.7 第 1 步） */
+  readonly skippedChatter: number;
+  /** 因预算被整条丢弃的条数 */
+  readonly dropped: number;
+  /** 本批是否含 P2（inform）—— 调用方据此扣防震荡配额 */
+  readonly hasInform: boolean;
   /**
    * 本批的影响判定（FR-5.2）—— 取最严重的一条。
    *
@@ -65,34 +72,40 @@ export interface CollabBridgeDeps {
   readonly maxItems?: number;
   /** 同线程合并窗口，默认 800ms */
   readonly coalesceWindowMs?: number;
-}
-
-/** 正文摘要长度上限（避免一条群聊把上下文撑爆） */
-const TEXT_EXCERPT_MAX = 120;
-
-function excerpt(text: string): string {
-  const oneLine = text.replace(/\s+/g, ' ').trim();
-  return oneLine.length <= TEXT_EXCERPT_MAX
-    ? oneLine
-    : `${oneLine.slice(0, TEXT_EXCERPT_MAX)}…`;
+  /**
+   * 上下文预算器（设计 §6.7）。
+   *
+   * 不传时用默认配置（work 0.7 / chat 0.3）。**这是协作消息进入上下文的
+   * 唯一通道** —— panel 不再自己拼 XML（否则会出现两套渲染实现）。
+   */
+  readonly budgeter?: ContextBudgeter;
 }
 
 export class CollabBridge {
   constructor(private readonly deps: CollabBridgeDeps) {}
 
   /**
-   * 构造本轮要注入的 steering 文本。
+   * 构造本轮要注入的文本。
    *
-   * @returns `null` = 本轮无消息（调用方据此跳过 `steerUser`，零开销）
+   * @param opts 消费策略（优先级白名单 / 批次上限 / 合并窗口）
+   * @returns `null` = 本轮无消息（调用方据此跳过注入，零开销）
    */
-  buildSteering(agentId: string, turn: number): SteeringBuildResult | null {
+  buildSteering(
+    agentId: string,
+    turn: number,
+    opts: {
+      readonly allowPriorities?: readonly import('./types.js').DeliveryPriority[];
+      readonly maxItems?: number;
+      readonly coalesceWindowMs?: number;
+    } = {},
+  ): SteeringBuildResult | null {
     const drained: MailboxDrainResult = this.deps.mailbox.drainAtSafePoint(agentId, {
       point: 'turn-boundary',
       turn,
-      // 轮边界只消费 P0/P1；P2 由 tool-boundary 或 digest 处理
-      allowPriorities: ['P0', 'P1'],
-      maxItems: this.deps.maxItems ?? 3,
-      coalesceWindowMs: this.deps.coalesceWindowMs ?? 800,
+      // 默认轮边界只消费 P0/P1；由调用方（panel）根据配额扩到 P2
+      allowPriorities: opts.allowPriorities ?? ['P0', 'P1'],
+      maxItems: opts.maxItems ?? this.deps.maxItems ?? 3,
+      coalesceWindowMs: opts.coalesceWindowMs ?? this.deps.coalesceWindowMs ?? 800,
     });
 
     if (drained.batch.length === 0) return null;
@@ -102,19 +115,44 @@ export class CollabBridge {
       return { entry, ...(message ? { message } : {}) };
     });
 
-    const lines = items.map(({ entry, message }, i) => {
-      const who = message?.sender.name ?? entry.agentId;
-      const body = message ? excerpt(message.content.text) : `(消息正文缺失：${entry.messageId})`;
-      const merged = (entry.coalescedCount ?? 1) > 1 ? `（合并 ${entry.coalescedCount} 条）` : '';
-      return `${i + 1}. [${entry.priority}] ${who} @ ${entry.threadKey}${merged}：${body}`;
+    const impact = pickStrongestImpact(items);
+    const sticky = impact?.kind === 'replan' || impact?.kind === 'handoff';
+
+    const toInjectionItem = ({ entry, message }: SteeringItem): ChatInjectionItem => ({
+      messageId: entry.messageId,
+      ts: entry.queuedAt,
+      from: message?.sender.name ?? entry.agentId,
+      text: message?.content.text ?? `(消息正文缺失：${entry.messageId})`,
+      priority: entry.priority,
+      ...(message?.content.mentions ? { mentions: message.content.mentions } : {}),
+      // 设计 §6.7 第 4 步：产生过 replan/handoff 的消息永久保留全文
+      ...(sticky ? { sticky: true } : {}),
+    });
+
+    const budgeter = this.deps.budgeter ?? new ContextBudgeter();
+    const packed = budgeter.pack({
+      work: [],
+      chat: items.map(toInjectionItem),
+      budget: 0,
+      meta: {
+        priority: 'P1',
+        from: agentId,
+        threadKey: items.length === 1 ? items[0]!.entry.threadKey : 'multiple',
+        turn,
+      },
     });
 
     return {
-      text: `[团队协作消息]\n${lines.join('\n')}`,
+      // v2.1.3 · 尾部注入为设计 §6.7 的固定 XML：
+      // ① 模型能识别边界；② 测试可断言；③ 不破 fork 子代理的 prompt cache 前缀。
+      text: packed.injection ?? '',
       count: items.length,
       items,
       coalesced: drained.coalesced,
-      impact: pickStrongestImpact(items),
+      skippedChatter: 0,
+      dropped: packed.dropped,
+      hasInform: drained.batch.some((e) => e.priority === 'P2'),
+      ...(impact ? { impact } : {}),
     };
   }
 
@@ -188,14 +226,10 @@ function pickStrongestImpact(items: readonly SteeringItem[]): ChatImpact | undef
 }
 
 /**
- * 把 delivered 但未被消费的条目回滚为 queued。
+ * v2.1.6 · 已删除 `rollbackDelivered`：它是个返回 0 的空实现，全仓零调用点。
  *
- * 使用场景：`steerUser` 返回 false、或任务在消费前被中止。
- * `Mailbox` 没有暴露该方法（避免误用），这里用最小 SQL 补齐。
+ * 为什么不再需要回滚：当前唯一消费路径是 `TaskLoop.onSafePoint` →
+ * `panel.drainAgentMailbox` → `bridge.markConsumed`，随后立即 `history.addUser`。
+ * 两步之间没有可失败的异步操作；若将来引入可失败步骤，应把“消费”改为
+ * “先返回文本，注入成功后再 markConsumed”，而不是加一个空回滚。
  */
-export function rollbackDelivered(mailbox: Mailbox, _agentId: string): number {
-  // 占位：P2 不实现回滚（delivered 条目在下一轮会被 pendingCount 排除在外，
-  // 由 P4 的 ChatImpact 判定失败路径统一处理）。保留导出以便上层捕获。
-  void mailbox;
-  return 0;
-}

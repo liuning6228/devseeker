@@ -15,6 +15,7 @@
  * 反嵌套：子代理的工具白名单严格不包含 `Agent`本身 → 天然防止递归派生。
  */
 
+import { randomUUID } from 'node:crypto';
 import type { ITool, ToolContext, ToolResult, ToolSafetyLevel } from './types.js';
 import { ErrorCodes } from '../errors/index.js';
 import {
@@ -54,6 +55,34 @@ export interface AgentToolArgs {
 export interface AgentToolDeps {
   getRunnerDeps: () => SubagentRunnerDeps;
   getRegistry?: () => Promise<SubagentRegistry | undefined> | SubagentRegistry | undefined;
+  /**
+   * 子代理即将开始执行时回调（携带稳定 agentId）。
+   *
+   * 协作模式下 panel 用它把团队成员的 `pending` 占位 id 回写成真实 agentId，
+   * 否则组织架构树永远停在「计划中」、@ 提及也无从投递。
+   *
+   * 只在**非后台**路径触发：后台模式的 agentId 由 BackgroundAgent 自己生成
+   * （`bg_*`），此刻拿不到。
+   */
+  onSpawned?: (info: {
+    readonly agentId: string;
+    readonly agentType: string;
+    readonly description: string;
+    /**
+     * 「继续这个子代理」：用新指令重跑一轮。
+     *
+     * 不保留上轮上下文（子代理本来是一次性 fresh 上下文），
+     * 但保留了它的人格设定与工具集，足以支撑 `send_message` 追问。
+     */
+    readonly resume: (message: string) => Promise<{ summary: string; toolCalls: number }>;
+  }) => void;
+  /**
+   * 派发前的数量守卫（FR-12.2 / 设计 §7.5.3）。
+   *
+   * 协作模式下由 panel 提供：统计当前团队 worker 数与 `maxSubAgents`，
+   * 超限则拒派并把理由回给模型。未提供或返回 allowed 时一律放行（关闭态零变化）。
+   */
+  guardSpawn?: () => { allowed: boolean; reason?: string };
 }
 
 const parameters = {
@@ -138,6 +167,17 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
       return { ok: false, content: 'Error: prompt 不能为空', errorCode: ErrorCodes.TOOL_ARGS_INVALID };
     }
 
+    // v2.1.2 · 数量守卫（FR-12.2 / 设计 §7.5.3）：超上限直接拒派，不进两条执行路径。
+    // 之前 `guardCreateSubAgent` 全仓零调用，maxSubAgents 配置完全不生效。
+    const spawnGuard = this.deps.guardSpawn?.();
+    if (spawnGuard && !spawnGuard.allowed) {
+      return {
+        ok: false,
+        content: `Error: ${spawnGuard.reason ?? '已达子智能体上限，拒绝派发'}`,
+        errorCode: ErrorCodes.SUBAGENT_INVOCATION_INVALID,
+      };
+    }
+
     // ── 双路径判断 ──
     // 新路径承载 background / mode / model 等执行控制字段（schema 已不再暴露 toolsets/preset，
     // 但内部/旧调用仍可传）。仅凭 toolsets/preset 判定会让 background 等字段永久不可达。
@@ -206,14 +246,41 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
       ...(ctx.emitChildEvent ? { emit: ctx.emitChildEvent } : {}),
     });
 
+    // v2.1 · 与 executeNewPath 一致：派发前分配 agentId 并通知上层
+    const legacyAgentId = `agent-${randomUUID().slice(0, 8)}`;
+    try {
+      this.deps.onSpawned?.({
+        agentId: legacyAgentId,
+        agentType: invocation.subagent_type,
+        description: invocation.description,
+        resume: async (message: string) => {
+          const again = await runSubagent(runnerDeps, {
+            invocation: { ...invocation, prompt: message },
+            signal: ctx.signal,
+            onEvent: bridge.onEvent,
+            agentId: legacyAgentId,
+          });
+          return { summary: again.summary, toolCalls: again.stats?.toolCalls ?? 0 };
+        },
+      });
+    } catch {
+      // 回调失败不得阻断派发
+    }
+
     try {
       const result = await runSubagent(runnerDeps, {
         invocation,
         signal: ctx.signal,
         onEvent: bridge.onEvent,
+        agentId: legacyAgentId,
       });
       bridge.end(true, result.summary, result.stats?.toolCalls ?? 0, result.partial);
-      return formatSubagentResult(invocation.subagent_type, invocation.description, result);
+      return formatSubagentResult(
+        invocation.subagent_type,
+        invocation.description,
+        result,
+        legacyAgentId,
+      );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       bridge.end(false, msg, 0);
@@ -337,15 +404,38 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
         ctx.injectContext?.(formatBackgroundResultNote(ev));
       }
     };
+    // v2.1 · 派发前先分配稳定 agentId，并通知上层（团队模式用于回写成员）
+    const agentId = `agent-${randomUUID().slice(0, 8)}`;
     const runOpts: RunSubagentOptions = {
       invocation,
       signal: ctx.signal,
       mode,
       background: isBackground,
       onEvent,
+      // v2.1.3 · 非后台路径带上稳定 agentId（ToolContext / 邮箱消费都用它）
+      ...(isBackground ? {} : { agentId }),
     };
 
     const runnerDeps: SubagentRunnerDeps = { ...baseDeps, registry: dynamicRegistry };
+
+    if (!isBackground) {
+      try {
+        this.deps.onSpawned?.({
+          agentId,
+          agentType,
+          description: args.description,
+          resume: async (message: string) => {
+            const again = await runSubagent(runnerDeps, {
+              ...runOpts,
+              invocation: { ...invocation, prompt: message },
+            });
+            return { summary: again.summary, toolCalls: again.stats?.toolCalls ?? 0 };
+          },
+        });
+      } catch {
+        // 回调失败不得阻断派发
+      }
+    }
 
     try {
       const result = await runSubagent(runnerDeps, runOpts);
@@ -353,7 +443,7 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
       if (!isBackground) {
         bridge.end(true, result.summary, result.stats?.toolCalls ?? 0, result.partial);
       }
-      return formatSubagentResult(agentType, args.description, result);
+      return formatSubagentResult(agentType, args.description, result, isBackground ? undefined : agentId);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       bridge.end(false, msg, 0);
@@ -386,15 +476,21 @@ function formatBackgroundResultNote(ev: Extract<TaskEvent, { type: 'subagent_com
   ].join('\n');
 }
 
-function formatSubagentResult(agentType: string, description: string, result: import('../subagent/types.js').SubagentResult): ToolResult {
+function formatSubagentResult(
+  agentType: string,
+  description: string,
+  result: import('../subagent/types.js').SubagentResult,
+  /** v2.1 · 稳定 agentId（后台路径不传，由 BackgroundAgent 自己那套 `bg_*` 负责） */
+  agentId?: string,
+): ToolResult {
   const edited = result.editedFiles ?? [];
   const commands = result.commandsRun ?? [];
   // MM-6 · Browser 子代理的结构化证据：既写进 content（模型可见，能据此自查），
   // 也写进 display（主 loop 消费置位 browser-verify 证据）。
-  // 注意 display 只放摘要字段：整块 JSON/断言明细不进事件载荷（前端用不上，还会胀大 IPC）。
+  // 注意 display 只放摘要字段：整块 JSON/断言明细不进事件载荷，前端用不上，还会胀大 IPC。
   const bv = result.browserVerify;
   const content = [
-    `<subagent_result type="${escapeAttr(agentType)}" description="${escapeAttr(description)}"${result.partial ? ' partial="true"' : ''}>`,
+    `<subagent_result type="${escapeAttr(agentType)}" description="${escapeAttr(description)}"${agentId ? ` agent_id="${escapeAttr(agentId)}"` : ''}${result.partial ? ' partial="true"' : ''}>`,
     result.summary,
     result.stats ? `\n[stats: ${result.stats.toolCalls} tool calls]` : '',
     // M3-H · 可写子代理（Implement）的改动清单：主 Agent 需要据此复核与收尾验证

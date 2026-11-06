@@ -13,6 +13,7 @@ import {
   MAX_SUB_AGENTS_LOWER,
   MAX_SUB_AGENTS_UPPER,
   normalizeCollabMode,
+  resolveEffectiveCollabMode,
 } from '../../src/core/collab/config.js';
 
 describe('clampMaxSubAgents（FR-12.3 输入校验）', () => {
@@ -96,5 +97,31 @@ describe('COLLAB_CONFIG_OFF（关闭态快照，契约 C8）', () => {
 
   it('上限为默认值（关闭态也保留配置可读）', () => {
     expect(COLLAB_CONFIG_OFF.maxSubAgents).toBe(DEFAULT_MAX_SUB_AGENTS);
+  });
+});
+
+describe('resolveEffectiveCollabMode（v2.1.6 模式优先级）', () => {
+  it('内部覆盖优先（团队创建期间强制 team）', () => {
+    expect(resolveEffectiveCollabMode({
+      override: 'team', runtime: 'qa', enabled: true, configMode: 'qa',
+    })).toBe('team');
+  });
+
+  it('其次用 UI 同步值', () => {
+    expect(resolveEffectiveCollabMode({
+      override: null, runtime: 'team', enabled: true, configMode: 'qa',
+    })).toBe('team');
+  });
+
+  it('都没有且已启用 → 回落 expert（不是 qa，否则会把派发全拦掉）', () => {
+    expect(resolveEffectiveCollabMode({
+      override: null, runtime: null, enabled: true, configMode: 'qa',
+    })).toBe('expert');
+  });
+
+  it('未启用 → 用配置默认值', () => {
+    expect(resolveEffectiveCollabMode({
+      override: null, runtime: null, enabled: false, configMode: 'qa',
+    })).toBe('qa');
   });
 });

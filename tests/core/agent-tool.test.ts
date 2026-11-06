@@ -202,7 +202,9 @@ describe('AgentTool - success path', () => {
     );
 
     expect(res.ok).toBe(true);
-    expect(res.content).toMatch(/^<subagent_result type="Research" description="dig">/);
+    // v2.1 起会多一个 agent_id 属性（团队模式靠它回写成员）
+    expect(res.content).toMatch(/^<subagent_result type="Research" description="dig"/);
+    expect(res.content).toMatch(/agent_id="agent-[0-9a-f]+"/);
     expect(res.content).toMatch(/Summary text\./);
     expect(res.content).toMatch(/<\/subagent_result>/);
     expect(res.content).toMatch(/子代理回报/);
@@ -232,7 +234,123 @@ describe('AgentTool - success path', () => {
     // " → &quot; / < → &lt; / > → &gt;
     expect(res.content).toContain('&quot;');
     expect(res.content).toContain('&lt;tag&gt;');
-    expect(res.content).not.toMatch(/description="[^"]*"[^>]*"/); // 没有未转义的第二个 "
+    // description 属性值内部不得出现未转义的双引号（属性的右边界只能由那个闭合引号提供）
+    const descAttr = res.content.match(/description="([^"]*)"/);
+    expect(descAttr).not.toBeNull();
+    expect(descAttr![1]).not.toContain('"');
+  });
+});
+
+describe('AgentTool - onSpawned（v2.1 团队创建）', () => {
+  it('派发前回调，带稳定 agentId / 类型 / 描述 / resume', async () => {
+    const provider = new ScriptedProvider();
+    provider.push([
+      { type: 'text_delta', text: 'first run' },
+      { type: 'done', reason: 'stop' },
+    ]);
+    // resume 会再跑一轮
+    provider.push([
+      { type: 'text_delta', text: 'second run' },
+      { type: 'done', reason: 'stop' },
+    ]);
+
+    const spawned: Array<{ agentId: string; agentType: string; description: string }> = [];
+    const resumes: Array<(m: string) => Promise<{ summary: string; toolCalls: number }>> = [];
+    const tool = new AgentTool({
+      getRunnerDeps: () => buildDeps(provider),
+      onSpawned: ({ agentId, agentType, description, resume }) => {
+        spawned.push({ agentId, agentType, description });
+        resumes.push(resume);
+      },
+    });
+
+    const res = await tool.execute(
+      { subagent_type: 'Research', description: '支付拆分 — 后端工程师', prompt: '拆服务' },
+      buildCtx(),
+    );
+
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.agentId).toMatch(/^agent-[0-9a-f]{8}$/);
+    expect(spawned[0]!.agentType).toBe('Research');
+    expect(spawned[0]!.description).toBe('支付拆分 — 后端工程师');
+    // 结果里也带同一个 agentId，模型可据此 send_message 追问
+    expect(res.content).toContain(`agent_id="${spawned[0]!.agentId}"`);
+
+    // resume = 用新指令重跑一轮
+    const again = await resumes[0]!('继续看接口层');
+    expect(again.summary).toContain('second run');
+  });
+
+  it('回调抛错不影响派发', async () => {
+    const provider = new ScriptedProvider();
+    provider.push([
+      { type: 'text_delta', text: 'ok' },
+      { type: 'done', reason: 'stop' },
+    ]);
+    const tool = new AgentTool({
+      getRunnerDeps: () => buildDeps(provider),
+      onSpawned: () => {
+        throw new Error('callback boom');
+      },
+    });
+
+    const res = await tool.execute(
+      { subagent_type: 'Research', description: 'd', prompt: 'p' },
+      buildCtx(),
+    );
+    expect(res.ok).toBe(true);
+  });
+
+  it('未提供回调时也能正常跑', async () => {
+    const provider = new ScriptedProvider();
+    provider.push([
+      { type: 'text_delta', text: 'ok' },
+      { type: 'done', reason: 'stop' },
+    ]);
+    const tool = new AgentTool({ getRunnerDeps: () => buildDeps(provider) });
+    const res = await tool.execute(
+      { subagent_type: 'Research', description: 'd', prompt: 'p' },
+      buildCtx(),
+    );
+    expect(res.ok).toBe(true);
+  });
+});
+
+describe('AgentTool - guardSpawn（v2.1.2 数量上限）', () => {
+  it('守卫拒绝 → ok:false，不进入执行路径', async () => {
+    const provider = new ScriptedProvider();
+    // 故意不 push 脚本：一旦真的派发就会拿不到事件
+    const spawned: string[] = [];
+    const tool = new AgentTool({
+      getRunnerDeps: () => buildDeps(provider),
+      guardSpawn: () => ({ allowed: false, reason: '子智能体数量已达上限（3 个）' }),
+      onSpawned: ({ agentId }) => spawned.push(agentId),
+    });
+
+    const res = await tool.execute(
+      { subagent_type: 'Research', description: 'd', prompt: 'p' },
+      buildCtx(),
+    );
+    expect(res.ok).toBe(false);
+    expect(res.content).toContain('已达上限');
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('守卫放行 → 正常派发', async () => {
+    const provider = new ScriptedProvider();
+    provider.push([
+      { type: 'text_delta', text: 'ok' },
+      { type: 'done', reason: 'stop' },
+    ]);
+    const tool = new AgentTool({
+      getRunnerDeps: () => buildDeps(provider),
+      guardSpawn: () => ({ allowed: true }),
+    });
+    const res = await tool.execute(
+      { subagent_type: 'Research', description: 'd', prompt: 'p' },
+      buildCtx(),
+    );
+    expect(res.ok).toBe(true);
   });
 });
 

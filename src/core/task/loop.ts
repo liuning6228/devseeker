@@ -255,6 +255,18 @@ export interface TaskLoopConfig {
   systemPrompt: string;
   /** 可选：工作区根路径（工具执行需要） */
   workspaceRoot?: string;
+  /**
+   * 可选：调用方 agentId（v2.1.3）。主 loop 为 `'leader'`，子代理为 `agent-<hex>`。
+   * 透传到每次工具调用的 `ToolContext.agentId`，供 `send_message` 与发送守卫使用。
+   */
+  agentId?: string;
+  /**
+   * 可选：轮边界安全点回调（设计 §6.3 SP-1）。
+   *
+   * 返回非空文本时，作为一条 user 消息写入 history（与 `steerUser` 同型），
+   * 并 emit `steering_applied`。协作关闭时由面板直接不提供该回调（零开销）。
+   */
+  onSafePoint?: (turn: number) => string | null;
   /** 可选：最大循环次数，默认 150（rc.4 从 25 提升） */
   maxTurns?: number;
   /** 可选：外部发射事件（UI 消费） */
@@ -440,6 +452,10 @@ export class TaskLoop {
   private pendingSteering: string[] = [];
   /** 子代理能力策略（主 loop 不设） */
   private readonly delegate?: DelegateCapabilityPolicy;
+  /** v2.1.3 · 调用方 agentId（主 loop = 'leader'；子代理 = agent-<hex>） */
+  private readonly agentId?: string;
+  /** v2.1.3 · 轮边界安全点回调（设计 §6.3 SP-1） */
+  private readonly onSafePoint?: (turn: number) => string | null;
   private verificationState: VerificationState = 'NotEdited';
   private testPlan: TestPlan | undefined;
   private lastTestSummary: TestRunSummary | undefined;
@@ -562,6 +578,8 @@ export class TaskLoop {
     this.hookManager = cfg.hookManager;
     this.toolFilter = cfg.toolFilter;
     this.delegate = cfg.delegate;
+    this.agentId = cfg.agentId;
+    this.onSafePoint = cfg.onSafePoint;
     this.contextManager = cfg.contextManager;
     this.modelOverride = cfg.modelOverride;
     // M1-A · 采样参数：未配置时使用编码代理推荐值（0.2 / 0.95 / 16384）
@@ -959,6 +977,36 @@ export class TaskLoop {
     return true;
   }
 
+  /**
+   * v2.1.3 · SP-1 安全点：消费协作邮箱（设计 §6.3）。
+   *
+   * 为什么不在工具执行中调用：副作用进行中消费消息会打乱工具序列；
+   * 只有轮边界（本方法）是允许的消费点。
+   *
+   * 回调由面板提供：协作关闭时不提供 → 零开销。
+   */
+  private drainCollabSafePoint(turn: number): void {
+    if (!this.onSafePoint) return;
+    let text: string | null = null;
+    try {
+      text = this.onSafePoint(turn);
+    } catch (e) {
+      // 安全点失败不得打断主循环：消息留在队列，下一轮再试
+      log.warn({ err: String(e), turn }, 'TaskLoop: collab safe point failed');
+      return;
+    }
+    if (!text) return;
+    this.history.addUser(text);
+    this.lastUserInput = text;
+    this.emit({
+      type: 'steering_applied',
+      taskId: this.taskId,
+      count: 1,
+      text,
+    });
+    log.info({ taskId: this.taskId, turn }, 'TaskLoop: collab mailbox consumed at turn boundary');
+  }
+
   /** 是否还有未生效的 steering（panel 在任务收尾后据此决定是否续跑） */
   hasPendingSteering(): boolean {
     return this.pendingSteering.length > 0;
@@ -1060,6 +1108,11 @@ export class TaskLoop {
       // M7-1 · 运行中 steering：用户追加指令在下一轮开始前进入 history，
       // 排在便签之后、提醒之前 —— 提醒会追加到这条新 user 消息尾部，位置正确。
       this.drainSteering();
+
+      // v2.1.3 · SP-1：轮边界消费协作邮箱（设计 §6.3）。
+      // 放在 steering 之后、提醒之前：与用户追加指令同等待遇，
+      // 且提醒会追加到这条新 user 消息尾部，位置语义正确。
+      this.drainCollabSafePoint(turn);
 
       // M3.8 · 运行时提醒注入（stale todo / 身份保护等；每轮 LLM 调用前检查）
       this.injectRuntimeReminders();
@@ -1811,6 +1864,7 @@ export class TaskLoop {
         workspaceRoot: this.workspaceRoot,
         signal,
         taskId: this.taskId,
+        ...(this.agentId ? { agentId: this.agentId } : {}),
         fileStateCache: this.fileStateCache,
         onOutput: (output: string) => {
           toolOutputBuffer += output;

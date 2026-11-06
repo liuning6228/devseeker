@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { parseOrgPlan, renderPlanMessage } from '../../src/core/collab/prompts.js';
+import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../../src/core/collab/prompts.js';
 
 const CTX = { teamId: 'alpha', maxSubAgents: 12, now: 1000 };
 
@@ -112,5 +112,45 @@ describe('renderPlanMessage（可导出文本，FR-8）', () => {
     const text = renderPlanMessage(plan);
     expect(text).toContain('回复「可以」我就创建');
     expect(text).toContain('不要前端');
+  });
+});
+
+describe('renderTeamPhaseSection（v2.1.8 阶段约束注入）', () => {
+  it('非团队模式 → 空串（零注入，关闭态零变化）', () => {
+    for (const mode of ['qa', 'expert'] as const) {
+      expect(renderTeamPhaseSection({ mode, phase: 'requirement', maxSubAgents: 12 }), mode)
+        .toBe('');
+    }
+  });
+
+  it('团队模式但无团队 → 空串', () => {
+    expect(renderTeamPhaseSection({ mode: 'team', maxSubAgents: 12 })).toBe('');
+  });
+
+  it('requirement → 只澄清需求、禁止提方案/建人，并带数量上限', () => {
+    const s = renderTeamPhaseSection({ mode: 'team', phase: 'requirement', maxSubAgents: 7 });
+    expect(s).toContain('需求沟通');
+    expect(s).toContain('禁止');
+    expect(s).toContain('7');
+  });
+
+  it('planning → 等审批、禁止创建子智能体', () => {
+    const s = renderTeamPhaseSection({ mode: 'team', phase: 'planning', maxSubAgents: 12 });
+    expect(s).toContain('待审批方案');
+    expect(s).toContain('禁止创建子智能体');
+  });
+
+  it('executing → 写由 Leader 独占 + 提示 report_progress', () => {
+    const s = renderTeamPhaseSection({ mode: 'team', phase: 'executing', maxSubAgents: 12 });
+    expect(s).toContain('执行中');
+    expect(s).toContain('写操作由你独占');
+    expect(s).toContain('report_progress');
+  });
+
+  it('三个阶段互不相同（避免阶段约束互相覆盖）', () => {
+    const a = renderTeamPhaseSection({ mode: 'team', phase: 'requirement', maxSubAgents: 12 });
+    const b = renderTeamPhaseSection({ mode: 'team', phase: 'planning', maxSubAgents: 12 });
+    const c = renderTeamPhaseSection({ mode: 'team', phase: 'executing', maxSubAgents: 12 });
+    expect(new Set([a, b, c]).size).toBe(3);
   });
 });

@@ -99,6 +99,9 @@ export function renderTaskContextSection(records: readonly MemoryRecord[]): stri
     'expert_experience',
     'learned_skill_experience',
     'common_pitfalls_experience',
+    // v2.1 · 任务连续性：让新会话知道「上次做到哪 / 改过哪些文件 / 还差什么」
+    // （写入见 memory/task-continuity.ts；类别定义见 categories.ts:51）
+    'history_task_workflow',
   ]);
 
   const candidates = records.filter(

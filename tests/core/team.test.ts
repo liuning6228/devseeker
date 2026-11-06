@@ -15,6 +15,7 @@ import {
   isExecutablePlan,
   markClarified,
   MAX_DELEGATION_DEPTH,
+  pickPendingMemberIndex,
   revisePlan,
   type OrgPlan,
   type TeamSnapshot,
@@ -182,5 +183,50 @@ describe('isExecutablePlan', () => {
 
   it('空目标 → false', () => {
     expect(isExecutablePlan({ ...PLAN, goal: '   ' })).toBe(false);
+  });
+});
+
+describe('pickPendingMemberIndex（v2.1 agentId 回写匹配）', () => {
+  const members = [
+    { id: 'member-t-1', name: '支付拆分', role: '后端工程师', state: 'pending' as const },
+    { id: 'member-t-2', name: '接口联调', role: '前端工程师', state: 'pending' as const },
+  ];
+
+  it('description 含 role → 优先按 role 命中', () => {
+    expect(pickPendingMemberIndex(members, '某个任务 — 前端工程师')).toBe(1);
+  });
+
+  it('role 不命中但含 name → 按 name 命中', () => {
+    expect(pickPendingMemberIndex(members, '支付拆分 的调研')).toBe(0);
+  });
+
+  it('role 优先于 name（两者都命中时取 role 对应的人）', () => {
+    // description 同时含 name（支付拆分）与 role（前端工程师）→ role 优先
+    expect(pickPendingMemberIndex(members, '支付拆分 — 前端工程师')).toBe(1);
+  });
+
+  it('都不命中 → 认领第一个 pending（宁可认错也不能不认）', () => {
+    expect(pickPendingMemberIndex(members, '完全无关的描述')).toBe(0);
+  });
+
+  it('已 active 的成员不会被再次认领', () => {
+    const mixed = [
+      { id: 'agent-x', name: '支付拆分', role: '后端工程师', state: 'active' as const },
+      { id: 'member-t-2', name: '接口联调', role: '前端工程师', state: 'pending' as const },
+    ];
+    expect(pickPendingMemberIndex(mixed, '支付拆分')).toBe(1);
+  });
+
+  it('无 pending 成员 → -1', () => {
+    const allActive = members.map((m) => ({ ...m, state: 'active' as const }));
+    expect(pickPendingMemberIndex(allActive, '支付拆分')).toBe(-1);
+  });
+
+  it('空描述 → 只走兜底（第一个 pending）', () => {
+    expect(pickPendingMemberIndex(members, '')).toBe(0);
+  });
+
+  it('空列表 → -1', () => {
+    expect(pickPendingMemberIndex([], 'x')).toBe(-1);
   });
 });

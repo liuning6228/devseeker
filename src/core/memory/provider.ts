@@ -65,6 +65,20 @@ export interface IMemoryProvider {
     scope?: MemoryScope;
   }): Promise<MemoryRecord>;
 
+  /**
+   * 系统沉淀写入（可选）：允许写 `SYSTEM_CATEGORIES`（如 `history_task_workflow`）。
+   *
+   * 与 `create()` 的区别：跳过「可写类别」校验。未实现该方法的 provider 由
+   * 调用方当作「不支持」处理（返回 undefined），不报错。
+   */
+  createSystem?(input: {
+    title: string;
+    content: string;
+    category: string;
+    keywords: string[];
+    scope?: MemoryScope;
+  }): Promise<MemoryRecord>;
+
   /** 更新记忆 */
   update(id: string, patch: {
     title?: string;
@@ -161,6 +175,23 @@ export class MemoryManager {
     scope?: MemoryScope;
   }): Promise<MemoryRecord> {
     return this.builtin.create(input);
+  }
+
+  /**
+   * v2.1 · 系统沉淀写入。
+   *
+   * 返回 `undefined` 表示当前 provider 不支持（外部 provider 未实现）。
+   * 调用方据此降级，不做错误处理。
+   */
+  async createSystem(input: {
+    title: string;
+    content: string;
+    category: string;
+    keywords: string[];
+    scope?: MemoryScope;
+  }): Promise<MemoryRecord | undefined> {
+    if (!this.builtin.createSystem) return undefined;
+    return this.builtin.createSystem(input);
   }
 
   async update(id: string, patch: {

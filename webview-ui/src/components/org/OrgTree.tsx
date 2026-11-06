@@ -34,6 +34,14 @@ export interface OrgTreeProps {
   readonly onStartPlanning?: (teamId: string) => void;
   /** 导出协作记录（FR-9.3） */
   readonly onExport?: () => void;
+  /**
+   * v2.2.0 · 删除团队（FR-13）。
+   *
+   * 不弹二次确认对话框（Webview 内模态成本高且易误触），而是在团队行放一个
+   * 小号 ×：单击即发请求，宿主在执行中会拒绝并把原因回推成提示。
+   * 删除是**不可逆**的（会连带清线程），所以按钮只在鼠标悬停时显现。
+   */
+  readonly onDeleteTeam?: (teamId: string) => void;
   /** 点 agent 节点筛选线程（AC-6.2.3）；传 null 解除筛选 */
   readonly onSelectAgent?: (agentName: string | null) => void;
   /** 当前筛选的 agent（高亮） */
@@ -53,9 +61,11 @@ const PHASE_COLOR: Record<TeamSnapshotPayload['phase'], string> = {
 };
 
 export function OrgTree({
-  teams, currentTeamId, onCreate, onStartPlanning, onExport, onSelectAgent, selectedAgent,
+  teams, currentTeamId, onCreate, onStartPlanning, onExport, onSelectAgent, selectedAgent, onDeleteTeam,
 }: OrgTreeProps): JSX.Element {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  /** v2.2.0 · 鼠标悬停中的团队（决定 × 是否显示） */
+  const [hoverTeam, setHoverTeam] = useState<string | null>(null);
   /** 新建团队的输入态 */
   const [creating, setCreating] = useState(false);
   const [draftName, setDraftName] = useState('');
@@ -136,6 +146,8 @@ export function OrgTree({
           <div key={t.teamId} role="treeitem" aria-expanded={open}>
             {/* 团队行 */}
             <div
+              onMouseEnter={() => setHoverTeam(t.teamId)}
+              onMouseLeave={() => setHoverTeam((cur) => (cur === t.teamId ? null : cur))}
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -168,6 +180,35 @@ export function OrgTree({
               <span style={{ marginLeft: 'auto', fontSize: 10, opacity: 0.6, flexShrink: 0, color: PHASE_COLOR[t.phase] }}>
                 {PHASE_LABEL[t.phase]}
               </span>
+              {onDeleteTeam && hoverTeam === t.teamId && (
+                <span
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`删除团队 ${t.name}`}
+                  title="删除团队（连带清除该团队的窗口与进度）"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteTeam(t.teamId);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.stopPropagation();
+                      onDeleteTeam(t.teamId);
+                    }
+                  }}
+                  style={{
+                    cursor: 'pointer',
+                    flexShrink: 0,
+                    width: 14,
+                    textAlign: 'center',
+                    fontSize: 11,
+                    opacity: 0.6,
+                    color: 'var(--vscode-errorForeground, #f14c4c)',
+                  }}
+                >
+                  ×
+                </span>
+              )}
             </div>
 
             {open && (

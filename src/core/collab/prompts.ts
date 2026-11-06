@@ -7,18 +7,23 @@
 /**
  * 团队组建的 prompt 模板（FR-2 四阶段）。
  *
- * 三段 prompt 对应三个阶段：
- * | 阶段 | prompt | 约束 |
+ * | 阶段 | 提供方式 | 约束 |
  * |---|---|---|
- * | requirement | `REQUIREMENT_SYSTEM` | **只澄清需求，不提方案**（说了就是越界） |
- * | planning | `buildPlanPrompt()` | 输出**严格 JSON** 的 `OrgPlan`，可直接解析 |
- * | planning（审批后） | `FEEDBACK_SYSTEM` | 规则优先，LLM 只兜底长尾表达 |
+ * | requirement / planning / executing | `renderTeamPhaseSection()` | **按阶段注入 system prompt** |
+ * | planning（生成方案） | `buildPlanPrompt()` | 输出**严格 JSON** 的 `OrgPlan`，可直接解析 |
  *
- * 为什么规则优先：`feedback.ts` 的规则能覆盖 90% 表达且**零延迟零成本**；
- * LLM 只处理「规则判为 ambiguous 但用户其实说清楚了」的长尾（如大段自由描述）。
+ * ## 为什么没有「反馈判定」的 system prompt
+ *
+ * 早期版本这里还写了一份 `FEEDBACK_SYSTEM`（让模型把用户回复分成
+ * approve / adjust / ambiguous / silent）。但 `feedback.ts` 的纯规则已覆盖
+ * 设计要求的两条硬不变量（混合信号→adjust、模糊→ambiguous），
+ * 而 LLM 兜底路径**从未实现**，那份 prompt 属于永远发不出去的字符串。
+ * 与其留一份误导后来者的死模板，不如删掉：
+ * 真要做 LLM 兜底时，应同时改 `evaluateFeedback()` 的签名与调用点。
  */
 
-import type { OrgPlan } from './team.js';
+import type { OrgPlan, TeamPhase } from './team.js';
+import type { CollabMode } from '../../shared/protocol.js';
 
 /** 需求沟通阶段的 system prompt */
 export const REQUIREMENT_SYSTEM = `你是团队的主智能体，当前处于「需求沟通」阶段。
@@ -45,22 +50,46 @@ export const REQUIREMENT_SYSTEM = `你是团队的主智能体，当前处于「
 提示方式：一句话说明还差什么，或告诉用户可以点「开始组建」。
 **不要催**——用户没准备好就继续等。`;
 
-/** 反馈判定阶段的 system prompt（规则判不了时调用） */
-export const FEEDBACK_SYSTEM = `你在判断用户对一份组织架构方案的反馈属于哪一类。
+/**
+ * 按团队当前阶段生成要注入 system prompt 的段落。
+ *
+ * 关闭协作 / 非团队模式 / 无团队 → 返回空串（零注入，关闭态零变化）。
+ *
+ * 为什么放在 system prompt 而不是消息里：阶段是**全局约束**
+ * （比如 requirement 阶段禁止提方案），放在消息里会被后续对话冲淡。
+ */
+export function renderTeamPhaseSection(input: {
+  readonly mode: CollabMode;
+  readonly phase?: TeamPhase;
+  readonly maxSubAgents: number;
+}): string {
+  if (input.mode !== 'team' || !input.phase) return '';
 
-## 四类（必须选一个）
+  switch (input.phase) {
+    case 'requirement':
+      return `${REQUIREMENT_SYSTEM}\n\n## 当前团队上限\n\n子智能体数量上限为 ${input.maxSubAgents}（不含你自己）。`;
 
-- approve：明确同意执行（"可以"、"就按这个"、"创建吧"）
-- adjust：要求修改（"不要前端"、"加一个测试"、"改成 2 个"）
-- ambiguous：无法确定（"嗯…"、"是不是有点多"、"再想想"）
-- silent：没有回复
+    case 'planning':
+      return `你是团队的主智能体，当前处于「待审批方案」阶段。
 
-## 硬规则
+- 用户已点「开始组建」，你的**上一轮已输出组织架构方案**；
+- 等用户明确回复：批准 → 进入执行；调整 → 输出 v+1 的新方案；
+- **本阶段禁止创建子智能体**（批准后才由系统发起创建任务）；
+- 用户拒绝或模糊时保持现状，不要自己作主往下走。`;
 
-1. **同时含同意与修改 → 一律 adjust**。例："可以，但是前端先别动" → adjust。
-   忽略其中的修改会做错事。
-2. **绝不允许把模糊判成 approve**。拿不准就选 ambiguous。
-3. 只输出 JSON：{"kind":"approve"|"adjust"|"ambiguous"|"silent","instruction":"原文（仅 adjust 时）"}`;
+    case 'executing':
+      return `你是团队的主智能体，当前处于「执行中」阶段。
+
+- 按已批准的组织架构方案分工推进，**不要重复创建已在方案中的角色**；
+- 子智能体只做调研/验证，**写操作由你独占**（子代理拿不到编辑工具）；
+- 子代理的请示进你的邮箱，由你裁决（FR-2.5），不要让用户拍板实现细节；
+- 在关键节点（子任务完成 / 阶段切换 / 阻塞已裁决 / 开始与结束）
+  调用 report_progress 向用户汇报整体进度。`;
+
+    default:
+      return '';
+  }
+}
 
 /**
  * 构造「生成组织架构方案」的 prompt。

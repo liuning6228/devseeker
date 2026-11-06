@@ -157,6 +157,14 @@ export interface RunSubagentOptions {
   mode?: 'fork' | 'fresh';
 
   /**
+   * v2.1.3 · 本次子代理的稳定 agentId（由 `Agent` 工具生成）。
+   *
+   * 透传给子代理 loop → `ToolContext.agentId`，并作为邮箱消费的身份。
+   * 未传时不注入（行为与旧版一致）。
+   */
+  agentId?: string;
+
+  /**
    * Phase 5 Phase D · Fork 上下文快照。
    * 当 mode='fork' 时必传。包含父进程的完整消息历史快照。
    * 子代理将以此作为对话前缀，保证 API 请求前缀 byte 一致。
@@ -390,6 +398,11 @@ export async function runSubagent(
       systemPrompt: effectiveSystemPrompt,
       ...(deps.workspaceRoot ? { workspaceRoot: deps.workspaceRoot } : {}),
       ...(deps.modelOverride ? { modelOverride: deps.modelOverride } : {}),
+      // v2.1.3 · 身份透传（ToolContext.agentId）。
+      // 注意：**不给子代理装 SP-1 安全点** —— 发给子代理的消息是
+      // `send_message` 里 `await resume()` 同步投递的，再让它消费邮箱会把
+      // 已经处理过的消息在下次运行时重注入一遍。邮箱消费只属于主 loop。
+      ...(opts.agentId ? { agentId: opts.agentId } : {}),
       maxTurns: def.maxTurns,
       onEvent: collect,
       toolFilter,

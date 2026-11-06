@@ -336,4 +336,22 @@ export class BuiltinMemoryProvider implements IMemoryProvider {
       this.initialized = true;
     }
   }
+
+  /**
+   * v2.1 · 系统沉淀写入（允许 `SYSTEM_CATEGORIES`）。
+   *
+   * 任务连续性（`history_task_workflow`）与协作线程摘要
+   * （`task_summary_experience`）都走这里 —— 它们由框架自动产出，
+   * 不应受「工具层只允许写可写类别」的约束。
+   */
+  async createSystem(input: {
+    title: string;
+    content: string;
+    category: string;
+    keywords: string[];
+    scope?: MemoryScope;
+  }): Promise<MemoryRecord> {
+    await this.ensureLoaded();
+    return this.store.createSystem(input);
+  }
 }

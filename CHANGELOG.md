@@ -5,6 +5,527 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-11-06
+
+发布汇总版本：自 2.0.2 起的协作链路修复与 FR 补齐随本版本一并发布。
+
+包含的批次（详细变更见下方各小节）：
+
+| 版本 | 主题 |
+|---|---|
+| 2.1.0 | 长程记忆与重启恢复（在飞标记、任务连续性、线程沉淀） |
+| 2.1.1–2.1.2 | 团队创建“点了没反应”三层根因修复 + 设计条款全链路对齐 |
+| 2.1.3–2.1.6 | 三处设计缺口接线（ToolContext.agentId / SP-1 / Mailbox）+ 评审回归修复 |
+| 2.1.7–2.1.8 | FR-7 进度汇报接线 + 进度快照落库 + 阶段约束注入 |
+| 2.1.9 | FR-8.3 主智能体待处理徽标 |
+| 2.2.0 | 删除团队 UI + 级联清理 |
+| 2.2.1 | FR-8.2 分页与序号空洞补拉（并修正首屏取最老一页的缺陷） |
+
+### 明确不做
+
+并行 / `SessionRuntime` 方向：Q-8=A 已否决，需先改设计决议。
+
+## [2.2.1] - 2026-11-06
+
+补齐 FR-8.2 的分页与空洞补拉，并修正一个**首屏看错端**的真实缺陷。
+
+### Fixed · 首屏拿到的是最老一页，不是最新一页
+
+原实现 `store.getMessages(threadKey, { limit: 200 })` 是 `seq > 0 ORDER BY seq ASC`，
+对超过 200 条的线程，打开窗口看到的是**最早**的 200 条，最新的消息看不到。
+现改为 `ThreadStore.getPage()`：首屏走 `beforeSeq = total + 1`，取最新一页。
+
+### Added · 纯函数模块 `src/core/collab/thread-gap.ts`
+
+- `findSeqGaps(seqs, {expectedStart, expectedEnd})`：返回闭区间缺失段；
+  支持前导/尾部缺口（只看相邻差值会漏掉“最前面从没加载”和“最后几条没到”）。
+- `resolveMessageWindow({totalSeq, page, afterSeq, beforeSeq, limit})`：决定本次查哪一段；
+  首屏取最新一页，`limit` 夹到 `[1, page]`。
+- `mergeBySeq(existing, incoming)`：按 `seq` 去重合并升序（幂等重拉不重复）。
+- `THREAD_MESSAGE_PAGE = 200`。
+
+### Added · 增量拉取协议
+
+- `get_thread_messages` 支持 `afterSeq` / `beforeSeq` / `limit`。
+- 新响应 `ThreadMessagesPayload { threadKey, mode:'replace'|'append', messages, totalCount, hasMoreBefore }`；
+  `ThreadMessagePayload` 增加 `seq`。
+- `ThreadStore.getPage()`：只给 `afterSeq` 时**升序**取“接下来 N 条”，给 `beforeSeq` 时降序取最新页再反转。
+  （初版两条路径都按 DESC 取，测试立即暴露 11..13 被取成 18..20。）
+
+### Added · 前端（FR-8.1 R2 / FR-8.2 R3/R4）
+
+- `App` 维护 `threadMessagesRef` 内存镜像：
+  - `replace` 替换、`append` 合并；
+  - **收到后自动算空洞并补拉**（只补中间/尾部缺口，前导缺口交给用户手动加载）；
+  - `pendingGapRef` 去重，避免重复请求同一段。
+- `ThreadView` 顶部新增「加载更早的消息」按钮（`hasMoreBefore` 为真时显示）。
+- `ThreadList` 条目在 `hasMore` 时显示 `…`，tooltip 说明“共 N 条，打开后按需加载”。
+- `ThreadSummaryPayload.hasMore`：`messageCount > 200` 即标记，**不在快照里推全量**。
+
+### 测试
+
+- 新增 `tests/core/thread-gap.test.ts`（21：空洞边界、窗口解析、合并去重）
+- `thread-store.test.ts` +5（首屏最新页、更早分页、增量段、空线程、升序返回）
+- 全量回归：**278 个测试文件、4004 个用例通过**（2 skipped）
+
+## [2.2.0] - 2026-11-06
+
+新增**删除团队**的 UI 交互与完整级联清理（FR-13 多团队）。
+
+### 背景
+
+多团队已经能建、能切换，但没有删除入口：建错了只能“忽视它”，侧栏永远挂着。
+而删团队不能只删一行 `teams`：线程、邮箱、@ 义务、进度快照都是它的下游。
+
+### Added · UI
+
+- `OrgTree` 团队行新增 **×** 按钮：
+  - **仅在鼠标悬停时显现**（删除不可逆，不给常驻误点）；
+  - 键盘可达（`role=button` + Enter/Space）；
+  - `aria-label="删除团队 <名>"`，红色（`--vscode-errorForeground`）。
+- 链路：`OrgTree` → `SessionDrawer.onDeleteTeam` → `App` 补上 `sessionId` →
+  `postToHost({ type:'delete_team', sessionId, teamId })`。
+
+### Added · 宿主删除语义
+
+- 协议新增入站 `delete_team`。
+- `panel.handleDeleteTeam()`：
+  1. **执行中拒绝**：“任务正在执行，请先停止后再删除团队”
+     （与 EX-3「降级先暂停」同构，避免删正在被写的对象）；
+  2. 级联删除该团队参与的**所有线程**（`user--leader` + 参与者含 Leader/成员的
+     agent-agent/群聊），以及每条线程的 `mailboxes` / `mention_obligations` /
+     `thread_messages` / `threads`；
+  3. 清沉淀水位（`collab.mem.seq.<threadKey>`）与进度快照（`progress.<teamId>`）
+     及内存 `lastProgress`；
+  4. 删除 `teams` 行，记一条 `phase_change → deleted` 工作事件，刷新侧栏。
+- 新增 `ThreadStore.deleteThread(threadKey)`：单事务、先子表后主表，
+  与按会话批删的 `deleteSession` 区分，**只删一个团队不影响同会话其它团队**。
+
+### 测试
+
+- `thread-store.test.ts` +2（只删目标线程、兄弟线程四张表不受影响；删不存在不抛错）
+- 全量回归：**277 个测试文件、3978 个用例通过**（2 skipped）
+
+## [2.1.9] - 2026-11-06
+
+补最后一个可感知性缺口：**主智能体邮箱待处理消息没有 UI 提示**。
+
+### 问题
+
+子智能体发给 Leader 的请示进 `mailboxes`，但只在**主 loop 的轮边界**被消费。
+Leader 空闲时这些消息会一直躺着，而侧栏只显示一条线程消息——
+用户看不出「Leader 还没看到」，以为已经处理了。
+
+### Added
+
+- **`Mailbox.pendingByThread(agentId)`**：按线程统计 `queued` 条数（`delivered` 不算——
+  它已被安全点取走，算进去会让徽标永远消不掉）。
+- **协议 `collab_inbox`**（`CollabInboxPayload`）：`{sessionId, leaderPending, byThread}`。
+- **panel `pushCollabInbox()`**：挂在 `pushTeams()` 与 `drainAgentMailbox()` 消费后；
+  **计数未变则不推**（`lastInboxTotal` 去重，避免每轮刷屏）。
+- **侧栏徽标**：`SessionDrawer` 在组织架构 Tab 顶部显示「主智能体待处理 N」（>99 显示 99+）。
+  按 FR-8.3 R5：**不 Toast、不发声、不闪烁**。
+
+### 测试
+
+- `mailbox.test.ts` +4（空态、按线程分组降序、`delivered` 不计入、跨 agent 隔离）
+- 全量回归：**277 个测试文件、3976 个用例通过**（2 skipped）
+
+## [2.1.8] - 2026-11-06
+
+收尾 v2.1.7 遗留的两项：进度快照持久化、两个死 prompt 导出的处理。
+
+### Added · 进度快照持久化（设计 §6.11）
+
+- `progress.ts` 新增：`PROGRESS_META_PREFIX` / `progressMetaKey` /
+  `serializeProgressReport` / `parseProgressReport` /
+  `saveProgressSnapshot` / `readProgressSnapshot` /
+  `clearProgressSnapshot` / `clearAllProgressSnapshots`。
+  **复用 `meta` 表（键 `progress.<teamId>`），零 schema 变更**。
+- panel：`publishProgress()` 推送前落库；`pushTeams()` 尾部调
+  `restoreProgressSnapshots()`（只在 `lastProgress` 缺失时读一次，幂等）——
+  重启 / 新窗口后进度区不再退回空白。
+- 清理：删会话时连带删该会话各团队的进度快照；清历史时 `clearAllProgressSnapshots()`。
+  同时补上 **`TeamStore.deleteAll()`** —— 之前清历史不删 `teams`，侧栏重拉旧团队会“复活”。
+
+### Changed · `REQUIREMENT_SYSTEM` 接上，`FEEDBACK_SYSTEM` 删除
+
+- **接上**：新增 `renderTeamPhaseSection({mode, phase, maxSubAgents})`，在
+  `buildSystemPrompt()` 末尾按团队当前阶段注入：
+  - `requirement` → 只澄清需求、禁止提方案/建人，并告知数量上限（FR-2.6 R4 / FR-2.7 R1）；
+  - `planning` → 等用户批准/调整，禁止创建子智能体；
+  - `executing` → 写由 Leader 独占、子代理请示由 Leader 裁决、提示 `report_progress`。
+  非团队模式 / 无团队 → 空串（零注入，关闭态零变化）。
+  在此之前，`REQUIREMENT_SYSTEM` 是死导出：阶段有了，模型却从没被告知阶段约束。
+- **删除** `FEEDBACK_SYSTEM`：它描述的 LLM 兜底判定路径从未实现
+  （`feedback.ts` 是纯规则），属永远发不出去的字符串。文件头已记录理由。
+
+### 测试
+
+- `progress.test.ts` +13（序列化/反序列化、夹取与截断、非法输入、meta 键、
+  真 SQLite 往返、会话不匹配、单删/全删）
+- `prompts.test.ts` +6（`renderTeamPhaseSection` 三阶段 + 零注入 + 互不相同）
+- `team-store.test.ts` +2（`deleteAll`）
+- 全量回归：**277 个测试文件、3972 个用例通过**（2 skipped）
+
+## [2.1.7] - 2026-11-06
+
+放弃并行方向，改为把现有串行链路按设计目标补全。本轮补上 **FR-7 团队进度汇报**
+（设计 §6.11）——它此前只有一处硬编码的 0%，`progress.ts` 的
+`shouldPublish()` / `trimSummary()` / 4 条估算规则全部零调用。
+
+### Added · `report_progress` 工具（FR-7 / 设计 §6.11）
+
+- 新增 `src/core/tools/report_progress.ts`，`safetyLevel: 'read_only'`，参数 `percent`(0–100) + `summary`。
+- **估算规则内联到工具描述**（模型可见）——设计要求的“规则注入主智能体 prompt”落地：
+  ① 按权重不按数量；② 允许下调；③ 不 ±2% 抖动；④ 无进展保持原值。
+  同时在描述里明确“只在子任务完成/阶段切换/阻塞裁决/开始结束调用”，
+  禁止每次工具调用与每轮调用。
+- 回调 `onReport` 返回 `{ok:false, reason}` 时把原因回给模型（不静默丢弃）。
+
+### Added · 进度推送接线
+
+- `panel.publishProgress(sessionId, teamId, {percent, summary, reason})`：
+  夹取值 → `trimSummary` → `shouldPublish(prev, next)` 节流 → `progress_snapshot`。
+- `panel.reportTeamProgress()`：只在**有执行中团队**时接受上报，并置位 `progressReportedForTask`。
+- `panel.finalizeTeamProgress()`：任务收尾时若 Leader 本轮未上报，补一条
+  “本轮任务结束（Leader 未上报进度）”，**不覆盖** Leader 自己的文案。
+- 方案批准时的硬编码 0% 改为走 `publishProgress(..., reason:'started')`。
+
+### Changed · `ProgressReason` 扩展
+
+- 补 `'started'` / `'finished'`（设计 §6.11 的“任务开始/结束需更新”）。
+- 关键节点集合抽成 `KEY_NODE_REASONS = {started, finished, phase_change, plan_change, agent_blocked}`，
+  这些原因无视节流直接推送。
+
+### 测试
+
+- 新增 `tests/core/report-progress.test.ts`（8：校验 / 字符串数字兼容 / ok:false / 抛错）
+- `tests/core/progress.test.ts` +5（started/finished 关键节点、回退也推、节流边界）
+- 全量回归：**277 个测试文件、3954 个用例通过**（2 skipped）
+
+### 本轮明确的取舍
+
+- **不做并行**：Q-8=A（`agent-team-requirements.md:1290-1296`）已否决；
+  本轮的“优化”全部落在串行链路的完成度上。
+- **进度不自动推导**：设计明确“进度是主智能体的总结，不是聚合”，
+  所以宿主不根据子代理完成数自己算百分比；未上报时只用兜底文案。
+
+## [2.1.6] - 2026-11-06
+
+继续梳理协作链路，修 1 个真实缺陷、补 1 个逻辑漏洞、清 3 处死代码。
+
+### Fixed · 会话级状态未重置
+
+`AntiOscillation`（去重表 / 对聊计数 / 挂起 / inform 与 replan 配额）与
+`OutboundRateCounter`（60s 出站计数）都是**纯内存**状态，但从未在会话切换时清空。
+后果：新建会话后可能因“同一条消息 5 分钟内已发过”被莫名拦住；
+上一个会话的对聊挂起会带到新会话。
+
+新增 `resetCollabRuntimeState()`，在 `handleNewSession` / `handleLoadSession` /
+`handleClearHistory` 三处调用（同时重置 30s 义务扫描时间戳）。
+
+### Fixed · 专家模式派发无上限
+
+`guardCollabSpawn` 之前只在**有团队**时计数；专家模式下通常没有团队 →
+`currentCount` 恒为 0，`maxSubAgents` 形同虚设，Leader 可无限派发。
+
+改为分口径计数：
+- 团队模式 → 只数 `state === 'active'` 的成员；
+- 专家模式（无团队）→ 用 `continuableRegistry.listActive()` 在册数。
+
+### Changed · 模式解析抽成纯函数
+
+`effectiveCollabMode()` 的逻辑提为 `config.ts` 的 `resolveEffectiveCollabMode()`：
+优先级 **内部覆盖 > UI 同步 > 默认**；其中“默认”在启用时回落 `expert`（与 UI 一致），
+而非 `qa` —— 这正是 v2.1.4 修过的 B3 类故障的根因。抽成纯函数后可单测。
+
+### Removed · 死代码
+
+- `SendMessageDeps.registerContinuableAgent` / `unregisterContinuableAgent`：
+  全仓零调用（真正入口是 `AgentTool.onSpawned`）。
+- `CollabBridge` 的 `rollbackDelivered`：返回 0 的空实现，零调用。
+
+### 测试
+
+- `collab-config.test.ts` +4（`resolveEffectiveCollabMode` 四种优先级）
+- 全量回归：**276 个测试文件、3941 个用例通过**（2 skipped）
+
+### 仍然存在的取舍
+
+- `drainAgentMailbox` 每轮会新建 `Mailbox` / `ThreadStore` / `CollabBridge`：
+  三者都是无状态薄包装，分配开销相对一次 LLM 调用可忽略，故不做缓存（避免引入失效风险）。
+- `Mailbox.digest()` 当前无生产调用点，仅作为将来 tool-boundary 降级的 API 保留（有单测覆盖）。
+
+## [2.1.5] - 2026-11-06
+
+按审查建议收尾三项遗留：消除 drain 双实现、mailbox 事件驱动 GC、义务扫描 30s 节流。
+
+### Changed · 消除双实现
+
+- **`CollabBridge` 成为唯一 drain 入口**：`panel.drainAgentMailbox` 不再自己拼注入块，改为
+  构造 `CollabBridge` 并调 `buildSteering(agentId, turn, { allowPriorities })`。
+  - `buildSteering` 新增第三参（优先级白名单 / 批次上限 / 合并窗口可覆盖）；
+  - 返回值新增 `skippedChatter` / `dropped` / `hasInform`；
+  - 内部走 `ContextBudgeter.pack`，**panel 不再引用 `ChatInjectionItem`**；
+  - sticky（replan/handoff）判定收拢到 bridge 内部。
+  这样“两套 drain 抢同一张表”的隐患消除，且 drain 逻辑重新变得可单测。
+
+### Added · mailbox GC（设计 §6.9 的“无定时器”折中）
+
+- `Mailbox.gc({ now, settledTtlMs?, staleQueuedTtlMs?, maxSettledPerAgent? })`：
+  - 清 `consumed` / `digested` 且超过 7 天的行；
+  - 清长期（默认 24h）未消费的 **P3**；
+  - 每 agent 已结算行超 500 条时删最旧的（`ORDER BY ... DESC, entry_id DESC` 保证确定性）。
+  - **不动 `queued` 的 P0/P1/P2** —— 清了等于静默丢消息。
+- 调用点：面板 `ready`（启动）与任务收尾各一次（不加定时器，契约 C6）。
+
+### Added · 义务扫描节流
+
+- `maybeSweepObligations(sessionId, now)`：挂在 **SP-1 安全点**上，按 30s 时间戳节流。
+  这实现了设计 §6.9 `setInterval(30s)` 的语义，但不注册定时器（C6）。
+  至此义务扫描有四个时机：启动 / 每 30s 轮边界 / 任务收尾 / 侧栏拉数据。
+
+### 测试
+
+- `mailbox.test.ts` +4（`gc` 三类清理 + 空态；含“P1 queued 永不因超期被删”断言）
+- `collab-bridge.test.ts` +3（`allowPriorities` 扩展到 P2、`hasInform` 真假、sticky 全文保留）
+- 全量回归：**276 个测试文件、3937 个用例通过**（2 skipped）
+
+### 设计偏离说明（正式记录）
+
+- 设计 §6.9 写的 `setInterval(30s)` 与契约 C6「不注册新定时器」直接冲突。
+  本期选择遵守 C6，用「安全点 + 30s 时间戳节流」达成等价语义。
+  若后续需要严格定时，应先修改 C6 再改实现。
+
+## [2.1.4] - 2026-11-06
+
+v2.1.2 / v2.1.3 的代码审查修复：3 个阻塞级 BUG + 6 个 SHOULD FIX。
+全部集中在 `panel.ts` 的协作守卫层（唯一没有单测覆盖的一层）。
+
+### Fixed · 阻塞级
+
+| # | 问题 | 后果 | 修复 |
+|---|---|---|---|
+| B1 | 发送守卫的 `teamMemberIds` 只含方案成员，而团队快照里的 Leader 是 `leader-team-xxx`、工具层却用 `'leader'` | 团队模式下**每一条子→主消息都被拒**（作用域检查），请示链路完全断 | 引入 `LEADER_ALIASES`（`leader`/`main`/`主智能体`/`team.leaderId`）并入作用域 |
+| B2 | `canConsumeInform` 每轮都被调用（含空批次）→ 第 4 轮起配额耗尽；随后 `digest(['P2','P3'])` 把消息改成 `digested` | 工具已报“已投递”，消息却**永远不被读** | 改为 `peekInformQuota`（只读）+ `recordInformConsume`（真取到 P2 才扣）；**删除 digest 降级**，配额用尽时 P2 留队列等下个窗口 |
+| B3 | webview 本地默认 `expert`，但挂载时从未下发 `collab_mode_switch`，宿主 `runtimeCollabMode` 为 null → `cfg.mode` 恒 `'qa'` | 用户看到“专家”，宿主按“只读问答”**拦掉所有 Agent 派发** | `App.tsx` 挂载即同步一次协作模式 |
+
+### Fixed · 重要
+
+- **S1 同一条消息投两次**：`onMessageSent` 的 `blocked` 分支仍在 `steerUser`，与新的邮箱+SP-1 叠加。已删除该调用，只保留审计事件。
+- **S2 去重表先写后判**：`isDuplicate()` 在作用域/频率/义务三闸之前执行，被拒后 5 分钟内无法重试。已把去重移到所有闸之后。
+- **S3 XML 截断破损**：`renderChatInjection` 按字符 `slice` 会切出半截 `<msg>`。改为**逐条累加**：超预算整条丢弃并注 `<!-- 另 N 条… -->`；仅当第一条就超时才截它的正文。
+- **S4 数量守卫算错口径**：统计的是“方案成员数”（`claimPendingMember` 只改 id、不改长度），方案成员数 == `maxSubAgents` 时**每一个都拒**，额外派发也永不受限。改为只数 `state === 'active'`。
+- **S5 分工消息永不消费**：`ensureLeaderThread` 的 `recipientIds` 用的是 `leader-team-xxx`，而消费侧只 drain `'leader'` → 团队创建引导语与分工表**必然永久停在 queued**。改为写 `'leader'`。
+- **S6 对聊刹车几乎不触发**：`isAck` 误用「无 @」判定，绝大多数往返不计数；`exceeded` 也没有真正挂起。改为 `isAck = impact === 'no-op'`，并新增 `pausePair/isPairPaused`（5 分钟真实阻断），只上报一次。
+
+### Changed
+
+- **`blocked` / `replan` 消息改落 `P1`**：先判 impact 再定优先级，避免被 P2 消费配额延迟。
+- `guardCollabSpawn` 的 `maxDepth` 改用常量 `MAX_DELEGATION_DEPTH`（原为字面量 `1`）。
+- `ensureLeaderThread` 增加 `collab.enabled` 短路（契约 C8）。
+- 线程消息的 `receiver.role` 不再硬编码 `worker`：收件人是 Leader 时记 `main`。
+- `renderChatInjection` 对**正文**做 XML 转义，防止正文里的 `</chat_injection>` 提前闭合边界。
+
+### 测试
+
+- `anti-oscillation.test.ts` +7（peek/record 不空扣、turn=1 不空窗、pausePair 全部分支）
+- `context-budget.test.ts` +2 / 改 1（单条截正文仍闭合、多条整条丢弃、正文转义）
+- 全量回归：**276 个测试文件、3930 个用例通过**（2 skipped）
+
+### 仍存在（已知取舍）
+
+- `CollabBridge` 仍未接线（`panel.drainAgentMailbox` 是另一套 drain 实现），两者将来同时接线会抢同一张表的消息。
+- `mailboxes` 陈旧行无 GC（删除会话/清历史已级联清理）。
+- 设计 §6.9 的 `setInterval(30s)` 未采用（契约 C6）。
+
+## [2.1.3] - 2026-11-06
+
+补齐 v2.1.2 遗留的三处设计缺口（§6.2/§6.3 Mailbox 与安全点、§6.6 防震荡、§6.7 上下文预算）
+以及它们共同的前置：`ToolContext.agentId`。
+
+### Added
+
+- **`ToolContext.agentId`**（设计 §7.2 前提）：
+  - `TaskLoopConfig.agentId` 透传到每次工具调用；主 loop = `'leader'`，
+    子代理 = `agent-<8位hex>`（由 `Agent` 工具生成并经 `RunSubagentOptions.agentId` 透传）；
+  - `SendMessageTool` 用它作为真实发送者：`onMessageSent` / `guardSend` 均新增 `from`；
+  - 线程消息的 `sender` 不再一律记为 `leader`，子→子/子→主归属正确。
+- **`src/core/collab/anti-oscillation.ts`**（设计 §6.6，6 项机制）：
+  合并窗口（800ms，供 Mailbox 复用）、同源去重（5min）、P2 消费配额（每 10 轮 3 次）、
+  replan 配额（10min 3 次）、对聊刹车（同一对 agent 连续往返 4 次 → 挂起上报，ack 不计数）、
+  单 agent 未完成义务上限（5 条）。全部纯内存 + 调用方传入 `now`（不注册定时器，契约 C6）。
+- **`src/core/collab/context-budget.ts`**（设计 §6.7）：
+  `compressChatItems()` 按固定 4 步压缩（P3 → 计数、P2 → 首句+末句、P1 → 全文、
+  replan/handoff → 永久全文）；`renderChatInjection()` 输出设计规定的 `<chat_injection>` XML；
+  `ContextBudgeter.pack()` 只产出 chat 注入、work 原样返回（工作侧压缩仍归 `ContextManager`，避免双重压缩）。
+
+### Changed
+
+- **SP-1 安全点落地（设计 §6.3）**：`TaskLoopConfig.onSafePoint` 在每轮边界（steering 之后、
+  提醒之前）调用；返回文本写入 `history` 并 emit `steering_applied`；抛错不打断主循环。
+  - **只给主 loop 装安全点**：`drainAgentMailbox('leader', turn)` 消费 leader 邮箱；
+    子代理的消息是 `await resume()` 同步投递的，再让它消费邮箱会把已处理的消息重注入；
+  - **`send_message` 发给 leader 不再直接 `steerUser`**，改为“写邮箱 → 下一轮边界消费”，
+    避免同一条消息被投两次（之前 `mailboxes` 只写不读，现在 leader 侧真正在读）。
+- **`CollabBridge` 输出改为 XML**：`buildSteering()` 现在产出 `<chat_injection>`（设计 §6.7），
+  纯文本形态降级为兜底。
+- **发送路径接入防震荡**：去重（5min）、义务上限在 `guardCollabSend()` 里前置拦截；
+  对聊刹车与 replan 配额在 `onMessageSent` 里计数，超限转 `blocker` / 降级为记录。
+
+### 测试
+
+- 新增 `tests/core/anti-oscillation.test.ts`（16）、`context-budget.test.ts`（15）、
+  `loop-safe-point.test.ts`（4）；`collab-bridge.test.ts` 按 XML 格式修正 3 个断言。
+- 全量回归：**276 个测试文件、3921 个用例通过**（2 skipped）。
+
+### 仍未覆盖
+
+- `mailboxes` 表的长期清理：现依赖删除会话/清历史时的级联删除（v2.1.0 已加），
+  但**未消费的陈旧条目**仍会在库里累积（无 GC）。
+- 设计 §6.9 写的 `setInterval(30s)` 未采用（契约 C6）：义务扫描仍靠启动/轮末/侧栏三个时机。
+
+## [2.1.2] - 2026-11-05
+
+按设计文档（`docs/plans/agent-team-requirements.md` / `agent-team-architecture-design.md`）
+逐条对齐协作链路，修复 5 处“设计与实现脱节”的根因。
+
+### 根因与修复
+
+| # | 设计条款 | 修复前 | 修复后 |
+|---|---|---|---|
+| 1 | §8.2 `collab_mode_switch`；§7.5.2 `mode` | 协议无此消息，`readCollabConfig().mode` 恒为 `'qa'`，所有 `can()` 跑到只读 | 新增 `collab_mode_switch` 消息；panel 持有 `runtimeCollabMode`，统一走 `effectiveCollabMode()` |
+| 2 | §7.2 子代理过滤 ctx 应为 `role: 'worker'` | `delegateContext` 写死 `role:'main', depth:0`，团队期间子代理被当 Leader（可递归派生 / 建群） | 改为 `role:'worker', depth:1`：`send_message` 仍可用，派生/建群被拦 |
+| 3 | FR-11.1 R4 + §7.2 `MODE_ALLOW.expert` 含 `agent`/`create_agent` | `expert.canSpawn = false`，专家模式无法派生 | `canSpawn = true`；同时在 `can()` 加“worker 永不可派生”第二道闸 |
+| 4 | FR-12.2 / §7.5.3 数量守卫 | `guardCreateSubAgent` **全仓零调用**，`maxSubAgents` 不生效 | `AgentTool` 新增 `guardSpawn`，panel 注入（只数 worker，不含 Leader） |
+| 5 | §7.3 发送守卫 6 条 | `guardSend` **全仓零调用**，频率/长度/作用域/子直连用户全部失效 | `SendMessageTool` 新增 `guardSend`，panel 注入（`OutboundRateCounter` 60s 窗口） |
+| 6 | §6.10 确认后事务性动作 | 建团队只写 `teams` 一行，无 `user--leader` 线程、无分工消息 | 新增 `ensureLeaderThread()`：建线程 + 写系统消息；方案批准时再写分工表 |
+
+### 关键细节
+
+- `effectiveCollabMode()` 优先级：内部覆盖（团队创建）> UI 选择 > 配置默认；
+  所有 `can()` / 守卫 / `delegateContext` 统一走它，不再各处拼 `?? cfg.mode`。
+- 发送守卫先守后发：被拦的消息**不调用 `resume`、不落库**（避免“守了但照发”）。
+- 数量守卫在参数校验之后、两条执行路径之前，超限直接把理由回给模型。
+- 团队创建时的引导消息与方案批准后的分工消息都落在 `user--leader` 线程，作为可审计的分工记录（设计 §6.10）。
+
+### 测试
+
+- 新增 `tests/core/send-message-guard.test.ts`（4）
+- `tests/core/agent-tool.test.ts` +2（guardSpawn 拒/放行）
+- `tests/core/mode-permissions.test.ts` 按设计修正 2 个旧断言（专家可派生 + 深度守卫仍生效）
+- 全量回归：**273 个测试文件、3886 个用例通过**（2 skipped）
+
+### 未覆盖（已在评审报告 §4 记录）
+
+- `mailbox` / `collab-bridge` 仍未接线（设计 §6.3 SP-1 未实现）：当前子→主消息走 `steerUser` 裸调；
+  `mailboxes` 表只写不读。
+- `anti-oscillation`（§6.6）、`context-budget`（§6.7）模块缺失，EX-12「4 个来回挂起」无法满足。
+- `ToolContext` 仍无 `agentId`：`send_message` 的 sender 一律记为 `leader`，子→子消息归属不准确。
+
+## [2.1.1] - 2026-11-05
+
+修复「创建团队后点『创建』，实际什么都没创建」。
+
+### 根因（三层，逐层可验证）
+
+1. **指令指错了工具**：方案批准后的任务让 Leader “用 `create_agent` 工具创建 N 个子智能体”，
+   但 `create_agent`（`src/core/tools/create_agent.ts`）**只写 `.devseeker/agents/<slug>/AGENT.md`
+   自定义子代理模板，不会启动任何实例**。它也没有 `subagent_type` 参数
+   （`additionalProperties: false`），而提示词却让模型传 —— 连参数校验都过不了。
+2. **agentId 无处回写**：`claimPendingMember` 唯一调用点在 `registerContinuableAgent` 回调里，
+   而该回调在全仓库**零调用点** → 团队成员永远停在占位 id `member-<teamId>-N` / `pending`，
+   组织架构树显示「计划中」＝用户看到的「没创建」。
+3. **子代理结果不带身份**：`<subagent_result>` 没有 `agent_id`，模型即使派发成功也无从追问。
+
+### Fixed
+
+- **改为真派发**：方案批准后的任务改为「用 `Agent` 工具在同一轮并行派发」，
+  `subagent_type` 用 `Research`（内置只读子代理），`description` 固定写成 `<成员名> — <角色>`，
+  并明确告知“不要用 `create_agent`”。
+- **`AgentTool` 新增 `onSpawned` 回调**（同步 + 后台外的两条路径都接）：
+  派发前生成稳定 `agentId`（`agent-<8位hex>`），把 `{agentId, agentType, description, resume}`
+  交给上层。回调抛错不影响派发。
+- **结果带 `agent_id`**：`formatSubagentResult` 在 `<subagent_result>` 上输出 `agent_id="..."`，
+  模型可据此 `send_message` 追问。
+- **团队创建真正落地**：panel 的 `onSpawned` 做两件事——
+  ① `claimPendingMember` 把成员从 `pending` 回写成真实 agentId（组织架构树立刻 active）；
+  ② `continuableRegistry.register` 登记 `resume`，`send_message` 发给团队成员不再报「未找到子代理」。
+- **匹配规则抽成纯函数**：`team.ts` 新增 `pickPendingMemberIndex(members, description)`
+  （role 优先 → name → 兜底第一个 pending），替换 panel 里的内联逻辑，可单测。
+
+### 测试
+
+- `tests/core/team.test.ts` +8（`pickPendingMemberIndex` 全部分支）
+- `tests/core/agent-tool.test.ts` +3（onSpawned 携带 id/resume、回调抛错不阻断、未提供回调正常）；
+  原成功路径用例改为断言 `agent_id` 属性存在。
+- 全量回归：**272 个测试文件、3880 个用例通过**（2 skipped）。
+
+## [2.1.0] - 2026-11-05
+
+长程记忆 + 重启恢复。**不含并行**（并行已被设计决议否决，见下）。
+
+### 为什么不做并行
+
+| 决议 | 出处 |
+|---|---|
+| Q-8 = A：本期仍为单 TaskLoop 内调度，视觉可并列，**实际串行推进**；B（真并行）依赖另一份方案 | `docs/plans/agent-team-requirements.md:1290-1296` |
+| OOS-1：多面板/多窗口属另一份方案 | 同上 `:1167` |
+| design:129：不假设任何并行能力已具备；若要落地应挂 `SessionRuntime`，而不是另起一套 | `docs/plans/agent-team-architecture-design.md:129` |
+
+且 `parallel-sessions-plan.md` §9-§13 声称落地的 `session-runtime.ts` / `SessionTabs.tsx` /
+`runtime-center-view.ts` / `devSeeker.parallel.*` 在本仓库**零代码**（`git log --all` 全历史为空）。
+
+### Added · 重启恢复
+
+- **在飞任务标记**（`src/core/session/inflight.ts`）：`startTask` 发车时写 `meta.inflight.task`，
+  崩溃重启后弹提示「上次任务被中断」并可一键回到该会话。**只提示，不自动续跑**
+  （与 `tryRestoreLatestSession()` 的「不自动打开会话」决策一致），24h 过期或会话已删则静默清除。
+- **中断轮消息保底**：发车时先把本轮用户输入写进 `sessions.messages`。
+  先前 `persistCurrentSession` 只在任务 `finally` 执行，宿主被 kill 时整轮消失。
+- **`@` 义务扫描补两个触发点**：`ready`（启动）与任务收尾。先前只在侧栏 `get_teams` 时扫描，
+  从没人打开侧栏则过期义务永远不上报。仍**不注册定时器**（契约 C6）。
+- **协作数据级联清理**：`ThreadStore.deleteSession()` / `deleteAll()`，删会话与清历史时一并清
+  `threads / thread_messages / mailboxes / mention_obligations / work_events` 及团队记录。
+  先前只删 `sessions`，其余五张表成为孤儿行，且 `mailboxes` 全仓无任何删除路径。
+
+### Added · 长程记忆
+
+- **任务连续性记忆**（`src/core/memory/task-continuity.ts`）：任务收尾写一条
+  `history_task_workflow` 系统类别记录（目标 / 改动文件 / 未完成项）。
+  注入侧不改 prompt：`renderTaskContextSection()` 已把该类别纳入候选，
+  由既有链路 `panel → builder.taskContext` 生效。新增开关 `devSeeker.memory.taskContinuity`（默认 true）。
+- **协作线程沉淀**（`src/core/collab/thread-memory.ts`）：线程静默后写一条
+  `task_summary_experience` 记忆（开场 / 收尾 / 参与人 / 条数），`search_memory` 可检索。
+  幂等靠 `threads.seq` 与 `meta.collab.mem.seq.<threadKey>` 水位比较，不跟踪脏标记、不加定时器。
+- **本会话新记忆当轮可见**：`syncTurn` 写入后打布尔标记，下一轮构建 prompt 时用实时列表
+  覆盖一次记忆树骨架（仅标题级），不破坏 L0 冻结快照设计。
+
+### Changed
+
+- `IMemoryProvider` / `MemoryManager` / `BuiltinMemoryProvider` 新增 `createSystem()`
+  （可选方法，未实现的 provider 返回 `undefined` 并由调用方降级），
+  让系统沉淀类别不再被「工具层只允许写可写类别」挡住。
+- `sqlite-db.ts` 新增 `deleteMetaString()` helper。
+- `overview.ts` 的 `TASK_CONTEXT_CATEGORIES` 加入 `history_task_workflow`（仍受 top-2 上限约束）。
+
+### 数据库
+
+**不新增表、不改 `CURRENT_SCHEMA_VERSION`（仍为 4）。** 在飞标记与沉淀水位全部复用 `meta` 表。
+
+### 测试
+
+- 新增 `tests/core/inflight-task.test.ts`（22）、`task-continuity.test.ts`（27）、
+  `thread-memory.test.ts`（20），`thread-store.test.ts` 扩 `deleteSession` / `deleteAll`（+4）。
+- 全量回归：**272 个测试文件、3869 个用例通过**（2 skipped）。
+
+### Docs
+
+- 新增 `docs/plans/V2.1-MEMORY-RECOVERY.md`（本版方案）。
+- 新增 `docs/plans/V2.1-PLAN-REVIEW-V2.md`（逐行核验的评审报告）。
+- `docs/plans/V2.1-PARALLEL-MEMORY-RECOVERY.md` 标记为**已作废**（并行部分驳回）。
+
 ## [2.0.2] - 2026-11-05
 
 **回退 2.0.1**：那次修复方向错了。

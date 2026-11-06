@@ -54,6 +54,17 @@ export interface ToolContext {
   taskId: string;
   /** 调用的具体 tool_call_id（来自 LLM） */
   toolCallId: string;
+  /**
+   * 调用方 agentId（v2.1.3 · 设计 §7.2 前提）。
+   *
+   * - 主 loop 为 `'leader'`；
+   * - 子代理为 `agent-<hex>`（由 `Agent` 工具生成并透传）。
+   *
+   * 为什么必须有：`send_message` 的发送者、@ 义务的 issuer、发送守卫的
+   * 频率计账都需要真实身份。之前缺失导致所有 agent 间消息 sender 一律记为
+   * `leader`，子→子消息归属完全错位。
+   */
+  agentId?: string;
   /** §8.11.2 · 文件变更冲突检测缓存；undefined 时不检测 */
   fileStateCache?: FileStateCache;
   /**

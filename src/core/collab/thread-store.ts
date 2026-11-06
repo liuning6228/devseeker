@@ -276,6 +276,45 @@ export class ThreadStore {
     return rows.map((r) => JSON.parse(r.payload) as ChatMessage);
   }
 
+  /**
+   * v2.2.1 · 分页读取（FR-8.2）—— 支持「最新一页 / 更早一页 / 增量」。
+   *
+   * 与 `getMessages` 的区别：那个是 `seq > afterSeq` 升序取前 N 条（适合补洞），
+   * 但首屏需要的是**最新**一页。旧实现用 `getMessages({limit:200})` 取首屏，
+   * 长会话看到的反而是最老的 200 条——这是真实缺陷。
+   *
+   * @returns `hasMoreBefore`：更早的历史是否还有（UI 据此显示“按需加载”）
+   */
+  getPage(
+    threadKey: string,
+    opts: { afterSeq?: number; beforeSeq?: number; limit: number },
+  ): { messages: ChatMessage[]; hasMoreBefore: boolean } {
+    const after = opts.afterSeq ?? 0;
+    const before = opts.beforeSeq ?? Number.MAX_SAFE_INTEGER;
+    const limit = Math.max(1, Math.floor(opts.limit));
+
+    // 方向决定排序：
+    // - 只给 afterSeq（空洞补拉/增量）→ 升序取「接下来的 N 条」；
+    // - 给 beforeSeq（首屏/更早一页）→ 降序取「最新的 N 条」再反转。
+    // 两者都逆着取会拿到错的区间（曾把 11..13 取成 18..20）。
+    const ascending = opts.afterSeq !== undefined && opts.beforeSeq === undefined;
+    const rows = this.db
+      .prepare(
+        `SELECT payload FROM thread_messages
+          WHERE thread_key = ? AND seq > ? AND seq < ?
+          ORDER BY seq ${ascending ? 'ASC' : 'DESC'}
+          LIMIT ?`,
+      )
+      .all(threadKey, after, before, limit) as MessageRow[];
+
+    const parsed = rows.map((r) => JSON.parse(r.payload) as ChatMessage);
+    const messages = ascending ? parsed : parsed.sort((a, b) => a.seq - b.seq);
+
+    const firstSeq = messages[0]?.seq ?? 0;
+    const hasMoreBefore = messages.length > 0 && firstSeq > 1;
+    return { messages, hasMoreBefore };
+  }
+
   /** 取单条消息（CollabBridge 拼接 steering 文本用） */
   getMessage(threadKey: string, messageId: string): ChatMessage | undefined {
     const row = this.db
@@ -300,5 +339,86 @@ export class ThreadStore {
       .prepare(`SELECT COUNT(*) AS n FROM thread_messages WHERE thread_key = ?`)
       .get(threadKey) as { n: number } | undefined;
     return row?.n ?? 0;
+  }
+
+  /**
+   * v2.1 · 删除某会话的全部协作数据。
+   *
+   * 背景：`sqlite-session-store.deleteSession()` 只删 `sessions` 表，
+   * `threads / thread_messages / mailboxes / mention_obligations / work_events`
+   * 会全部变成孤儿行；而 `mailboxes` 从来没有任何清理路径（全仓无
+   * `DELETE FROM mailboxes`），只能无界增长。
+   *
+   * 删除顺序：先子表后父表，且在同一事务内完成 —— 任何一步失败都整体回滚，
+   * 宁可留着数据，也不要留半套孤儿行。
+   *
+   * @returns 被删除的 thread 数（调用方据此记日志）
+   */
+  deleteSession(sessionId: string): number {
+    const threads = this.db
+      .prepare(`SELECT thread_key FROM threads WHERE session_id = ?`)
+      .all(sessionId) as Array<{ thread_key: string }>;
+    if (threads.length === 0) return 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const delByThread = (sql: string) => {
+        const stmt = this.db.prepare(sql);
+        for (const t of threads) stmt.run(t.thread_key);
+      };
+      delByThread(`DELETE FROM mailboxes WHERE thread_key = ?`);
+      delByThread(`DELETE FROM mention_obligations WHERE thread_key = ?`);
+      delByThread(`DELETE FROM thread_messages WHERE thread_key = ?`);
+      const delThreads = this.db.prepare(`DELETE FROM threads WHERE session_id = ?`);
+      delThreads.run(sessionId);
+      this.db.prepare(`DELETE FROM work_events WHERE session_id = ?`).run(sessionId);
+      this.db.exec('COMMIT');
+      return threads.length;
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch { /* rollback best effort */ }
+      throw e;
+    }
+  }
+
+  /**
+   * v2.2.0 · 删除单个线程（删团队时用）。
+   *
+   * 与 `deleteSession` 的区别：那个按会话批删；这个按 `threadKey` 精确删，
+   * 用于「只删一个团队，不影响同会话的其它团队」。同一事务内先子表后主表。
+   */
+  deleteThread(threadKey: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`DELETE FROM mailboxes WHERE thread_key = ?`).run(threadKey);
+      this.db.prepare(`DELETE FROM mention_obligations WHERE thread_key = ?`).run(threadKey);
+      this.db.prepare(`DELETE FROM thread_messages WHERE thread_key = ?`).run(threadKey);
+      this.db.prepare(`DELETE FROM threads WHERE thread_key = ?`).run(threadKey);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch { /* rollback best effort */ }
+      throw e;
+    }
+  }
+
+  /** v2.1 · 清空全部协作数据（「清除所有会话历史」用） */
+  deleteAll(): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec(`DELETE FROM mailboxes`);
+      this.db.exec(`DELETE FROM mention_obligations`);
+      this.db.exec(`DELETE FROM thread_messages`);
+      this.db.exec(`DELETE FROM threads`);
+      this.db.exec(`DELETE FROM work_events`);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch { /* rollback best effort */ }
+      throw e;
+    }
   }
 }

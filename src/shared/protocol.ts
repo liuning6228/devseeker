@@ -257,6 +257,17 @@ export type WebviewInboundMessage =
   | { type: 'delete_session'; sessionId: string }
   | { type: 'set_preferred_provider'; providerId: string | null }
   | { type: 'set_mode'; mode: 'agent' | 'plan' | 'debug' | 'ask' }
+  /**
+   * v2.1.2 · 协作模式切换（设计 §8.2）。
+   *
+   * 与 `set_mode` 分工：`set_mode` 管**工作模式**（agent/plan/debug/ask，
+   * 决定主 loop 的工具白名单）；本消息管**协作模式**（qa/expert/team，
+   * 决定 `can()` 能力矩阵与发送守卫）。
+   *
+   * 之前缺失这条链路，导致 `readCollabConfig().mode` 永远停在默认 `'qa'`，
+   * 所有协作权限判定都跑在“只读问答”上。
+   */
+  | { type: 'collab_mode_switch'; mode: CollabMode }
   /** W7b4b · ask_user_question 用户回复 */
   | {
       type: 'ask_question_response';
@@ -423,9 +434,25 @@ export type WebviewInboundMessage =
   /** 拉取团队列表 */
   | { type: 'get_teams'; sessionId: string }
   /** 拉取某窗口的消息（点开窗口时） */
-  | { type: 'get_thread_messages'; threadKey: string }
+  | {
+    type: 'get_thread_messages';
+    threadKey: string;
+    /** v2.2.1 · 增量：只取 seq 大于它的（空洞补拉） */
+    afterSeq?: number;
+    /** v2.2.1 · 向更早方向分页：只取 seq 小于它的 */
+    beforeSeq?: number;
+    /** v2.2.1 · 本页条数（默认 200） */
+    limit?: number;
+  }
   /** 导出协作记录为 JSONL（FR-9.3） */
-  | { type: 'export_collab'; sessionId: string };
+  | { type: 'export_collab'; sessionId: string }
+  /**
+   * v2.2.0 · 删除团队（FR-13 多团队）。
+   *
+   * 宿主会级联清理：团队行 + 该团队参与的线程 + 进度快照。
+   * 任务执行中会被拒绝（避免删掉正在跑的东西）。
+   */
+  | { type: 'delete_team'; sessionId: string; teamId: string };
 
 // ─────────── Todo（W7e4 ·   todo_write 对齐） ───────────
 
@@ -583,15 +610,39 @@ export interface ThreadSummaryPayload {
   /** 最后一条正文摘要（≤ 60 字） */
   readonly lastText: string;
   readonly lastTs: number;
+  /**
+   * v2.2.1 · 是否还有更早的历史需要按需加载（FR-8.1 R2 / FR-8.2 R4）。
+   *
+   * `messageCount > THREAD_MESSAGE_PAGE` 时为 true。侧栏据此提示“按需加载”，
+   * 而不是在快照里把全量消息推一遍。
+   */
+  readonly hasMore: boolean;
 }
 
 /** 线程消息（窗口详情视图用） */
 export interface ThreadMessagePayload {
   readonly messageId: string;
+  /** v2.2.1 · 单调递增序号（前端算空洞 / 排序用） */
+  readonly seq: number;
   readonly senderId: string;
   readonly senderName: string;
   readonly text: string;
   readonly ts: number;
+}
+
+/** v2.2.1 · 线程消息分页响应（FR-8.2） */
+export interface ThreadMessagesPayload {
+  readonly threadKey: string;
+  /**
+   * `replace` = 首屏 / 重载（清空后渲染）；
+   * `append` = 增量（空洞补拉、加载更早），前端按 `seq` 去重合并。
+   */
+  readonly mode: 'replace' | 'append';
+  readonly messages: readonly ThreadMessagePayload[];
+  /** 该线程消息总条数（= `threads.seq`） */
+  readonly totalCount: number;
+  /** 更早的历史是否还有 */
+  readonly hasMoreBefore: boolean;
 }
 
 /** 工作事件（时间线「工作」泳道） */
@@ -613,6 +664,20 @@ export interface ProgressSnapshotPayload {
   /** 一句话（≤60 字） */
   readonly summary: string;
   readonly updatedAt: number;
+}
+
+/**
+ * v2.1.9 · 协作收件箱快照（宿主 → webview）。
+ *
+ * 为什么要推：主智能体空闲时，子代理发来的请示会静静躺在 `mailboxes`
+ * 里，直到下一次任务第 1 轮才被消费。用户看侧栏只看到一条线程消息，
+ * 不知道「Leader 还没看到」。按 FR-8.3「侧栏可见、不弹窗」给出计数。
+ */
+export interface CollabInboxPayload {
+  readonly sessionId: string;
+  /** Leader 邮箱中 `queued` 的条数（不含已取批的 delivered） */
+  readonly leaderPending: number;
+  readonly byThread: ReadonlyArray<{ threadKey: string; count: number }>;
 }
 
 /** 反馈处理结果（宿主 → webview，用于 Toast/追问卡片） */
@@ -1006,13 +1071,15 @@ export type WebviewOutboundMessage =
   /** 线程列表快照（有 agent 间消息时推送） */
   | { type: 'threads_snapshot'; sessionId: string; threads: readonly ThreadSummaryPayload[] }
   /** 某窗口的消息列表（回推 get_thread_messages） */
-  | { type: 'thread_messages'; threadKey: string; messages: readonly ThreadMessagePayload[] }
+  | { type: 'thread_messages'; payload: ThreadMessagesPayload }
   /** 方案出炉（Leader 输出后推送，前端渲染 org_plan 卡片） */
   | { type: 'team_plan_ready'; teamId: string; plan: OrgPlanPayload; text: string }
   /** 反馈处理结果（决定 create / revise / clarify / hold） */
   | { type: 'team_feedback_result'; payload: TeamFeedbackResultPayload }
   /** 团队进度（FR-7：只在关键节点推送） */
   | { type: 'progress_snapshot'; payload: ProgressSnapshotPayload }
+  /** v2.1.9 · 协作收件箱（Leader 待处理消息数，侧栏徽标数据源） */
+  | { type: 'collab_inbox'; payload: CollabInboxPayload }
   /** 工作事件列表（时间线「工作」泳道数据源） */
   | { type: 'work_events_snapshot'; sessionId: string; events: readonly WorkEventPayload[] }
   /** 导出完成（FR-9.3）：dir = 产物目录，供 UI 提示/打开 */

@@ -58,9 +58,11 @@ import type { DebugTier } from '../core/router/reasoning-probe.js';
 import { getCostTrackerRef, type CostTrackerRef } from '../core/cost/shared.js';
 import { applyGeneralPref, readGeneralPrefs, pickConfigTarget } from '../ui/general-prefs.js';
 import { readCollabConfig, writeCollabConfig } from '../ui/collab-config.js';
+import { resolveEffectiveCollabMode } from '../core/collab/config.js';
 import { TeamStore } from '../core/collab/team-store.js';
 import { ThreadStore } from '../core/collab/thread-store.js';
 import { deriveThreadKey } from '../core/collab/thread-key.js';
+import { resolveMessageWindow, THREAD_MESSAGE_PAGE } from '../core/collab/thread-gap.js';
 import { WorkEventStore, makeEventId } from '../core/collab/work-event-store.js';
 import type { WorkEventType } from '../core/collab/types.js';
 import {
@@ -68,12 +70,31 @@ import {
   beginPlanning,
   buildClarifyCandidates,
   canTransition,
+  guardCreateSubAgent,
   markClarified,
+  MAX_DELEGATION_DEPTH,
+  pickPendingMemberIndex,
   revisePlan,
   type TeamSnapshot,
 } from '../core/collab/team.js';
+import { guardSend, OutboundRateCounter } from '../core/collab/send-guard.js';
+import { AntiOscillation } from '../core/collab/anti-oscillation.js';
+import { ContextBudgeter } from '../core/collab/context-budget.js';
+import { Mailbox } from '../core/collab/mailbox.js';
+import { CollabBridge } from '../core/collab/collab-bridge.js';
 import { evaluateFeedback } from '../core/collab/feedback.js';
-import { classifyImpact } from '../core/collab/chat-impact.js';
+import {
+  clampPercent,
+  clearAllProgressSnapshots,
+  clearProgressSnapshot,
+  readProgressSnapshot,
+  saveProgressSnapshot,
+  shouldPublish,
+  trimSummary,
+  type ProgressReason,
+  type ProgressReport,
+} from '../core/collab/progress.js';
+import { classifyImpact, serializeImpact } from '../core/collab/chat-impact.js';
 import { exportCollab, describeExport } from '../core/collab/export.js';
 import {
   MentionObligationStore,
@@ -81,7 +102,7 @@ import {
   MENTION_TIMEOUT_MS,
 } from '../core/collab/mention-obligation.js';
 import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js';
-import { parseOrgPlan, renderPlanMessage } from '../core/collab/prompts.js';
+import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../core/collab/prompts.js';
 import { UsageJsonlStore } from '../core/cost/usage-store.js';
 import { createOnce } from '../core/util/once.js';
 import {
@@ -148,6 +169,7 @@ import {
   GetRepoMapTool,
   SecurityScanTool,
   TodoWriteTool,
+  ReportProgressTool,
 } from '../core/tools/index.js';
 // M7-5 · 交接门：push/publish/deploy 审批前置本地密钥扫描
 import { matchHandoffCommand } from '../core/security/handoff.js';
@@ -189,10 +211,24 @@ import { GraphIndex, GraphSearchSource } from '../core/index/graph-index.js';
 import { GraphFileSync, buildGraphIndex } from '../core/index/graph-sync.js';
 import { buildRepoMap } from '../core/index/repo-map.js';
 import { defaultIndexSqlitePath } from '../core/storage/sqlite-db.js';
+import {
+  buildInflightTask,
+  clearInflightTask,
+  inflightPromptMessage,
+  readInflightTask,
+  shouldPromptInflight,
+  writeInflightTask,
+} from '../core/session/inflight.js';
 import { KnowledgeIndex } from '../core/knowledge/index.js';
 import { VSCodeLspBridge, type LspBridge } from '../core/lsp/index.js';
 import { VSCodeProblemsBridge, type ProblemsBridge } from '../core/problems/index.js';
 import { MemoryManager, MemoryStore, BuiltinMemoryProvider, enhanceWithVectorMatch, renderTaskContextSection, buildFrozenSnapshot, PrefetchEngine } from '../core/memory/index.js';
+import { writeTaskContinuity } from '../core/memory/task-continuity.js';
+import {
+  clearAllSedimentedSeqs,
+  clearSedimentedSeq,
+  flushThreadMemory,
+} from '../core/collab/thread-memory.js';
 import { buildMemoryTreeBlock } from '../core/memory/explore-inject.js';
 import { buildCodeHintsBlock, buildKnowledgeHintsBlock, type HintHit } from '../core/index/context-hints.js';
 import { expandHits, formatExpansionBlock } from '../core/index/hit-expansion.js';
@@ -356,6 +392,34 @@ export class DualMindChatPanel {
    * 必然是 team 行为；不覆盖会被 `canSpawn=false` 拦住。
    */
   private collabModeOverride: 'qa' | 'expert' | 'team' | null = null;
+  /**
+   * v2.1.2 · 运行中的协作模式（设计 §8.2 `collab_mode_switch`）。
+   *
+   * 优先级：`collabModeOverride`（团队创建等内部流程）> `runtimeCollabMode`（UI 选择）
+   * > `readCollabConfig().mode`（配置默认值，恒为 'qa'）。
+   *
+   * 为什么必须存在：`readCollabConfig()` 是纯函数，`mode` 没有对应配置项，
+   * 不补这条链路的话所有 `can()` 判定永远跑在 `qa`（只读）。
+   */
+  private runtimeCollabMode: 'qa' | 'expert' | 'team' | null = null;
+  /** v2.1.2 · 发送频率计数器（设计 §7.3 守卫③），按 sender id 统计 60s 窗口 */
+  private readonly outboundCounter = new OutboundRateCounter();
+  /** v2.1.3 · 防震荡状态机（设计 §6.6） */
+  private readonly antiOscillation = new AntiOscillation();
+  /** v2.1.3 · 上下文预算打包（设计 §6.7）：聊天消息 → 尾部注入块 */
+  private readonly contextBudgeter = new ContextBudgeter();
+  /** v2.1.4 · 义务扫描上次执行时间（30s 节流，不注册定时器） */
+  private lastObligationSweepAt = 0;
+  /**
+   * v2.1.7 · 团队进度的「上次已推送快照」（设计 §6.11）。
+   *
+   * 只用来喂 `shouldPublish()` 做节流与摘要变化判定；不落库。
+   */
+  private readonly lastProgress = new Map<string, ProgressReport>();
+  /** v2.1.7 · 本轮任务是否已有 Leader 主动上报过进度 */
+  private progressReportedForTask = false;
+  /** v2.1.9 · 上次推送的 Leader 待处理数（-1 = 未推过），用于去重避免每轮刷 */
+  private lastInboxTotal = -1;
   private get teamStore(): TeamStore | null {
     if (!this.sqliteDb) return null;
     if (!this.teamStoreInstance) this.teamStoreInstance = new TeamStore(this.sqliteDb);
@@ -380,6 +444,14 @@ export class DualMindChatPanel {
    * 用该标志记住请求，待 TaskLoop 就绪后立即兑现。
    */
   private pendingAbort = false;
+  /**
+   * v2.1 · 本任务是否还需要写「在飞任务标记」。
+   *
+   * `runWithProvider` 在 Provider 降级时会自己调自己（多次），而标记与
+   * 早期落库都应该只做一次 —— 否则同一轮用户输入会被写多遍。
+   * `startTask` 在真正发车前置 true，首次写入后立即复位。
+   */
+  private inflightPending = false;
   /**
    * M5-O1 · 启动窗口期内已注入的代码检索提示次数。
    *
@@ -805,14 +877,28 @@ export class DualMindChatPanel {
           return {
             ...deps,
             delegateContext: {
-              mode: this.collabModeOverride ?? cfg.mode,
-              role: 'main',
-              depth: 0,
-              maxDepth: 1,
+              mode: this.effectiveCollabMode(),
+              // v2.1.2 · 这份 ctx 是给**子代理**过滤工具用的（runner.ts 调它）。
+              // 之前写 role='main' + depth=0，等于把每个子代理都当成 Leader：
+              // 在 team 模式期间它们会被放行 create_agent / group_create（可递归派生）。
+              // 改成 worker + depth=1：send_message 仍可用（FR-4），但派生/建群被拦。
+              role: 'worker',
+              depth: 1,
+              maxDepth: MAX_DELEGATION_DEPTH,
             },
           };
         },
         getRegistry: () => this.getSubagentRegistry(),
+        // v2.1 · 子代理真正开跑时拿到稳定 agentId →
+        // ① 把团队成员从 pending 回写成真实 id（否则组织架构树永远停在「计划中」）；
+        // ② 登记为「可继续」，否则 `send_message` 发给团队成员会报「未找到子代理」。
+        onSpawned: ({ agentId, description, resume }) => {
+          if (!readCollabConfig().enabled) return;
+          this.claimPendingMember(agentId, description);
+          continuableRegistry.register(agentId, resume, description, false);
+        },
+        // v2.1.2 · 数量守卫（FR-12.2 / §7.5.3）：超 maxSubAgents 拒派
+        guardSpawn: () => this.guardCollabSpawn(),
       }),
     );
 
@@ -851,62 +937,53 @@ export class DualMindChatPanel {
           // 主 agent 不在里面 —— 不补这个分支，子 agent 发给 leader 会直接
           // 报「未找到可继续子代理」，请示链路完全断掉。
           //
-          // 实现方式：转成 steering 注入主 loop，在下一个轮次边界被消费。
+          // v2.1.3 · 投递方式改为**邮箱 + SP-1**（设计 §6.2/§6.3）：
+          // 消息由 `onMessageSent` 写入 `mailboxes`，主 loop 在下一个轮边界
+          // 由安全点消费。不再直接 `steerUser`，否则同一条消息会被投两次。
           if (agentId === 'leader' || agentId === 'main' || agentId === '主智能体') {
-            const loop = this.taskLoop;
-            if (!loop) {
-              return {
-                description: '主智能体（当前空闲）',
-                resume: async () => ({
-                  summary: '主智能体当前空闲，消息已记录到窗口，未即时处理',
-                  toolCalls: 0,
-                }),
-              };
-            }
             return {
               description: '主智能体',
-              resume: async (message: string) => {
-                const ok = loop.steerUser(message);
-                return {
-                  summary: ok
-                    ? '已转达给主智能体，将在下一个轮次边界处理'
-                    : '主智能体未接受该消息（空内容）',
-                  toolCalls: 0,
-                };
-              },
+              resume: async () => ({
+                summary: '已投递到主智能体邮箱，将在下一个轮边界处理',
+                toolCalls: 0,
+              }),
             };
           }
           return undefined;
         },
-        registerContinuableAgent: (agentId, handler) => {
-          continuableRegistry.register(agentId, handler.resume, handler.description, true);
-          // ★ 真实 agentId 回写（FR-4 投递的前提）
-          //
-          // 子代理首次注册是**唯一**能拿到真 agentId 的时机。
-          // 不回写的话 `team.members[].id` 永远是 `member-team-x-1` 这种假 id，
-          // @ 提及无法映射到能接收消息的 agent。
-          this.claimPendingMember(agentId, handler.description);
-        },
-        unregisterContinuableAgent: (agentId) => {
-          continuableRegistry.unregister(agentId);
-        },
+        // v2.1.6 · 已删除 `registerContinuableAgent` / `unregisterContinuableAgent`：
+        // 真正的注册与 agentId 回写都发生在 `AgentTool.onSpawned`
+        // （那两个回调全仓零调用点，留着只会让人误以为还有第二条链路）。
+        // v2.1.2 · 发送守卫（设计 §7.3）：频率 / 长度 / 作用域 / 子直连用户
+        guardSend: ({ from, to, message }) => this.guardCollabSend(from, to, message),
         // 消息落库（P5）：把 agent 间对话写进 ThreadStore，侧栏窗口才有数据源。
         // 协作关闭时不写（开关关闭直接返回）。
-        // 已知限制：ToolContext 不携带 agentId，sender 一律记为 Leader。
-        onMessageSent: ({ to, message }) => {
+        onMessageSent: ({ from, to, message }) => {
           if (!readCollabConfig().enabled) return;
           const db = this.sqliteDb;
           if (!db) return;
 
           const sessionId = this.currentSession?.id ?? 'default';
-          const senderId = 'leader';
-          const threadKey = deriveThreadKey({
-            kind: 'agent-agent',
-            participantIds: [senderId, to],
-          });
+          // v2.1.3 · 真实发送者（主 loop = leader，子代理 = agent-<hex>）
+          const senderId = from;
+          const senderIsLeader = senderId === 'leader' || senderId === 'main';
+          const threadKey = deriveThreadKey({ kind: 'agent-agent', participantIds: [senderId, to] });
           const now = Date.now();
-          const sender = { id: senderId, name: senderId, type: 'agent' as const, role: 'main' as const };
-          const receiver = { id: to, name: to, type: 'agent' as const, role: 'worker' as const };
+          const sender = {
+            id: senderId,
+            name: senderId,
+            type: 'agent' as const,
+            role: senderIsLeader ? ('main' as const) : ('worker' as const),
+          };
+          const receiver = {
+            id: to,
+            name: to,
+            type: 'agent' as const,
+            // 子→主时收件人是 Leader，不能一律记 worker
+            role: (to === 'leader' || to === 'main' || to === '主智能体')
+              ? ('main' as const)
+              : ('worker' as const),
+          };
 
           const threads = new ThreadStore(db);
           threads.ensureThread({
@@ -929,6 +1006,11 @@ export class DualMindChatPanel {
           const recipientIds = Array.from(new Set([to, ...mentionIds]));
           const messageId = `msg-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
+          // v2.1.3 · 先判影响再定优先级：需要裁决/改计划的消息必须是 P1，
+          // 否则会被 P2 消费配额限制（每 10 轮 3 次）而延迟到下一个窗口。
+          const prelimImpact = classifyImpact(message);
+          const needsDecision = prelimImpact.kind === 'blocked' || prelimImpact.kind === 'replan';
+
           threads.appendMessage({
             threadKey,
             messageId,
@@ -937,7 +1019,10 @@ export class DualMindChatPanel {
             recipientIds,
             kind: 'text',
             content: { text: message, ...(mentions.length > 0 ? { mentions } : {}) },
-            delivery: { priority: 'P2', requiresReply: mentions.length > 0 },
+            delivery: {
+              priority: needsDecision ? 'P1' : 'P2',
+              requiresReply: mentions.length > 0,
+            },
           });
 
           // ★ @ 回复义务（FR-4.2）：每被 @ 一人就欠一条回应，60s 未回则上报
@@ -961,9 +1046,39 @@ export class DualMindChatPanel {
           // 写完立即刷新侧栏窗口列表，否则用户要等下一次重开面板才看得到
           this.pushThreads(sessionId);
 
+          // v2.1.3 · 防震荡机制⑤：对聊刹车。
+          // 只有**纯回执**（no-op）不计数；其余往返一律计数。
+          // 之前用「无 @ 就当回执」会让绝大多数往返不计数，EX-12 实际不可达。
+          const alreadyPaused = this.antiOscillation.isPairPaused(senderId, to, now);
+          const pingPong = this.antiOscillation.recordPairMessage({
+            fromId: senderId,
+            toId: to,
+            isAck: prelimImpact.kind === 'no-op',
+            now,
+          });
+          if (pingPong.exceeded && !alreadyPaused) {
+            // 真正挂起这对 agent（5 分钟），之后两者的消息会被 guardCollabSend 拒掉
+            this.antiOscillation.pausePair(senderId, to, now);
+            this.post({
+              type: 'team_feedback_result',
+              payload: {
+                teamId: '',
+                action: 'hold',
+                reason: `${senderId} 与 ${to} 已连续往返 ${pingPong.count} 次，双方对话已挂起 5 分钟；请给出明确指令再继续`,
+              },
+            });
+            this.recordWorkEvent(sessionId, 'blocker', {
+              teamId: '',
+              kind: 'ping_pong',
+              from: senderId,
+              to,
+              count: pingPong.count,
+            });
+          }
+
           // ★ 阻塞升级与裁决路由（FR-2.5）
           // 判定用与 CollabBridge 一致的规则（同一个 classifyImpact）。
-          let impact = classifyImpact(message);
+          let impact = prelimImpact;
 
           // ★ AC-4.2.3：no-op 强制转 blocked
           // 被 @ 者的判定结果不得为 no-op；若模型仍返回 no-op，系统自动生成兜底回复。
@@ -997,22 +1112,39 @@ export class DualMindChatPanel {
           if (impact.kind === 'blocked') {
             const routing = routeDecision(message);
 
-            // v2.0：所有请示一律交给主智能体决定（包括破坏性操作、范围变更、需要外部信息）
-            // 分类结果仅用于日志审计，不用于拦截
-            this.taskLoop?.steerUser(`[子智能体请教] ${senderId}：${impact.summary}（分类：${routing.kind}）`);
-            // 记一条 decision 事件（AC-2.5.2：裁决人/问题/结论/依据）
+            // v2.1.3 · 不再调 `steerUser`：这条消息刚刚已经写进 `mailboxes`，
+            // 主 loop 会在下一个轮边界由 SP-1 消费。再 steer 一次 = 同一条投两次。
+            // 这里只负责审计（AC-2.5.2：裁决人/问题/结论/依据）。
             this.recordWorkEvent(sessionId, 'decision', buildDecisionPayload({
               decidedBy: 'leader',
               question: impact.summary,
-              conclusion: '已转主智能体在下一轮自行裁决',
+              conclusion: '已转入主智能体邮箱，将在下一个轮边界裁决',
               basis: routing.reason || `分类：${routing.kind}，由主智能体全权处理`,
             }));
           } else if (impact.kind === 'replan') {
-            this.recordWorkEvent(sessionId, 'plan_change', {
-              teamId: '',
-              from: senderId,
-              summary: impact.summary,
-            });
+            // v2.1.3 · 防震荡机制④：replan 配额（10 分钟 3 次）。
+            // 超限降级为「记录」而不是改计划（EX-11），避免计划被反复推翻。
+            if (this.antiOscillation.tryConsumeReplan(senderId, now)) {
+              this.recordWorkEvent(sessionId, 'plan_change', {
+                teamId: '',
+                from: senderId,
+                summary: impact.summary,
+              });
+            } else {
+              this.recordWorkEvent(sessionId, 'decision', {
+                teamId: '',
+                from: senderId,
+                summary: `[改计划配额已用尽，已降级为记录] ${impact.summary}`,
+              });
+              this.post({
+                type: 'team_feedback_result',
+                payload: {
+                  teamId: '',
+                  action: 'hold',
+                  reason: `${senderId} 改计划次数已达上限（10 分钟内 3 次），本次仅作记录`,
+                },
+              });
+            }
           }
         },
       }),
@@ -1030,6 +1162,14 @@ export class DualMindChatPanel {
       new TodoWriteTool({
         getTodos: () => this.getTodos(),
         setTodos: (todos) => this.setTodosAndPush(todos),
+      }),
+    );
+
+    // v2.1.7 · report_progress（设计 §6.11 / FR-7）：进度是**主智能体的总结**，
+    // 宿主拿不到语义，只能由 Leader 在关键节点主动上报。
+    this.toolRegistry.register(
+      new ReportProgressTool({
+        onReport: ({ percent, summary }) => this.reportTeamProgress(percent, summary),
       }),
     );
 
@@ -2347,20 +2487,55 @@ export class DualMindChatPanel {
     }
   }
 
-  /** 拉取某窗口的消息（点开窗口时，最多 200 条） */
-  private handleGetThreadMessages(threadKey: string): void {
+  /** v2.2.1 · 拉取某窗口的消息（FR-8.2：首屏最新一页 / 更早分页 / 空洞补拉） */
+  private handleGetThreadMessages(
+    threadKey: string,
+    opts: { afterSeq?: number; beforeSeq?: number; limit?: number } = {},
+  ): void {
     const db = this.sqliteDb;
     if (!db) return;
     try {
       const store = new ThreadStore(db);
-      const messages = store.getMessages(threadKey, { limit: 200 }).map((m) => ({
-        messageId: m.messageId,
-        senderId: m.sender.id,
-        senderName: m.sender.name,
-        text: m.content.text,
-        ts: m.ts,
-      }));
-      this.post({ type: 'thread_messages', threadKey, messages });
+      const thread = store.getThread(threadKey);
+      if (!thread) {
+        this.post({
+          type: 'thread_messages',
+          payload: { threadKey, mode: 'replace', messages: [], totalCount: 0, hasMoreBefore: false },
+        });
+        return;
+      }
+
+      // 窗口计算抽成纯函数：首屏取「最新一页」，而不是从 seq=1 开始的**最老**一页。
+      const win = resolveMessageWindow({
+        totalSeq: thread.seq,
+        ...(opts.afterSeq !== undefined ? { afterSeq: opts.afterSeq } : {}),
+        ...(opts.beforeSeq !== undefined ? { beforeSeq: opts.beforeSeq } : {}),
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+      });
+      const page = store.getPage(threadKey, {
+        ...(win.afterSeq !== undefined ? { afterSeq: win.afterSeq } : {}),
+        ...(win.beforeSeq !== undefined ? { beforeSeq: win.beforeSeq } : {}),
+        limit: win.limit,
+      });
+
+      this.post({
+        type: 'thread_messages',
+        payload: {
+          threadKey,
+          // 有 afterSeq = 增量（空洞补拉 / 追加）；否则是首屏或向更早分页的“替换”
+          mode: opts.afterSeq !== undefined ? 'append' : 'replace',
+          messages: page.messages.map((m) => ({
+            messageId: m.messageId,
+            seq: m.seq,
+            senderId: m.sender.id,
+            senderName: m.sender.name,
+            text: m.content.text,
+            ts: m.ts,
+          })),
+          totalCount: thread.seq,
+          hasMoreBefore: page.hasMoreBefore,
+        },
+      });
     } catch (e) {
       log.warn({ err: String(e), threadKey }, 'handleGetThreadMessages failed');
     }
@@ -2384,6 +2559,8 @@ export class DualMindChatPanel {
           messageCount: t.seq,
           lastText: (last?.content.text ?? '').replace(/\s+/g, ' ').slice(0, 60),
           lastTs: last?.ts ?? t.updatedAt,
+          // v2.2.1 · 超过一页就标“按需加载”（FR-8.1 R2），不在快照里推全量
+          hasMore: t.seq > THREAD_MESSAGE_PAGE,
         };
       });
       this.post({ type: 'threads_snapshot', sessionId, threads });
@@ -2410,6 +2587,390 @@ export class DualMindChatPanel {
       ...(t.plan ? { planVersion: t.plan.version } : {}),
     }));
     this.post({ type: 'teams_snapshot', sessionId, teams });
+    // v2.1.8 · 顺带恢复进度区（只在内存里没有该团队时读一次，幂等）
+    this.restoreProgressSnapshots(sessionId);
+    // v2.1.9 · 收件箱徽标（Leader 待处理数，计数未变则不推）
+    this.pushCollabInbox(sessionId);
+  }
+
+  /**
+   * v2.1.9 · 推送「Leader 待处理消息数」（FR-8.3：侧栏可见、不弹窗）。
+   *
+   * 场景：Leader 空闲时子代理的请示会堆在 `mailboxes` 里，要等下一次任务
+   * 第 1 轮才被消费。没有徽标的话用户完全看不出“有东西卡着”。
+   */
+  private pushCollabInbox(sessionId: string): void {
+    if (!readCollabConfig().enabled) return;
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      const inbox = new Mailbox(db, true).pendingByThread('leader');
+      if (inbox.total === this.lastInboxTotal) return;
+      this.lastInboxTotal = inbox.total;
+      this.post({
+        type: 'collab_inbox',
+        payload: {
+          sessionId,
+          leaderPending: inbox.total,
+          byThread: inbox.byThread,
+        },
+      });
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'pushCollabInbox failed');
+    }
+  }
+
+  /**
+   * v2.1.2 · 当前生效的协作模式。
+   *
+   * 优先级：内部覆盖（团队创建）> UI 选择 > 配置默认值。
+   * 所有 `can()` / 发送守卫 / `delegateContext` 必须先走这里，
+   * 避免各处自行拼 `collabModeOverride ?? cfg.mode` 而漏掉 UI 选择。
+   */
+  private effectiveCollabMode(): 'qa' | 'expert' | 'team' {
+    const cfg = readCollabConfig();
+    return resolveEffectiveCollabMode({
+      override: this.collabModeOverride,
+      runtime: this.runtimeCollabMode,
+      enabled: cfg.enabled,
+      configMode: cfg.mode,
+    });
+  }
+
+  /**
+   * v2.1.3 · 轮边界安全点（设计 §6.3 SP-1）：消费某 agent 的协作邮箱。
+   *
+   * 返回尾部注入块（`<chat_injection>` XML，设计 §6.7）；无消息时返回 null。
+   *
+   * 三道闸在消费时生效：
+   * - 机制③：P2 配额用尽 → 本轮只取 P0/P1，其余降级为 digested；
+   * - 机制②去重与⑥义务上限在**发送时**已拦，这里不再重复判；
+   * - 合并窗口统一取 `AntiOscillation.coalesceWindowMs`（800ms）。
+   */
+  private drainAgentMailbox(agentId: string, turn: number): string | null {
+    try {
+      const db = this.sqliteDb;
+      if (!db || !readCollabConfig().enabled) return null;
+
+      const now = Date.now();
+      // v2.1.4 · 义务超时扫描：挂在安全点上，按 30s 节流（设计 §6.9 的等价实现）。
+      // 不注册定时器（契约 C6），但也不再依赖“用户打开侧栏”。
+      this.maybeSweepObligations(this.currentSession?.id ?? 'default', now);
+
+      const hasInformQuota = this.antiOscillation.peekInformQuota(agentId, turn);
+
+      // v2.1.4 · 唯一 drain 实现：用 `CollabBridge`（含 context-budget 压缩 + XML 渲染）。
+      // panel 不再自己拼注入块，避免两套实现抢同一张表。
+      const bridge = new CollabBridge({
+        mailbox: new Mailbox(db, true),
+        threadStore: new ThreadStore(db),
+        maxItems: 6,
+        coalesceWindowMs: this.antiOscillation.coalesceWindowMs,
+        budgeter: this.contextBudgeter,
+      });
+
+      const built = bridge.buildSteering(agentId, turn, {
+        allowPriorities: hasInformQuota ? ['P0', 'P1', 'P2'] : ['P0', 'P1'],
+      });
+      if (!built) return null;
+
+      bridge.markConsumed(
+        agentId,
+        built,
+        built.impact ? serializeImpact(built.impact) : undefined,
+      );
+
+      // 真的取到 P2 才扣配额（空批次不扣）
+      if (hasInformQuota && built.hasInform) {
+        this.antiOscillation.recordInformConsume(agentId, turn);
+      }
+
+      // v2.1.9 · 消费后刷新徽标（计数下降 = 用户能看到“已处理”）
+      this.pushCollabInbox(this.currentSession?.id ?? 'default');
+
+      return built.text.length > 0 ? built.text : null;
+    } catch (e) {
+      log.warn({ err: String(e), agentId, turn }, 'drainAgentMailbox failed');
+      return null;
+    }
+  }
+
+  /**
+   * v2.1.7 · 推送团队进度（设计 §6.11 / FR-7）。
+   *
+   * 节流完全交给 `progress.ts` 的 `shouldPublish()`：
+   * - 首次 → 推；
+   * - `phase_change` / `plan_change` / `agent_blocked` → 推（关键节点无视节流）；
+   * - 摘要变化 → 推；
+   * - 百分比变化 ≥5 → 推；小于 5 则需距上次 ≥30s。
+   *
+   * 这里只负责：夹取值、截摘要、存「上次已推」快照。
+   */
+  private publishProgress(
+    sessionId: string,
+    teamId: string,
+    next: { percent: number; summary: string; reason?: ProgressReason },
+  ): void {
+    if (!readCollabConfig().enabled) return;
+    const report: ProgressReport = {
+      sessionId,
+      teamId,
+      percent: clampPercent(next.percent),
+      summary: trimSummary(next.summary),
+      updatedAt: Date.now(),
+      ...(next.reason ? { reason: next.reason } : {}),
+    };
+
+    const prev = this.lastProgress.get(teamId);
+    if (!shouldPublish(prev, report)) return;
+    this.lastProgress.set(teamId, report);
+
+    // v2.1.8 · 落库（设计 §6.11）：重启后能恢复进度区，而不是退回空白。
+    // 复用 `meta` 表（键 `progress.<teamId>`），零 schema 变更。
+    const db = this.sqliteDb;
+    if (db) {
+      try {
+        saveProgressSnapshot(db, report);
+      } catch (e) {
+        log.warn({ err: String(e), teamId }, 'saveProgressSnapshot failed');
+      }
+    }
+
+    this.post({
+      type: 'progress_snapshot',
+      payload: {
+        teamId: report.teamId,
+        percent: report.percent,
+        summary: report.summary,
+        updatedAt: report.updatedAt,
+      },
+    });
+  }
+
+  /**
+   * v2.1.7 · 任务收尾时的进度兜底（设计 §6.11：任务结束应更新）. 
+   *
+   * 不覆盖 Leader 自己的文案：只要本轮 Leader 调过 `report_progress`，就完全交给它。
+   */
+  private finalizeTeamProgress(): void {
+    if (!readCollabConfig().enabled) return;
+    if (this.progressReportedForTask) return;
+    const sessionId = this.currentSession?.id ?? 'default';
+    const team = this.teamStore?.list(sessionId).find((t) => t.phase === 'executing');
+    if (!team) return;
+    const prev = this.lastProgress.get(team.teamId);
+    this.publishProgress(sessionId, team.teamId, {
+      percent: prev?.percent ?? 0,
+      summary: '本轮任务结束（Leader 未上报进度）',
+      reason: 'finished',
+    });
+  }
+
+  /**
+   * v2.1.8 · 从 `meta` 恢复尚未推过的团队进度（重启 / 新窗口场景）。
+   *
+   * 只在 `lastProgress` 里没有该团队时读一次 —— 已有内存快照就不拿旧数据覆盖。
+   */
+  private restoreProgressSnapshots(sessionId: string): void {
+    if (!readCollabConfig().enabled) return;
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      for (const team of this.teamStore?.list(sessionId) ?? []) {
+        if (this.lastProgress.has(team.teamId)) continue;
+        const saved = readProgressSnapshot(db, team.teamId, sessionId);
+        if (!saved) continue;
+        this.lastProgress.set(team.teamId, saved);
+        this.post({
+          type: 'progress_snapshot',
+          payload: {
+            teamId: saved.teamId,
+            percent: saved.percent,
+            summary: saved.summary,
+            updatedAt: saved.updatedAt,
+          },
+        });
+      }
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'restoreProgressSnapshots failed');
+    }
+  }
+
+  /**
+   * v2.1.7 · `report_progress` 工具的落地实现。
+   *
+   * 只在「有执行中团队」时接受上报；否则把原因回给模型（不静默丢弃）。
+   */
+  private reportTeamProgress(
+    percent: number,
+    summary: string,
+  ): { ok: true } | { ok: false; reason: string } {
+    const sessionId = this.currentSession?.id ?? 'default';
+    const team = this.teamStore?.list(sessionId).find((t) => t.phase === 'executing');
+    if (!team) {
+      return { ok: false, reason: '当前没有执行中的团队，进度上报仅用于团队模式' };
+    }
+    this.progressReportedForTask = true;
+    this.publishProgress(sessionId, team.teamId, { percent, summary, reason: 'manual' });
+    return { ok: true };
+  }
+
+  /**
+   * v2.1.4 · 协作邮箱清理（事件驱动，不注册定时器）。
+   *
+   * 只在启动与任务收尾两个时机跑：清掉已结算的旧行与长期未消费的 P3，
+   * **不动 queued 的 P0/P1/P2**（那是还没被模型看到的消息）。
+   */
+  private gcCollabMailbox(): void {
+    const db = this.sqliteDb;
+    if (!db || !readCollabConfig().enabled) return;
+    try {
+      const res = new Mailbox(db, true).gc({ now: Date.now() });
+      const total = res.deletedSettled + res.deletedStaleP3 + res.deletedOverCap;
+      if (total > 0) log.info(res, 'collab mailbox gc');
+    } catch (e) {
+      log.warn({ err: String(e) }, 'gcCollabMailbox failed');
+    }
+  }
+
+  /**
+   * v2.1.4 · 义务超时扫描的节流入口（设计 §6.9 的 30s 语义，但不注册定时器）。
+   *
+   * 调用点在安全点上（每轮一次），靠时间戳节流到 30s。
+   */
+  private maybeSweepObligations(sessionId: string, now: number): void {
+    if (now - this.lastObligationSweepAt < 30_000) return;
+    this.lastObligationSweepAt = now;
+    this.sweepExpiredObligations(sessionId);
+  }
+
+  /**
+   * v2.1.2 · 子智能体数量守卫（FR-12.2 / 设计 §7.5.3）。
+   *
+   * 只数 `worker`，Leader 不计；已终止但未移除的成员仍计入（防止不断建完再建绕过上限）。
+   * 关闭态/非 team 模式一律放行（零变化）。
+   */
+  private guardCollabSpawn(): { allowed: boolean; reason?: string } {
+    try {
+      if (!readCollabConfig().enabled) return { allowed: true };
+      const mode = this.effectiveCollabMode();
+      if (mode === 'qa') {
+        return { allowed: false, reason: '当前为智能问答模式（只读），如需派发子智能体请切到专家/团队模式' };
+      }
+      const sessionId = this.currentSession?.id ?? 'default';
+      const teams = this.teamStore?.list(sessionId) ?? [];
+      // 取当前团队（执行中优先，否则最新一个）
+      const team = teams.find((t) => t.phase === 'executing') ?? teams[0];
+      // v2.1.6 · 计口径分两种：
+      // - 团队模式：只数已开启的成员（`active`）；
+      // - 专家模式（通常无团队）：用可继续子代理在册数 —— 否则“数量上限”在专家模式形同虚设。
+      const currentCount = team
+        ? (team.members ?? []).filter((m) => m.state === 'active').length
+        : continuableRegistry.listActive().length;
+      const cfg = readCollabConfig();
+      const verdict = guardCreateSubAgent({
+        currentCount,
+        maxSubAgents: cfg.maxSubAgents,
+        // 派发入口只可能是主 loop（Leader）
+        requesterRole: 'main',
+        depth: 0,
+        maxDepth: MAX_DELEGATION_DEPTH,
+      });
+      return verdict.allowed ? { allowed: true } : { allowed: false, reason: verdict.reason };
+    } catch (e) {
+      log.warn({ err: String(e) }, 'guardCollabSpawn failed; allow');
+      return { allowed: true };
+    }
+  }
+
+  /**
+   * v2.1.2 · 发送守卫（设计 §7.3）。
+   *
+   * 作用域、频率、长度与优先级降级全走 `collab/send-guard.ts` 的 `guardSend()`，
+   * 这里只负责组装上下文（当前模式 / 同团队名单 / 60s 窗口计数）。
+   */
+  private guardCollabSend(
+    from: string,
+    to: string,
+    message: string,
+  ): { allowed: boolean; reason?: string } {
+    try {
+      if (!readCollabConfig().enabled) return { allowed: true };
+      const mode = this.effectiveCollabMode();
+      const sessionId = this.currentSession?.id ?? 'default';
+      const db = this.sqliteDb;
+      const team = this.teamStore?.list(sessionId).find((t) => t.phase === 'executing');
+      const memberIds = (team?.members ?? []).map((m) => m.id);
+      const senderIsLeader = from === 'leader' || from === 'main' || from === '主智能体';
+      const sender = {
+        id: from,
+        role: (senderIsLeader ? 'main' : 'worker') as 'main' | 'worker',
+      };
+      const now = Date.now();
+
+      // 收件人归一：团队快照里的 Leader 是 `leader-team-xxx`，而工具层
+      // （`send_message` 说明 / `findRunningAgent`）统一用字面量 `'leader'`。
+      // 不做归一会让作用域校验把每一条「子→主」消息都拒掉。
+      const LEADER_ALIASES = new Set(['leader', 'main', '主智能体']);
+      if (team) LEADER_ALIASES.add(team.leaderId);
+      const isLeaderRecipient = LEADER_ALIASES.has(to);
+
+      // v2.1.3 · 对聊刹车：挂起中的一对直接拒（避免刷屏，设计 §6.6）
+      if (!senderIsLeader || !isLeaderRecipient) {
+        if (this.antiOscillation.isPairPaused(sender.id, to, now)) {
+          return {
+            allowed: false,
+            reason: `${sender.id} 与 ${to} 的对话已因连续往返过多被挂起，请等待或由 Leader 介入`,
+          };
+        }
+      }
+
+      // v2.1.3 · 防震荡机制⑥：未完成 @ 义务超限 → 不再发新消息
+      if (db) {
+        try {
+          const pending = new MentionObligationStore(db).pendingCount(sender.id);
+          if (!this.antiOscillation.allowsNewMessage(pending)) {
+            return {
+              allowed: false,
+              reason: `未完成回复义务已达上限（${pending} 条），请先回应再发新消息`,
+            };
+          }
+        } catch { /* 义务表不可用时忽略该闸 */ }
+      }
+
+      const verdict = guardSend({
+        sender,
+        recipients: [to],
+        mode,
+        // 有团队时按团队名单做作用域校验；Leader 的所有别名都要算“在团内”
+        teamMemberIds: team
+          ? [...memberIds, sender.id, ...LEADER_ALIASES]
+          : [to, sender.id],
+        priority: 'P2',
+        textLength: message.length,
+        recentOutboundCount: this.outboundCounter.count(sender.id, now),
+      });
+
+      if (!verdict.allowed) return { allowed: false, reason: verdict.reason };
+
+      // v2.1.3 · 防震荡机制②：同源去重。
+      // **必须放在其他闸之后** —— isDuplicate 会写入 seen 表；
+      // 若先判重、后被作用域/频率拒绝，模型换轮重试会被误判为“已发过”。
+      if (this.antiOscillation.isDuplicate({
+        senderId: sender.id,
+        recipientId: to,
+        text: message,
+        now,
+      })) {
+        return { allowed: false, reason: '同一条消息 5 分钟内已发过（防刷屏）' };
+      }
+
+      this.outboundCounter.record(sender.id, now);
+      return { allowed: true };
+    } catch (e) {
+      log.warn({ err: String(e) }, 'guardCollabSend failed; allow');
+      return { allowed: true };
+    }
   }
 
   /**
@@ -2434,11 +2995,9 @@ export class DualMindChatPanel {
          .find((t) => t.phase === 'executing' && (t.members ?? []).some((m) => m.state === 'pending'));
        if (!team || !team.members) return;
    
-       const desc = description ?? '';
        const members = [...team.members];
-       let idx = members.findIndex((m) => m.state === 'pending' && desc.includes(m.role));
-       if (idx < 0) idx = members.findIndex((m) => m.state === 'pending' && desc.includes(m.name));
-       if (idx < 0) idx = members.findIndex((m) => m.state === 'pending');
+       // v2.1 · 匹配规则抽成纯函数（`team.ts` 的 `pickPendingMemberIndex`），可单测
+       const idx = pickPendingMemberIndex(members, description ?? '');
        if (idx < 0) return;
    
        const hit = members[idx];
@@ -2482,8 +3041,135 @@ export class DualMindChatPanel {
     }
     const now = Date.now();
     const teamId = `team-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    store.create({ teamId, sessionId, name: trimmed, leaderId: `leader-${teamId}`, now });
+    const leaderId = `leader-${teamId}`;
+    store.create({ teamId, sessionId, name: trimmed, leaderId, now });
+    // v2.1.2 · 设计 §6.10「确认后动作」：创建团队必须同时建 `user--leader` 线程
+    // 并写入首条 system 消息，否则侧栏窗口无数据源、后续消息无处可投。
+    this.ensureLeaderThread(sessionId, leaderId, trimmed, `团队「${trimmed}」已创建，主智能体已就绪。请先描述你的需求，我会先做澄清再出方案。`);
     this.pushTeams(sessionId);
+  }
+
+  /**
+   * v2.1.2 · 确保 `user--leader` 线程存在，并（可选）追加一条系统消息。
+   *
+   * 设计 §6.10 要求的“可审计的分工”就落在这种 system 消息上：
+   * 团队创建时写引导语，方案批准后写分工表。
+   */
+  private ensureLeaderThread(
+    sessionId: string,
+    leaderId: string,
+    leaderName: string,
+    systemText: string,
+  ): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    // 关闭态零变化（契约 C8）：不建线程、不写消息
+    if (!readCollabConfig().enabled) return;
+    try {
+      const now = Date.now();
+      const threadKey = deriveThreadKey({
+        kind: 'user-agent',
+        participantIds: ['user', leaderId],
+      });
+      const threads = new ThreadStore(db);
+      threads.ensureThread({
+        threadKey,
+        sessionId,
+        kind: 'user-agent',
+        mode: this.effectiveCollabMode(),
+        participants: [
+          { id: 'user', name: '我', type: 'human' },
+          { id: leaderId, name: leaderName, type: 'agent', role: 'main' },
+        ],
+        now,
+      });
+      threads.appendMessage({
+        threadKey,
+        messageId: `msg-sys-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        ts: now,
+        sender: { id: 'user', name: '我', type: 'human' },
+        // v2.1.3 · 收件人必须是 `'leader'`：邮箱消费侧 `drainAgentMailbox` 只 drain
+        // 字面量 `'leader'`；写 `leader-team-xxx` 会让这条消息永远停在 queued。
+        recipientIds: ['leader'],
+        kind: 'system',
+        content: { text: systemText },
+        delivery: { priority: 'P1', requiresReply: false },
+      });
+      this.pushThreads(sessionId);
+    } catch (e) {
+      log.warn({ err: String(e), leaderId }, 'ensureLeaderThread failed');
+    }
+  }
+
+  /**
+   * v2.2.0 · 删除团队（FR-13 多团队）。
+   *
+   * 级联清理：
+   * 1. 该团队参与的 **线程**（`user--leader` + 参与者含 Leader/成员的 agent-agent/群聊）；
+   * 2. 每条线程的邮箱、@ 义务、消息、沉淀水位；
+   * 3. 进度快照（meta `progress.<teamId>`）与内存缓存；
+   * 4. 团队行本身。
+   *
+   * **任务执行中拒绝**：当 Leader 还在跑时删团队，会变成“删了正在被写的对象”。
+   * 与 EX-3「降级先暂停」同构：请用户先停止。
+   */
+  private handleDeleteTeam(sessionId: string, teamId: string): void {
+    const store = this.teamStore;
+    if (!store) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId, action: 'hold', reason: '本地存储未就绪，稍后再试' },
+      });
+      return;
+    }
+    const team = store.get(teamId);
+    if (!team) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId, action: 'hold', reason: '团队不存在（可能已被删除）' },
+      });
+      return;
+    }
+    if (this.taskLoop?.isRunning()) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId, action: 'hold', reason: '任务正在执行，请先停止后再删除团队' },
+      });
+      return;
+    }
+
+    const db = this.sqliteDb;
+    try {
+      if (db) {
+        const threads = new ThreadStore(db);
+        const involved = new Set<string>([
+          team.leaderId,
+          ...(team.members ?? []).map((m) => m.id),
+        ]);
+        for (const t of threads.listThreads(sessionId)) {
+          if (!t.participants.some((p) => involved.has(p.id))) continue;
+          threads.deleteThread(t.threadKey);
+          // 沉淀水位与线程同生命周期，否则重建同名团队会继承旧水位
+          clearSedimentedSeq(db, t.threadKey);
+        }
+        clearProgressSnapshot(db, teamId);
+      }
+
+      this.lastProgress.delete(teamId);
+      store.delete(teamId);
+
+      this.recordWorkEvent(sessionId, 'phase_change', {
+        teamId, from: team.phase, to: 'deleted', name: team.name,
+      });
+      this.pushTeams(sessionId);
+      log.info({ sessionId, teamId }, 'team deleted');
+    } catch (e) {
+      log.warn({ err: String(e), teamId }, 'handleDeleteTeam failed');
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId, action: 'hold', reason: `删除失败：${e instanceof Error ? e.message : String(e)}` },
+      });
+    }
   }
 
   /** 用户发出「开始组建」信号：requirement → planning */
@@ -2588,6 +3274,14 @@ export class DualMindChatPanel {
         })),
       };
       store.save(approvePlan(withMembers), Date.now());
+      // v2.1.2 · 设计 §6.10 第 4 步：把分工表写成一条可审计的系统消息
+      this.ensureLeaderThread(
+        sessionId,
+        withMembers.leaderId,
+        withMembers.name,
+        `方案 v${withPlan.plan!.version} 已批准，分工如下：\n` +
+          withPlan.plan!.members.map((m, i) => `${i + 1}. ${m.name}（${m.role}）：${m.duty}`).join('\n'),
+      );
 
       // 把方案推给前端渲染 org_plan 卡片
       this.post({
@@ -2602,25 +3296,26 @@ export class DualMindChatPanel {
         teamId, from: 'planning', to: 'executing', planVersion: withPlan.plan!.version,
       });
       // 批准即视为执行起点：推一个 0% 进度，否则主区域进度区一直是空的
-      this.post({
-        type: 'progress_snapshot',
-        payload: {
-          teamId,
-          percent: 0,
-          summary: '方案已批准，正在创建子智能体',
-          updatedAt: Date.now(),
-        },
+      this.publishProgress(sessionId, teamId, {
+        percent: 0,
+        summary: '方案已批准，正在创建子智能体',
+        reason: 'started',
       });
 
-      // 真正创建：不越权代建，让 Leader 自己调 `create_agent`
-      // （权限已在 P3 放开：team + main → canSpawn）
+      // 真正创建：Leader 用 Agent 工具真派发子智能体。
+      // v2.1 修正：原先让人调 `create_agent` 是错的 —— 那个工具只写
+      // `.devseeker/agents/<slug>/AGENT.md`（自定义子代理模板），**不会启动任何实例**，
+      // 所以点了创建之后组织架构树永远停在 pending。
       this.collabModeOverride = 'team';
       const approved = withPlan.plan!;
       void this.startTask(
-        `方案 v${approved.version} 已批准。请按方案创建 ${approved.members.length} 个子智能体：\n` +
-        approved.members.map((m, i) => `${i + 1}. ${m.name} — ${m.role}：${m.duty}`).join('\n') +
-        '\n\n每个都用 create_agent 工具创建（subagent_type 用 Agent，description 写角色与职责）。' +
-        '在 tool_call 里把这些描述原样带上，不要自己改名或合并。',
+        `方案 v${approved.version} 已批准。请用 Agent 工具在同一轮并行派发 ${approved.members.length} 个子智能体：\n` +
+        approved.members.map((m, i) => `${i + 1}. name="${m.name}" role="${m.role}"：${m.duty}`).join('\n') +
+        '\n\n调用要求（必须遵守）：\n' +
+        '- 工具用 `Agent`，`subagent_type` 填 "Research"（通用只读子代理）；同一轮 tool_call 里并行发出，不要串行等待。\n' +
+        '- `description` 必须写成 `<成员名> — <角色>`（例：“支付拆分 — 后端工程师”）：系统靠它把成员从「计划中」绑定到真实 agent。\n' +
+        '- `prompt` 写明该成员的职责与交付物；子代理看不到本对话，必须自带全部上下文。\n' +
+        '- **不要用 `create_agent`**：它只写 AGENT.md 模板，不会派发任何智能体。',
       ).catch((e) => {
         log.warn({ err: String(e) }, 'team create-subagents task failed');
       }).finally(() => {
@@ -2861,6 +3556,12 @@ export class DualMindChatPanel {
         this.replayPendingInteractions();
         // 首次打开尝试自动恢复最近 session
         this.tryRestoreLatestSession();
+        // v2.1 · 重启恢复：上次任务是否被硬中断（只提示，不自动续跑）
+        void this.checkInflightInterruption();
+        // v2.1 · @ 义务超时扫描：启动时补一次（不再只靠侧栏拉数据时触发，也不加定时器）
+        this.sweepExpiredObligations(this.currentSession?.id ?? 'default');
+        // v2.1.4 · 邮箱清理：启动时清一次已结算旧行（事件驱动，无定时器）
+        this.gcCollabMailbox();
         break;
 
       case 'send_user_input':
@@ -2946,14 +3647,26 @@ export class DualMindChatPanel {
         this.pushWorkEvents(msg.sessionId);
         // 顺带扫描 @ 超时（AC-4.2.2）—— 不注册常驻定时器（契约 C6）
         this.sweepExpiredObligations(msg.sessionId);
+        // v2.1 · 协作线程沉淀：侧栏是「用户在看有没有事发生」的时刻，
+        // 也是天然的静默判定点（默认 5 分钟阈值）
+        void this.sedimentCollabThreads(msg.sessionId);
         break;
 
       case 'export_collab':
         void this.handleExportCollab(msg.sessionId);
         break;
 
+      case 'delete_team':
+        // v2.2.0 · 删除团队（FR-13）：级联清线程 + 进度快照，执行中拒绝
+        this.handleDeleteTeam(msg.sessionId, msg.teamId);
+        break;
+
       case 'get_thread_messages':
-        this.handleGetThreadMessages(msg.threadKey);
+        this.handleGetThreadMessages(msg.threadKey, {
+          ...(msg.afterSeq !== undefined ? { afterSeq: msg.afterSeq } : {}),
+          ...(msg.beforeSeq !== undefined ? { beforeSeq: msg.beforeSeq } : {}),
+          ...(msg.limit !== undefined ? { limit: msg.limit } : {}),
+        });
         break;
 
       case 'team_create':
@@ -3015,6 +3728,13 @@ export class DualMindChatPanel {
 
       case 'set_mode':
         this.handleSetModeFromUser(msg.mode);
+        break;
+
+      case 'collab_mode_switch':
+        // v2.1.2 · 协作模式（qa/expert/team）—— 决定 can() 矩阵与发送守卫。
+        // 与 set_mode 正交：工作模式管工具白名单，协作模式管能力矩阵。
+        this.runtimeCollabMode = msg.mode;
+        log.info({ mode: msg.mode }, 'collab mode switched by user');
         break;
 
       case 'ask_question_response':
@@ -3337,6 +4057,9 @@ export class DualMindChatPanel {
     this.currentSession = undefined;
     this.costTracker.resetSession();
     this.skillDedup.clear(); // W9.11 · 新会话清除 ALREADY LOADED 记录
+    // v2.1.6 · 协作运行时状态必须跟着会话重置：去重表 / 对聊计数 / 挂起 /
+    // inform 与 replan 配额 / 出口频率都是「会话内」语义，跨会话携带会误伤。
+    this.resetCollabRuntimeState();
     this.cancelAllPendingAsk('new session');
     this.cancelAllPendingApprovals('new session');
     this.pendingDiffs.clear();
@@ -3347,6 +4070,22 @@ export class DualMindChatPanel {
     this.post({ type: 'history', messages: [] });
     this.pushSessionList();
     this.pushCostSummary();
+  }
+
+  /**
+   * v2.1.6 · 重置会话级的协作运行时状态。
+   *
+   * 为什么必须做：`AntiOscillation` 与 `OutboundRateCounter` 都是**纯内存**状态。
+   * 不重置的话，上一个会话的去重表、对聊刹车、配额会带到新会话：
+   * 用户新建会话后可能因为“同一条消息 5 分钟内已发过”而被莫名拦住。
+   */
+  private resetCollabRuntimeState(): void {
+    this.antiOscillation.reset();
+    this.outboundCounter.reset();
+    this.lastObligationSweepAt = 0;
+    this.lastProgress.clear();
+    this.progressReportedForTask = false;
+    this.lastInboxTotal = -1;
   }
 
   private async handleLoadSession(sessionId: string): Promise<void> {
@@ -3365,6 +4104,8 @@ export class DualMindChatPanel {
     this.currentSession = s;
     this.costTracker.resetSession();
     this.skillDedup.clear(); // W9.11 · 切换会话清除 ALREADY LOADED 记录
+    // v2.1.6 · 换会话 = 新的对话上下文，防震荡与频率计数全部清零
+    this.resetCollabRuntimeState();
     this.cancelAllPendingAsk('session switched');
     this.cancelAllPendingApprovals('session switched');
     this.pendingDiffs.clear();
@@ -3417,10 +4158,44 @@ export class DualMindChatPanel {
 
   private async handleDeleteSession(sessionId: string): Promise<void> {
     await this.sessionStore.deleteSession(sessionId);
+    // v2.1 · 级联清理协作数据（v2.0.2 之前只删 sessions，其余五张表变孤儿行）
+    this.purgeCollabSessionData(sessionId);
     if (this.currentSession?.id === sessionId) {
       this.handleNewSession();
     } else {
       this.pushSessionList();
+    }
+  }
+
+  /**
+   * v2.1 · 删除某会话的协作数据（threads / thread_messages / mailboxes /
+   * mention_obligations / work_events）与团队记录。
+   *
+   * 失败不阻塞会话删除：数据卫生是次要目标，不能因为清理失败就让用户删不掉会话。
+   */
+  private purgeCollabSessionData(sessionId: string): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      const threads = new ThreadStore(db);
+      // 先记下 threadKey：删完就查不到了，而沉淀水位存在 meta 里需要一并清
+      const threadKeys = threads.listThreads(sessionId).map((t) => t.threadKey);
+      const removed = threads.deleteSession(sessionId);
+      for (const key of threadKeys) clearSedimentedSeq(db, key);
+      const store = this.teamStore;
+      if (store) {
+        for (const team of store.list(sessionId)) {
+          // v2.1.8 · 进度快照也要跟着团队一起删，否则重新建同名团队会继承旧进度
+          try { clearProgressSnapshot(db, team.teamId); } catch { /* ignore */ }
+          this.lastProgress.delete(team.teamId);
+          store.delete(team.teamId);
+        }
+      }
+      if (removed > 0) {
+        log.info({ sessionId, threads: removed }, 'collab session data purged');
+      }
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'purgeCollabSessionData failed; session deleted anyway');
     }
   }
 
@@ -3432,6 +4207,8 @@ export class DualMindChatPanel {
     this.currentSession = undefined;
     this.costTracker.resetSession();
     this.skillDedup.clear();
+    // v2.1.6 · 清历史同样要清协作运行时状态
+    this.resetCollabRuntimeState();
     this.cancelAllPendingAsk('clear history');
     this.cancelAllPendingApprovals('clear history');
     this.pendingDiffs.clear();
@@ -3446,6 +4223,19 @@ export class DualMindChatPanel {
 
     // 清空 session store
     this.sessionStore.clearAll();
+    // v2.1 · 同时清空协作数据，避免清历史后侧栏还挂着旧团队/窗口
+    try {
+      const db = this.sqliteDb;
+      if (db) {
+        new ThreadStore(db).deleteAll();
+        clearAllSedimentedSeqs(db);
+        // v2.1.8 · 团队与进度快照也要清，否则侧栏重新拉取时旧团队会“复活”
+        this.teamStore?.deleteAll();
+        clearAllProgressSnapshots(db);
+      }
+    } catch (e) {
+      log.warn({ err: String(e) }, 'clear collab data failed');
+    }
     this.post({ type: 'history', messages: [] });
     this.pushSessionList();
     this.pushCostSummary();
@@ -3902,6 +4692,10 @@ export class DualMindChatPanel {
 
     // 传给 runWithProvider 的是剥离了 image_url 的 priorMessages 和纯文本 content
     const cleanPriorMessages: Message[] = hasImages ? stripImagesFromMessages(priorMessages) : priorMessages;
+    // v2.1 · 下一次真正跑起来的任务需要写「在飞标记 + 早期落库」（只写一次）
+    this.inflightPending = true;
+    // v2.1.7 · 新任务重新计「本轮 Leader 是否上报过进度」
+    this.progressReportedForTask = false;
     await this.runWithProvider(provider, effectiveUserInput, cleanPriorMessages, routeReason, effectiveImages, finalUserContent, modelOverride);
   }
 
@@ -4027,6 +4821,12 @@ export class DualMindChatPanel {
       toolRegistry: this.toolRegistry,
       systemPrompt: effectiveSystemPrompt,
       workspaceRoot,
+      // v2.1.3 · 主 loop 身份（send_message / @ 义务 / 发送守卫都用它）
+      agentId: 'leader',
+      // v2.1.3 · SP-1：轮边界消费协作邮箱（关闭态不提供回调，零开销）
+      ...(readCollabConfig().enabled
+        ? { onSafePoint: (turn: number) => this.drainAgentMailbox('leader', turn) }
+        : {}),
       maxTurns,
       initialMessages: priorMessages.length > 0 ? priorMessages : undefined,
       // M3.8 · stale_todo 运行时提醒的数据源基线（session 已有待办）
@@ -4219,6 +5019,9 @@ export class DualMindChatPanel {
       }),
     });
     this.taskLoop = loop;
+    // v2.1 · 先写「在飞标记」+ 把本轮用户输入先落库：
+    // 收尾落库（persistCurrentSession）只在 finally 执行，宿主被 kill 时本轮全部丢 失。
+    this.beginInflightTask(loop, preBuiltContent ?? userInput);
     // M5-O1 · 补记启动窗口期内已送达的检索提示（见 pendingCodeHintsHits 注释）
     if (this.pendingCodeHintsHits > 0) {
       loop.noteCodeHintsHit(this.pendingCodeHintsHits);
@@ -4274,9 +5077,15 @@ export class DualMindChatPanel {
           }
           if (syncUserText || syncAssistantText) {
             // 异步触发，不 await（提炼失败不影响用户体验）
-            void memManager.syncTurn(syncUserText, syncAssistantText).catch((e) => {
-              log.warn({ err: String(e) }, 'syncTurn failed');
-            });
+            void memManager.syncTurn(syncUserText, syncAssistantText)
+              .then(() => {
+                // v2.1 · 本轮可能新增了记忆：标记一下，下一轮构建 prompt 时
+                // 用实时列表覆盖冻结快照（仅用于记忆树骨架，不破坏 L0 冻结设计）
+                this.memoriesDirtyAfterSync = true;
+              })
+              .catch((e) => {
+                log.warn({ err: String(e) }, 'syncTurn failed');
+              });
           }
         }
       }
@@ -4626,6 +5435,18 @@ export class DualMindChatPanel {
         log.info('runWithProvider finally: persisting session');
         await this.persistCurrentSession(loop);
         log.info('runWithProvider finally: session persisted');
+        // v2.1 · 落库完成 → 清除在飞标记（下次启动不再提示「上次被中断」）
+        this.endInflightTask();
+        // v2.1 · 长程记忆：沉淀一条「任务连续性」记录（目标 / 改动文件 / 未完成项）
+        void this.sedimentTaskContinuity(loop);
+        // v2.1 · 协作线程沉淀：任务结束即视为静默（idleMs=0），立即结算
+        void this.sedimentCollabThreads(this.currentSession?.id ?? 'default', 0);
+        // v2.1 · @ 义务超时扫描：任务收尾时补一次（覆盖「没人打开侧栏」的场景）
+        this.sweepExpiredObligations(this.currentSession?.id ?? 'default');
+        // v2.1.4 · 邮箱清理：收尾时再清一次（事件驱动，无定时器）
+        this.gcCollabMailbox();
+        // v2.1.7 · 进度兜底（Leader 未上报时告知用户本轮结束）
+        this.finalizeTeamProgress();
         // Checkpoint：任务结束后落盘（即使失败也记，便于回滚半成品）
         if (coordinator && this.currentSession) {
           const snapshot = loop.getHistorySnapshot().filter((m) => m.role !== 'system');
@@ -4657,6 +5478,208 @@ export class DualMindChatPanel {
           log.error({ code: err.code, msg: err.message }, 'startTask failed (steering follow-up)');
         });
       }
+    }
+  }
+
+  /**
+   * v2.1 · 任务发车：写在飞标记 + 把本轮用户输入先落库。
+   *
+   * 为什么需要：`persistCurrentSession()` 只在 `runWithProvider` 的 `finally`
+   * 执行，扩展宿主被 kill / VS Code 崩溃时本轮产生的全部消息直接消失。
+   * 这里做两件很小的事，代价是两次 SQLite 写：
+   * 1. `meta.inflight.task` → 下次启动能告诉用户「上次被打断了」；
+   * 2. 把用户输入先写进 `sessions.messages` → 至少能看到当时问了什么。
+   *
+   * 为什么用 `saveSession`（整份）而不是 `appendMessage`：新会话还没落库时
+   * `appendMessage` 会因 `getSession` 找不到行而静默返回（见 `sqlite-session-store`）。
+   * 整份写保证新会话也能落盘；收尾时 `persistCurrentSession` 会用历史快照整份覆盖，
+   * 不会产生重复（`saveSession` 是 upsert）。
+   *
+   * 只做一次：`runWithProvider` 在 Provider 降级时会递归调用，`inflightPending`
+   * 保证同一轮用户输入不会被写多遍。
+   */
+  private beginInflightTask(loop: TaskLoop, userContent: Message['content'] | string): void {
+    if (!this.inflightPending) return;
+    this.inflightPending = false;
+    const db = this.sqliteDb;
+    const session = this.currentSession;
+    if (!db || !session) return;
+
+    try {
+      const task = buildInflightTask({
+        sessionId: session.id,
+        taskId: loop.taskId,
+        userInput: typeof userContent === 'string' ? userContent : '',
+        now: Date.now(),
+      });
+      if (task) writeInflightTask(db, task);
+    } catch (e) {
+      log.warn({ err: String(e) }, 'beginInflightTask: write marker failed');
+    }
+
+    // 早期落库：新会话首次发车时 `messages` 为空，写进去就是一条 user 消息
+    try {
+      const text = typeof userContent === 'string' ? userContent : '';
+      if (!text.trim()) return;
+      const snapshot: StoredSession = {
+        ...session,
+        updatedAt: Date.now(),
+        messages: [...session.messages, { role: 'user', content: text }],
+      };
+      void this.sessionStore.saveSession(snapshot).catch((e) => {
+        log.warn({ err: String(e) }, 'beginInflightTask: early persist failed');
+      });
+    } catch (e) {
+      log.warn({ err: String(e) }, 'beginInflightTask: early persist threw');
+    }
+  }
+
+  /**
+   * v2.1 · 任务收尾：清除在飞标记。
+   *
+   * 调用点在 `persistCurrentSession()` **之后** —— 先确保本次结果真的落库，
+   * 再撤销「可能丢数据」的事实标记，顺序反了会让用户在成功后仍看到中断提示。
+   */
+  private endInflightTask(): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      clearInflightTask(db);
+    } catch (e) {
+      log.warn({ err: String(e) }, 'endInflightTask: clear marker failed');
+    }
+  }
+
+  /**
+   * v2.1 · 把本轮任务汇总成一条「任务连续性」记忆。
+   *
+   * 写什么：目标（首条 user）+ 改动文件（`loop.getEditedFiles()`）+ 未完成项
+   * （末条 assistant 里的 TODO/未完成等线索）。类别用 `history_task_workflow`
+   * （系统类别，工具层只读），经 memory 模块的 `createSystem` 写入。
+   *
+   * 注入侧无需改：`renderTaskContextSection()` 已把该类别纳入候选
+   * （`overview.ts` 的 `TASK_CONTEXT_CATEGORIES`），而 `panel.ts` 构建 prompt 时
+   * 本来就会调它并传给 `builder.taskContext`。
+   */
+  private async sedimentTaskContinuity(loop: TaskLoop): Promise<void> {
+    try {
+      const cfg = vscode.workspace.getConfiguration('devSeeker');
+      if (cfg.get<boolean>('memory.taskContinuity', true) !== true) return;
+
+      const session = this.currentSession;
+      const memManager = this.getMemoryManager();
+      if (!session || !memManager) return;
+
+      const history = loop.getHistorySnapshot();
+      const textOf = (m: Message | undefined): string => {
+        if (!m) return '';
+        if (typeof m.content === 'string') return m.content;
+        if (Array.isArray(m.content)) {
+          return m.content
+            .map((blk) => (blk.type === 'text' && typeof blk.text === 'string' ? blk.text : ''))
+            .join('\n')
+            .trim();
+        }
+        return '';
+      };
+
+      const firstUser = history.find((m) => m.role === 'user');
+      const lastAssistant = [...history].reverse().find((m) => m.role === 'assistant');
+
+      await writeTaskContinuity(memManager, {
+        sessionTitle: session.title,
+        goal: textOf(firstUser),
+        editedFiles: loop.getEditedFiles(),
+        finalAssistantText: textOf(lastAssistant),
+        messageCount: history.length,
+        ...(getPrimaryRootPath() ? { workspaceRoot: getPrimaryRootPath()! } : {}),
+      });
+    } catch (e) {
+      // 记忆沉淀是旁路：失败不影响任务收尾
+      log.warn({ err: String(e) }, 'sedimentTaskContinuity failed');
+    }
+  }
+
+  /**
+   * v2.1 · 协作线程沉淀：把「有内容且已静默」的线程写进记忆。
+   *
+   * 触发点全部复用既有事件（侧栏拉数据 / 任务收尾），不注册定时器（契约 C6）。
+   * 关闭态直接返回 —— 不碰 DB、不读记忆（契约 C8）。
+   */
+  private async sedimentCollabThreads(sessionId: string, idleMs?: number): Promise<void> {
+    try {
+      const db = this.sqliteDb;
+      if (!db || !readCollabConfig().enabled) return;
+      const memManager = this.getMemoryManager();
+      if (!memManager) return;
+
+      const result = await flushThreadMemory(db, new ThreadStore(db), memManager, {
+        sessionId,
+        now: Date.now(),
+        ...(idleMs === undefined ? {} : { idleMs }),
+      });
+      if (result.sedimented > 0) {
+        log.info({ sessionId, ...result }, 'collab thread memory sedimented');
+      }
+    } catch (e) {
+      // 记忆沉淀是旁路：失败不影响协作主链路
+      log.warn({ err: String(e), sessionId }, 'sedimentCollabThreads failed');
+    }
+  }
+
+  /**
+   * v2.1 · 启动时检查上次任务是否被中断。
+   *
+   * **只提示，不自动续跑**：与 `tryRestoreLatestSession()` 的既有决策一致
+   * （那里刻意不自动打开会话）。自动续跑会重复副作用、白烧 token，
+   * 而且崩溃前的工具调用结果已经不可追。
+   */
+  private async checkInflightInterruption(): Promise<void> {
+    const db = this.sqliteDb;
+    if (!db) return;
+
+    let task: ReturnType<typeof readInflightTask>;
+    try {
+      task = readInflightTask(db);
+    } catch (e) {
+      log.warn({ err: String(e) }, 'checkInflightInterruption: read marker failed');
+      return;
+    }
+    if (!task) return;
+
+    const worthPrompting = shouldPromptInflight(task, {
+      now: Date.now(),
+      sessionExists: (id) => {
+        try {
+          return this.sessionStore.getSession(id) !== undefined;
+        } catch {
+          return false;
+        }
+      },
+    });
+
+    // 陈旧 / 会话已删 → 静默清除，不打扰用户
+    if (!worthPrompting) {
+      try {
+        clearInflightTask(db);
+      } catch { /* ignore */ }
+      return;
+    }
+
+    try {
+      const VIEW = '查看该会话';
+      const pick = await vscode.window.showWarningMessage(
+        `${this.getNickname()}：${inflightPromptMessage(task)}`,
+        VIEW,
+        '忽略',
+      );
+      // 无论用户怎么选，提示过就算完事，避免下次启动重复打扰
+      clearInflightTask(db);
+      if (pick === VIEW) {
+        await this.handleLoadSession(task.sessionId);
+      }
+    } catch (e) {
+      log.warn({ err: String(e) }, 'checkInflightInterruption: prompt failed');
     }
   }
 
@@ -5360,7 +6383,18 @@ export class DualMindChatPanel {
     }
 
     // 冻结快照：传给 PromptBuilder 的是快照中的记录，而非全量 list()
-    const snapshotMemories = this.frozenMemorySnapshot?.memories ?? [];
+    // v2.1 · 若本会话内 syncTurn 写入过新记忆，用实时列表覆盖一次（仅本轮），
+    // 否则新记忆要等到下个会话才可能被骨架召回。
+    let snapshotMemories = this.frozenMemorySnapshot?.memories ?? [];
+    if (this.memoriesDirtyAfterSync && memManager) {
+      this.memoriesDirtyAfterSync = false;
+      try {
+        const fresh = await memManager.list();
+        if (fresh.length > 0) snapshotMemories = fresh;
+      } catch (e) {
+        log.warn({ err: String(e) }, 'buildSystemPrompt: refresh memories for tree failed');
+      }
+    }
 
     // T3 · 会话首轮 / debug 模式直建任务相关记忆树骨架（无上一轮可预取时兜底；
     // 命中即跳过 —— 避免与 prefetch 产线重复注入）。
@@ -5539,6 +6573,22 @@ export class DualMindChatPanel {
       if (specContext) {
         result = result + '\n\n' + specContext;
       }
+    }
+
+    // v2.1.8 · 团队阶段约束注入（FR-2.6 R4 / FR-2.7 R1）。
+    // 之前 `REQUIREMENT_SYSTEM` 是死导出：团队建了、阶段有了，
+    // 但模型从来没被告诉过「需求阶段只澄清需求、不提方案」。
+    try {
+      const sessionId = this.currentSession?.id ?? 'default';
+      const activeTeam = this.teamStore?.list(sessionId)[0];
+      const collabBlock = renderTeamPhaseSection({
+        mode: this.effectiveCollabMode(),
+        ...(activeTeam ? { phase: activeTeam.phase } : {}),
+        maxSubAgents: readCollabConfig().maxSubAgents,
+      });
+      if (collabBlock) result = result + '\n\n' + collabBlock;
+    } catch (e) {
+      log.warn({ err: String(e) }, 'buildSystemPrompt(collabPhase) failed; continue');
     }
 
     return result;
@@ -6395,6 +7445,14 @@ export class DualMindChatPanel {
 
   /** Phase 5 Phase D M2 · 冻结记忆快照（session 启动时构建，整 session 不更新） */
   private frozenMemorySnapshot: import('../core/memory/snapshot.js').FrozenSnapshot | undefined = undefined;
+  /**
+   * v2.1 · 本会话内是否发生过记忆提炼（syncTurn）。
+   *
+   * 冻结快照设计上「整 session 不更新」（`snapshot.ts`），代价是 syncTurn 当轮
+   * 新写入的记忆要等到下个会话才可能被召回。这里只用一个布尔标记，
+   * 下一轮构建 prompt 时用实时列表覆盖一次记忆树骨架。
+   */
+  private memoriesDirtyAfterSync = false;
 
   /** Phase 5 Phase D M4 · 后台预取引擎 */
   private prefetchEngine: PrefetchEngine | undefined;

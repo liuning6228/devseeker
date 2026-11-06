@@ -159,3 +159,153 @@ describe('defaultPriorityFor', () => {
     expect(defaultPriorityFor('code_change')).toBe('P2');
   });
 });
+
+describe('Mailbox.gc（v2.1.4 事件驱动清理）', () => {
+  let db: SqliteDatabaseLike;
+  let tmpDir: string;
+  const DAY = 24 * 60 * 60 * 1000;
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'ds-mb-gc-'));
+    db = await makeDb(tmpDir);
+  });
+
+  afterEach(() => {
+    try { db?.close(); } catch { /* ignore */ }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const count = (): number => {
+    const row = db.prepare('SELECT COUNT(*) AS n FROM mailboxes').get() as { n: number };
+    return row.n;
+  };
+
+  /** 直接插行，便于精确控制 queued_at / delivered_at / state */
+  const insert = (row: {
+    agentId?: string;
+    messageId: string;
+    priority: string;
+    state: string;
+    queuedAt: number;
+    deliveredAt?: number;
+  }): void => {
+    const agentId = row.agentId ?? 'agent-1';
+    db.prepare(
+      `INSERT INTO mailboxes
+         (entry_id, agent_id, message_id, thread_key, priority, state, queued_at, delivered_at, coalesced)
+       VALUES (?, ?, ?, 'group--dev', ?, ?, ?, ?, 1)`,
+    ).run(
+      `${agentId}:${row.messageId}`,
+      agentId,
+      row.messageId,
+      row.priority,
+      row.state,
+      row.queuedAt,
+      row.deliveredAt ?? null,
+    );
+  };
+
+  it('已结算且超期 → 删除；未超期的不动', () => {
+    const now = 100 * DAY;
+    insert({ messageId: 'old', priority: 'P1', state: 'consumed', queuedAt: now - 20 * DAY, deliveredAt: now - 10 * DAY });
+    insert({ messageId: 'new', priority: 'P1', state: 'consumed', queuedAt: now - 2000, deliveredAt: now - 1000 });
+
+    const res = new Mailbox(db, true).gc({ now });
+    expect(res.deletedSettled).toBe(1);
+    expect(new Mailbox(db, true).getEntry('agent-1', 'old')).toBeUndefined();
+    expect(new Mailbox(db, true).getEntry('agent-1', 'new')).toBeDefined();
+  });
+
+  it('长期未消费的 P3 → 删除；P1 queued 永不因超期被删', () => {
+    const now = 100 * DAY;
+    insert({ messageId: 'p3', priority: 'P3', state: 'queued', queuedAt: now - 5 * DAY });
+    insert({ messageId: 'p1', priority: 'P1', state: 'queued', queuedAt: now - 5 * DAY });
+
+    const res = new Mailbox(db, true).gc({ now });
+    expect(res.deletedStaleP3).toBe(1);
+    expect(new Mailbox(db, true).getEntry('agent-1', 'p3')).toBeUndefined();
+    expect(new Mailbox(db, true).getEntry('agent-1', 'p1')?.state).toBe('queued');
+  });
+
+  it('单 agent 已结算超上限 → 删最旧的，保留最新的 N 条', () => {
+    const now = 100 * DAY;
+    for (let i = 0; i < 5; i++) {
+      insert({
+        messageId: `m${i}`,
+        priority: 'P1',
+        state: 'consumed',
+        queuedAt: now - 5000 + i,
+        deliveredAt: now - 5000 + i,
+      });
+    }
+
+    const res = new Mailbox(db, true).gc({ now, maxSettledPerAgent: 2 });
+    expect(res.deletedOverCap).toBe(3);
+    const mb = new Mailbox(db, true);
+    expect(mb.getEntry('agent-1', 'm0')).toBeUndefined();
+    expect(mb.getEntry('agent-1', 'm1')).toBeUndefined();
+    expect(mb.getEntry('agent-1', 'm2')).toBeUndefined();
+    expect(mb.getEntry('agent-1', 'm3')).toBeDefined();
+    expect(mb.getEntry('agent-1', 'm4')).toBeDefined();
+  });
+
+  it('无事可清 → 全零，不抛错', () => {
+    const res = new Mailbox(db, true).gc({ now: 1 });
+    expect(res).toEqual({ deletedSettled: 0, deletedStaleP3: 0, deletedOverCap: 0 });
+    expect(count()).toBe(0);
+  });
+});
+
+describe('Mailbox.pendingByThread（v2.1.9 收件箱徽标）', () => {
+  let db: SqliteDatabaseLike;
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'ds-mb-inbox-'));
+    db = await makeDb(tmpDir);
+  });
+
+  afterEach(() => {
+    try { db?.close(); } catch { /* ignore */ }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const enqueue = (mb: Mailbox, threadKey: string, messageId: string, priority: 'P0' | 'P1' | 'P2' = 'P1'): void => {
+    mb.enqueue({ agentId: 'leader', messageId, threadKey, priority, queuedAt: Date.now() });
+  };
+
+  it('空邮箱 → total 0，byThread 为空', () => {
+    expect(new Mailbox(db, true).pendingByThread('leader')).toEqual({ total: 0, byThread: [] });
+  });
+
+  it('按线程分组并按条数降序', () => {
+    const mb = new Mailbox(db, true);
+    enqueue(mb, 'dm--a', 'm1');
+    enqueue(mb, 'dm--a', 'm2');
+    enqueue(mb, 'dm--b', 'm3');
+    expect(mb.pendingByThread('leader')).toEqual({
+      total: 3,
+      byThread: [
+        { threadKey: 'dm--a', count: 2 },
+        { threadKey: 'dm--b', count: 1 },
+      ],
+    });
+  });
+
+  it('已 delivered 的不计入（否则徽标永远消不掉）', () => {
+    const mb = new Mailbox(db, true);
+    enqueue(mb, 'dm--a', 'm1');
+    enqueue(mb, 'dm--a', 'm2');
+    mb.drainAtSafePoint('leader', {
+      point: 'turn-boundary', turn: 1, allowPriorities: ['P1'], maxItems: 5,
+    });
+    expect(mb.pendingByThread('leader').total).toBe(0);
+  });
+
+  it('其它 agent 的邮箱不影响 leader 计数', () => {
+    const mb = new Mailbox(db, true);
+    mb.enqueue({ agentId: 'agent-1', messageId: 'x', threadKey: 'dm--a', priority: 'P1', queuedAt: 1 });
+    expect(mb.pendingByThread('leader').total).toBe(0);
+    expect(mb.pendingByThread('agent-1').total).toBe(1);
+  });
+});
