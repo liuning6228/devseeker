@@ -51,7 +51,7 @@ import { maybeAutoReindex } from './core/index/auto-indexer.js';
 import { initIndexStatusBar, setIndexStatusBar } from './ui/index-status-bar.js';
 import { InlineDiffController } from './ui/inline-diff-decorator.js';
 import { DIFF_VIEW_URI_SCHEME } from './ui/streaming-diff-view.js';
-import { openSqliteDatabase, defaultSqlitePath } from './core/storage/sqlite-db.js';
+import { openSqliteDatabase, defaultSqlitePath, getStorageFallbackReason } from './core/storage/sqlite-db.js';
 import { SqliteCheckpointStore } from './core/storage/sqlite-checkpoint-store.js';
 import { getPrimaryRootPath } from './core/workspace/roots.js';
 import { registerE2eSeams, shouldRegisterE2eSeams } from './test-seams/e2e-seams.js';
@@ -803,6 +803,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     : undefined;
   if (sessionDb) {
     DualMindChatPanel.sharedSqliteDb = sessionDb;
+  }
+  // v2.3.3 · 存储降级必须叫出来：sql.js 加载不到时会回退到内存库，
+  // 所有历史会话/团队/线程都“消失”（磁盘数据其实完好）。
+  // 之前只写一行 log，用户只会看到“我的数据没了”。
+  const fallbackReason = getStorageFallbackReason();
+  if (fallbackReason) {
+    log.error({ fallbackReason }, 'storage degraded to in-memory db (history will look empty)');
+    void vscode.window.showErrorMessage(
+      'DevSeeker 无法加载本地数据库模块（sql.js），已降级为内存库：历史会话与团队不会显示，新数据也不会保存。'
+      + '请重新安装完整的平台安装包（内含依赖），而不是 --no-dependencies 打的单文件包。',
+    );
   }
   void maybeAutoReindex({
     context,

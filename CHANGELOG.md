@@ -5,6 +5,44 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.3] - 2026-11-06
+
+修「重启后团队名字消失」：**存储降级成内存库时必须报警**。
+
+### 现象与证据
+
+现场日志（`DraftPort/.devseeker/logs/runtime.log`，重载后）：
+
+```
+ERROR sqlite.db: Cannot find module 'sql.js'
+  Require stack: ~/.vscode/extensions/devseeker.devseeker-2.3.2/out/extension.js
+  msg: "sql.js WASM module not available, using in-memory stub"
+INFO  sqlite.migrator: legacy migration done {sessions:0, ...}
+ERROR extension: ENOENT .../out/tree-sitter.wasm
+```
+
+磁盘上的库文件完好（`devseeker.sqlite` 17 MB），团队/会话都还在；
+真正的问题是 **我上一轮装的是 `vsce package --no-dependencies` 打的单文件包**，
+里面没有任何 `node_modules`（实测：平台包 31 个 `node_modules/sql.js` 条目，单文件包 0 个），
+所以 `sql.js` 加载失败 → 回退内存库 → 侧栏空空如也。
+
+### Fixed
+
+- `sqlite-db.ts`：新增 `getStorageFallbackReason()` / `__resetStorageFallbackReason()`，
+  降级时记录原因。
+- `extension.ts`：激活后若处于降级状态，除 `log.error` 外**弹 `showErrorMessage`**，
+  明确告知“历史会话与团队不会显示、新数据也不会保存，请安装完整平台安装包”。
+  在此之前它只写一行 log，用户只会以为“数据丢了”。
+
+### 发版纪律（写进 CHANGELOG 以免再犯）
+
+- 本地验证/发布一律用 `npm run package`（含依赖 + 离线模型 + 平台原生库）；
+- `npx vsce package --no-dependencies` 只能用于“看包大小/文件清单”，**不可安装**。
+
+### 测试
+
+- 全量回归：见输出（降级路径依赖真实模块缺失，单测不覆盖，靠日志+弹窗双重可见性保障）
+
 ## [2.3.2] - 2026-11-06
 
 修「团队创建依然没有完成」的真正卡点：**方案出炉后不推卡片，用户没有可点的批准按钮**。

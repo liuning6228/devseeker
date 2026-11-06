@@ -446,6 +446,25 @@ export interface OpenSqliteOptions {
  * v1.8.3 · better-sqlite3 主路径（同步），sql.js fallback（async）。
  * 每次调用都新建一个 Database 实例；调用方自己缓存。
  */
+/**
+ * v2.3.3 · 降级原因（包缺依赖时 sql.js 加载不到）。
+ *
+ * 为什么必须往外暴露：降级成内存库后，所有历史会话/团队/线程看起来「一夜消失」，
+ * 用户看到的就是“我的数据没了”。实际上磁盘上的库完好，只是没加载到。
+ * 静默降级曾真实误导过排查（见 2.3.2 单文件包事故）。
+ */
+let storageFallbackReason: string | undefined;
+
+/** 本次启动是否降级为内存库；undefined = 正常 */
+export function getStorageFallbackReason(): string | undefined {
+  return storageFallbackReason;
+}
+
+/** 仅供测试重置 */
+export function __resetStorageFallbackReason(): void {
+  storageFallbackReason = undefined;
+}
+
 export async function openSqliteDatabase(opts: OpenSqliteOptions): Promise<SqliteDatabaseLike> {
   const factory = opts.factory ?? defaultFactory;
   const db = await factory(opts.dbPath);
@@ -501,6 +520,8 @@ async function defaultFactory(filePath: string): Promise<SqliteDatabaseLike> {
     return new SqlJsDatabase(db, filePath);
   } catch (err) {
     log.error({ err: String(err) }, 'sql.js WASM module not available, using in-memory stub');
+    // v2.3.3 · 记录降级原因：宿主会据此弹错，避免“数据没了”的误判
+    storageFallbackReason = err instanceof Error ? err.message : String(err);
     // Graceful fallback: 返回一个内存 stub，保证面板不崩溃
     // 功能受限（无法持久化），但核心 UI 可用
     return new InMemoryDb();
