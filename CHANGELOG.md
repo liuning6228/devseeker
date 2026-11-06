@@ -5,6 +5,69 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-11-06
+
+修一个**团队建了却在发第一条消息后消失**的真实故障（用户现场日志 + 数据库已验证）。
+
+### 根因：团队被写到 `session_id='default'`，之后再也读不到
+
+时间线（`DraftPort/.devseeker/logs/runtime.log` + `devseeker.sqlite`）：
+
+```
+20:23:54  点「新建团队」 → teams.session_id = 'default'（此时还没有会话）
+            ↳ 侧栏此刻还能看到（UI 也是用 'default' 查）
+20:24:35  发第一条消息 → startTask 新建会话 s-mw4y5jji-…
+之后      侧栏改按 s-mw4y5jji-… 查 → 团队消失，且永不出现
+```
+
+UI 在无会话时给协作请求兜底 `sessionId='default'`（`App.tsx` 的 `sidebarSessionId`），
+而 `startTask` 随后会**新建**一个会话，两边从此不同键。数据库里确实有 `teams` 行，
+所以不是“没创建”，而是**发第一条消息后丢失**。
+
+### Fixed · 写侧（真正的根因）
+
+- 新增 `panel.ensureCollabSession()`：协作**写**操作（`team_create` / `team_start_planning` /
+  `team_submit_feedback`）在无会话时直接造一个真实会话、**先落库**再写数据。
+  `'default'` 桶从此不再被写入（只用于读历史残留）。
+  这同时解决了两个衍生故障：`新建对话 → 建团队 → 打开旧会话` 时团队永久不可见；
+  两个窗口共用一库时孤儿被另一端的下一个会话抢走。
+- 读侧 `resolveCollabSessionId(hostSessionId, preferred)`（纯函数）统一优先级：
+  宿主有会话就以宿主为准，否则采信 UI 的真实 id，最后才退 `'default'`。
+
+### Fixed · 历史数据修复（`src/core/collab/session-adopt.ts`）
+
+`adoptOrphanCollabData(db, {sessionId, sessionCreatedAt})` 把 `'default'` 下
+时间不晚于会话起点的 `teams / threads / work_events` 改挂到该会话，并同步改写
+`meta['progress.<teamId>']` 里内嵌的 `sessionId`（否则认领后进度区是空的）。
+
+三条约束（均为首轮评审后修正）：
+1. **不按 teams 门控**：三张表各自迁移，否则“团队迁走、线程失败”会让线程永久锁死；
+2. **迁移后复核 `remaining`**：本仓库 sql.js 的 `run()` 会吞掉异常并返回 `changes:0`，
+   事务内也感知不到失败，只能靠“迁移前后计数差”判断真实迁移量并留待重试；
+3. **只挂在会话生命周期点**（`ensureCollabSession` / `startTask` 预创建 / `handleLoadSession`），
+   **不在读路径 `pushTeams` 里写库**（否则一次侧栏刷新就可能搬走别的窗口的数据）。
+
+### 评审发现并修掉的阻塞级问题
+
+- **认领发生在会话落库之前**：`startTask` 先造内存会话再认领，若本轮在
+  `buildUserContent`（附件过大）或 Provider 选择阶段提前 `return`，会话从未落库，
+  数据被挂到一个**幽灵 id** 上且不会再被任何路径救回。现改为**先 `saveSession` 再认领**。
+- **读路径写库**：`pushTeams()` 里的认领已移除（见上）。
+- **删团队会漏线程**：按派生 key 额外精确删除「用户↔Leader」线程，
+  覆盖仍在 `'default'` 桶、`listThreads(sessionId)` 扫不到的遗留线程。
+
+### 为用户现有数据做的验证
+
+拿现场库副本跑了一遍认领：孤儿团队 `team-mw4y4nz6-bjno`（phase=requirement）
+与它的线程 `dm--leader-team-mw4y4nz6-bjno--user` 均成功改挂，`default` 清空。
+
+### 测试
+
+- 新增 `tests/core/session-adopt.test.ts`（11）：`resolveCollabSessionId` 优先级三条 /
+  三表改挂 / **无线程门控** / 时间守卫 / 幂等 / default 与空 id 直返 / 混批按行粒度 /
+  **进度快照 sessionId 迁移** / **缝测试（建团队→建会话→`TeamStore.list` 可见）**
+- 全量回归见下方“验证”输出
+
 ## [2.3.0] - 2026-11-06
 
 发布汇总版本：自 2.0.2 起的协作链路修复与 FR 补齐随本版本一并发布。

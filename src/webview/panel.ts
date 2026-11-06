@@ -229,6 +229,8 @@ import {
   clearSedimentedSeq,
   flushThreadMemory,
 } from '../core/collab/thread-memory.js';
+// v2.3.1 · 认领「没有会话时创建的团队/线程」（否则它们在侧栏永不出现）
+import { adoptOrphanCollabData, resolveCollabSessionId } from '../core/collab/session-adopt.js';
 import { buildMemoryTreeBlock } from '../core/memory/explore-inject.js';
 import { buildCodeHintsBlock, buildKnowledgeHintsBlock, type HintHit } from '../core/index/context-hints.js';
 import { expandHits, formatExpansionBlock } from '../core/index/hit-expansion.js';
@@ -2569,10 +2571,27 @@ export class DualMindChatPanel {
     }
   }
 
+  /**
+   * v2.3.1 · 协作数据到底属于哪个会话。
+   *
+   * UI 在“还没有会话”时会兑底发 `'default'`（见 `App.tsx` 的 `sidebarSessionId`）；
+   * 但第一条消息一到，`startTask` 就会新建 `s-xxx` 会话，之后宿主全按新 id 读写，
+   * 团队就留在 `'default'` 里——表现就是「点了创建但侧栏什么都不出现」。
+   *
+   * 所以以**宿主的 currentSession 为准**：只要宿主已有会话，就忽略 UI 传来的 id。
+   */
+  private collabSessionId(preferred?: string): string {
+    return resolveCollabSessionId(this.currentSession?.id, preferred);
+  }
+
   /** 推送团队列表快照（组织架构视图数据源） */
   private pushTeams(sessionId: string): void {
     const store = this.teamStore;
     if (!store) return; // initDb 未完成，静默跳过
+
+    // 注意：认领（adopt）**不在这里**做。侧栏刷新是高频读路径，
+    // 读接口写库会把“另一个窗口正在用的数据”搬走（评审 S3）。
+    // 认领只挂在会话生命周期点：ensureCollabSession / startTask 预创建 / handleLoadSession。
     const maxSubAgents = readCollabConfig().maxSubAgents;
     const teams = store.list(sessionId).map((t) => ({
       teamId: t.teamId,
@@ -3146,6 +3165,18 @@ export class DualMindChatPanel {
           team.leaderId,
           ...(team.members ?? []).map((m) => m.id),
         ]);
+        // v2.3.1 · 先按派生 key 精确删「用户↔Leader」线程：
+        // 它可能还留在 'default' 桶（遗留数据未认领），listThreads(sessionId) 扫不到
+        try {
+          const leaderThreadKey = deriveThreadKey({
+            kind: 'user-agent',
+            participantIds: ['user', team.leaderId],
+          });
+          threads.deleteThread(leaderThreadKey);
+          clearSedimentedSeq(db, leaderThreadKey);
+        } catch (e) {
+          log.warn({ err: String(e), teamId }, 'delete leader thread failed');
+        }
         for (const t of threads.listThreads(sessionId)) {
           if (!t.participants.some((p) => involved.has(p.id))) continue;
           threads.deleteThread(t.threadKey);
@@ -3469,6 +3500,76 @@ export class DualMindChatPanel {
     });
   }
 
+  /**
+   * v2.3.1 · 把「没有会话时创建的协作数据」认领到当前会话。
+   *
+   * ## 为什么必须做
+   *
+   * UI 在无会话时给协作请求兑底 `sessionId='default'`（`App.tsx` 的
+   * `sidebarSessionId`）。用户先点「新建团队」再发第一条消息时：
+   * 团队/线程被写到 `'default'`，而 `startTask` 随后会新建一个 `s-xxx` 会话，
+   * 之后所有读写都按 `s-xxx` ⇒ **团队永远不再出现**，用户看到的就是
+   * “点了创建但没创建”。
+   *
+   * ## 为何加时间守卫
+   *
+   * 只认领「创建时间早于/等于本会话创建时间」的行：若用户后来加载了一个
+   * 更早的旧会话，孤儿数据的 `created_at` 会大于该会话的 `created_at`，
+   * 此时不该抢其它会话的东西。
+   */
+  private adoptOrphanCollabData(sessionId: string, sessionCreatedAt: number): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      const res = adoptOrphanCollabData(db, { sessionId, sessionCreatedAt });
+      if (res.teams + res.threads + res.events + res.progress > 0) {
+        log.info({ sessionId, ...res }, 'adopted orphan collab data into session');
+      }
+      // sql.js 的 run() 会吞异常，只能靠“迁移后还剩多少”判断是否真成功
+      if (res.remaining > 0) {
+        log.warn({ sessionId, remaining: res.remaining }, 'orphan collab data partially adopted; will retry');
+      }
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'adoptOrphanCollabData failed');
+    }
+  }
+
+  /**
+   * v2.3.1 · 协作写操作前确保“真的有一个已落库的会话”。
+   *
+   * ## 为什么不只是“兑底 default”
+   *
+   * 旧做法：没会话就把数据写到 `'default'`，等以后建会话再认领。但：
+   * 1. `新建对话 → 建团队 → 打开旧会话` 会因时间守卫拒绝而**永久看不见**；
+   * 2. 两个窗口共用一个库时，孤儿会被**另一个窗口**的下一个会话抢走。
+   *
+   * 所以写侧直接造一个真会话并**先落库**，`'default'` 只在读历史残留时出现。
+   */
+  private async ensureCollabSession(): Promise<string> {
+    if (this.currentSession) return this.currentSession.id;
+    const now = Date.now();
+    const session: StoredSession = {
+      id: newSessionId(),
+      createdAt: now,
+      updatedAt: now,
+      title: '新会话',
+      messages: [],
+      sessionCost: [],
+    };
+    this.currentSession = session;
+    try {
+      // 先落库再认领：评审发现的 BLOCKER——会话只存在内存时，
+      // 一旦本轮任务在前置阶段早退（附件过大 / 无可用 Provider），
+      // 认领会把数据挂到一个**从未落库**的 id 上，之后再也救不回来。
+      await this.sessionStore.saveSession(session);
+    } catch (e) {
+      log.warn({ err: String(e) }, 'ensureCollabSession: saveSession failed');
+    }
+    this.pushSessionList();
+    this.adoptOrphanCollabData(session.id, session.createdAt);
+    return session.id;
+  }
+
   private pushSessionList(): void {
     const sessions: SessionSummary[] = this.sessionStore.listSessions().map((s) => ({
       id: s.id,
@@ -3640,25 +3741,29 @@ export class DualMindChatPanel {
         });
         break;
 
-      case 'get_teams':
+      case 'get_teams': {
+        // v2.3.1 · 统一按宿主会话归属（UI 的 'default' 兑底只在真的没会话时生效）
+        const sid = this.collabSessionId(msg.sessionId);
         // 一次请求拿全部侧栏数据：团队 + 窗口 + 时间线
-        this.pushTeams(msg.sessionId);
-        this.pushThreads(msg.sessionId);
-        this.pushWorkEvents(msg.sessionId);
+        this.pushTeams(sid);
+        this.pushThreads(sid);
+        this.pushWorkEvents(sid);
         // 顺带扫描 @ 超时（AC-4.2.2）—— 不注册常驻定时器（契约 C6）
-        this.sweepExpiredObligations(msg.sessionId);
+        this.sweepExpiredObligations(sid);
         // v2.1 · 协作线程沉淀：侧栏是「用户在看有没有事发生」的时刻，
         // 也是天然的静默判定点（默认 5 分钟阈值）
-        void this.sedimentCollabThreads(msg.sessionId);
+        void this.sedimentCollabThreads(sid);
         break;
+      }
 
       case 'export_collab':
-        void this.handleExportCollab(msg.sessionId);
+        void this.handleExportCollab(this.collabSessionId(msg.sessionId));
         break;
 
       case 'delete_team':
         // v2.2.0 · 删除团队（FR-13）：级联清线程 + 进度快照，执行中拒绝
-        this.handleDeleteTeam(msg.sessionId, msg.teamId);
+        // 注：删除**不**造会话（create 才造），否则「删一个旧团队」反而新建一个空会话
+        this.handleDeleteTeam(this.collabSessionId(msg.sessionId), msg.teamId);
         break;
 
       case 'get_thread_messages':
@@ -3670,15 +3775,18 @@ export class DualMindChatPanel {
         break;
 
       case 'team_create':
-        this.handleTeamCreate(msg.sessionId, msg.name);
+        // v2.3.1 · 写侧先保证有真会话（否则团队会落到 'default' 桶）
+        void this.ensureCollabSession().then((sid) => this.handleTeamCreate(sid, msg.name));
         break;
 
       case 'team_start_planning':
-        this.handleTeamStartPlanning(msg.sessionId, msg.teamId);
+        void this.ensureCollabSession()
+          .then((sid) => this.handleTeamStartPlanning(sid, msg.teamId));
         break;
 
       case 'team_submit_feedback':
-        this.handleTeamFeedback(msg.sessionId, msg.teamId, msg.text);
+        void this.ensureCollabSession()
+          .then((sid) => this.handleTeamFeedback(sid, msg.teamId, msg.text));
         break;
 
       case 'update_embed_config':
@@ -4102,6 +4210,8 @@ export class DualMindChatPanel {
     this.taskLoop?.abort();
     this.taskLoop = null;
     this.currentSession = s;
+    // v2.3.1 · 加载会话时认领历史遗留的 'default' 协作数据（时间守卫不会抢更早的会话）
+    this.adoptOrphanCollabData(s.id, s.createdAt);
     this.costTracker.resetSession();
     this.skillDedup.clear(); // W9.11 · 切换会话清除 ALREADY LOADED 记录
     // v2.1.6 · 换会话 = 新的对话上下文，防震荡与频率计数全部清零
@@ -4403,6 +4513,15 @@ export class DualMindChatPanel {
         sessionCost: [],
       };
       log.info({ sessionId: this.currentSession.id }, '[W-UI2] pre-create session for checkpoint');
+      // v2.3.1 · 先落库再认领：会话只存内存时一旦本轮前置阶段早退（附件过大、
+      // 无可用 Provider），认领会把数据挂到一个从未落库的 id 上，之后再救不回。
+      try {
+        await this.sessionStore.saveSession(this.currentSession);
+        this.pushSessionList();
+      } catch (e) {
+        log.warn({ err: String(e) }, 'pre-create session save failed');
+      }
+      this.adoptOrphanCollabData(this.currentSession.id, this.currentSession.createdAt);
     }
 
     // Router 选 Provider —— 基于历史 + 本轮输入做决策
