@@ -5,6 +5,43 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.4] - 2026-11-06
+
+修「加载 Web 视图时出错：Could not register service worker: InvalidStateError」
+与 `tree-sitter.wasm` 缺失引发的 unhandledRejection。
+
+### Fixed · Service Worker 注册竞争
+
+`src/webview/html.ts` 里注入的“注销残留 SW”脚本，原本在文档**一开始**就执行：
+
+```js
+if ('serviceWorker' in navigator) navigator.serviceWorker.getRegistrations().then(…) // 立即 unregister
+```
+
+而 VS Code 的 webview 正是靠它自己的 SW 去服务 `vscode-webview://` 下的
+`main.js` / `main.css`。启动瞬间注销会与**本次加载的注册**竞争，
+在部分 VS Code 版本上直接报：
+
+```
+Could not register service worker: InvalidStateError:
+Failed to register a ServiceWorker: The document is in an invalid state.
+```
+
+现改为 `load` 事件 + 5s 后清理（**只清理，不重载**）：本次加载不受影响；
+若上次真残留了坏 SW，下次打开就是干净的。
+
+### Fixed · tree-sitter.wasm 未随包
+
+日志里的 `ENOENT .../out/tree-sitter.wasm` + `unhandledRejection`：
+`Parser.init()` 默认按 `__dirname + '/tree-sitter.wasm'` 解析，bundle 后是 `out/`，
+而 esbuild **不会拷贝 wasm**。现在构建时自动拷
+`node_modules/web-tree-sitter/tree-sitter.wasm → out/tree-sitter.wasm`，
+AST 切分不再降级为行式切分。
+
+### 测试
+
+- 全量回归见输出；`out/tree-sitter.wasm` 构建产物已验证存在（190 KB）
+
 ## [2.3.3] - 2026-11-06
 
 修「重启后团队名字消失」：**存储降级成内存库时必须报警**。

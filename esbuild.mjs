@@ -2,6 +2,31 @@
 // - VSCode 扩展入口打 CommonJS bundle 到 out/extension.js
 // - 外部化 `vscode` 和所有原生依赖，避免 esbuild 试图打包它们
 import { build, context } from 'esbuild';
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+/**
+ * v2.3.4 · 把 web-tree-sitter 的运行时 wasm 拷到 out/。
+ *
+ * 为什么必需：`Parser.init()` 默认按 `__dirname + '/tree-sitter.wasm'` 解析，
+ * 而 bundle 后的 `__dirname` 是 `out/`。不拷的话每次启动都会抛
+ * `ENOENT .../out/tree-sitter.wasm` → unhandledRejection + AST 切分降级。
+ * wasm 不能 bundle（Emscripten 产物），只能拷贝。
+ */
+function copyRuntimeWasm() {
+  const pairs = [
+    ['node_modules/web-tree-sitter/tree-sitter.wasm', 'out/tree-sitter.wasm'],
+  ];
+  for (const [from, to] of pairs) {
+    try {
+      if (!existsSync(from)) continue;
+      mkdirSync(dirname(to), { recursive: true });
+      copyFileSync(from, to);
+    } catch (e) {
+      console.warn(`[esbuild] copy ${from} → ${to} failed:`, e?.message ?? e);
+    }
+  }
+}
 
 const isWatch = process.argv.includes('--watch');
 const isProd = process.env.NODE_ENV === 'production';
@@ -66,6 +91,7 @@ async function run() {
       build(extensionConfig),
       build(workerConfig),
     ]);
+    copyRuntimeWasm();
     console.log('[esbuild] build complete');
   }
 }

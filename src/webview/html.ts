@@ -67,13 +67,26 @@ export function getWebviewHtml(
 <body>
   <div id="root"></div>
   <script nonce="${nonce}">
-    // 主动注销残留 Service Worker，避免 VS Code webview 的 SW 注册失败错误
-    // Ref: https://github.com/microsoft/vscode/issues/247035
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.getRegistrations().then(function(regs) {
-        for (var i = 0; i < regs.length; i++) { regs[i].unregister(); }
-      }).catch(function() {});
-    }
+    // v2.3.4 · 注销残留 Service Worker 的时机改到“页面加载完成之后”。
+    //
+    // 旧实现是文档一开始就 getRegistrations() + unregister()，
+    // 而 VS Code 的 webview 正是靠它自己的 SW 去服务 vscode-webview:// 下的
+    // main.js / main.css。启动瞬间就注销会与这次加载的注册竞争，
+    // 在部分 VS Code 版本上直接报：
+    //   Could not register service worker: InvalidStateError:
+    //   Failed to register a ServiceWorker: The document is in an invalid state.
+    //
+    // 现在只在 load 完 5s 后清一次（仅清理，不重载）：本次加载不受影响，
+    // 若上次真的残留了坏 SW，下次打开就是干净的。
+    window.addEventListener('load', function() {
+      setTimeout(function() {
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.getRegistrations().then(function(regs) {
+            for (var i = 0; i < regs.length; i++) { regs[i].unregister(); }
+          }).catch(function() {});
+        }
+      }, 5000);
+    });
   </script>
   <script type="module" nonce="${nonce}" src="${jsUrl}"></script>
 </body>
