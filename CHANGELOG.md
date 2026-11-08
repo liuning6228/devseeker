@@ -5,6 +5,55 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.5] - 2026-11-08
+
+对 2.3.1~2.3.4 做一轮对抗式代码评审，修掉评审提出的 **2 个 BLOCKER + 6 个 SHOULD FIX**。
+
+### BLOCKER
+
+**B1 · 重载后侧栏仍然是空的（且比 2.3.0 更糟）**
+2.3.1 把协作数据从 `'default'` 桶搬到了真实会话，但读侧没同步：
+重载后宿主 `currentSession` 为 undefined（`tryRestoreLatestSession` 刻意不恢复），
+UI 只能发 `'default'` → `TeamStore.list('default')` 恒为空。
+修法：`collabSessionId()` 无当前会话时**只读**兜底到「最近一个会话」，
+且 `team_start_planning / team_submit_feedback / delete_team` 改为以**团队自己的 session_id** 为准，
+避免 `ensureCollabSession` 再造新会话把老团队写丢。
+
+**B2 · 方案卡片没有任何恢复路径**
+三个断点叠在一起，导致重开后永远看不到批准按钮：
+1. `handleLoadSession` 里先采集推卡、再 `post(history)`，而 `history` 是**整体替换**消息流 → 卡片被冲掉；
+2. `isSamePlan` 命中后直接 return，所以第二次不会再推；
+3. `ready` 分支完全没有恢复逻辑。
+修法：新增 `restorePlanCard(sessionId)`，**从 DB 的 `team.plan` 直接重推**，
+挂在 `handleLoadSession` 的 history 之后 与 `ready`（有当前会话时）。
+
+### SHOULD FIX
+
+- **S1 · planning 期每条普通问答都弹“方案解析失败”**：`capturePlanFromAssistant` 新增 `announce` 选项，
+  只有「开始组建」那一轮（`planningAwaitingPlan` 标记）才提示，其余静默。
+- **S2 · 只改 duty/parallelism 的方案永远进不了库**：`planSignature` 指纹扩展到
+  `parallelism + name + role + duty`（仍排除 rationale）。否则“把 Agent-2 职责改成写测试”
+  会因指纹相同被跳过，批准后子智能体拿到旧职责。
+- **S3 · 批准时出现两张一模一样的卡片**：批准路径不再推新卡，改为 `state:'approved'` 状态迁移；
+  `ORG_PLAN` reducer 按 teamId 去重（新版本把旧卡置 `superseded`，批准把卡置 `approved`）。
+- **S4 · 进度快照不受时间守卫约束**：`migrateProgressSnapshots` 现在只迁移
+  「团队确实已挂到本会话」的条目；早退分支不再无条件迁移（旧行为会把被守卫拦下的团队的进度搬走，两边都读不出）。
+- **S5 · `ensureCollabSession().then(...)` 没有 catch**：三个写入口全部补 `.catch` 回 `team_feedback_result`，
+  `handleTeamCreate` 内部也包 try/catch —— 存储降级/占位库时 `TeamStore.create` 会抛，旧代码是静默无反馈。
+- **S6 · `parseOrgPlan` 用 `Math.random()` 兜底成员名**：改为按位置 `Agent-${i+1}`。
+  随机名会让指纹每次都变，正是“一次普通问答把 v1 推到 v5”的元凶。
+
+### CONSIDER 同步修掉
+
+- **C1 · `teamStore` 被永久绑到占位 `InMemoryDb`**：`initDb()` 换真实库后重置 `teamStoreInstance`（并清 `lastInboxTotal`），
+  避免 `get_teams` 早于 WASM 初始化时把协作读写钉死在内存库上（表现为“团队永远不出现”）。
+
+### 测试
+
+- `team.test.ts` +3（只改 duty / 只改 parallelism / 全同）
+- `prompts.test.ts` +1（缺 name 按位置命名且两次解析一致）
+- `session-adopt.test.ts` +2（守卫拦下时进度快照不得搬走；无可认领行时不动快照）
+
 ## [2.3.4] - 2026-11-06
 
 修「加载 Web 视图时出错：Could not register service worker: InvalidStateError」

@@ -1073,7 +1073,18 @@ export type WebviewOutboundMessage =
   /** 某窗口的消息列表（回推 get_thread_messages） */
   | { type: 'thread_messages'; payload: ThreadMessagesPayload }
   /** 方案出炉（Leader 输出后推送，前端渲染 org_plan 卡片） */
-  | { type: 'team_plan_ready'; teamId: string; plan: OrgPlanPayload; text: string }
+  /**
+   * 方案卡片（v2.3.5 增 state）：
+   * - `pending`（默认）新方案或恢复旧方案，展示“待审批”；
+   * - `approved` 同一 team 的卡片改为“已批准”，**不新增第二张卡**。
+   */
+  | {
+    type: 'team_plan_ready';
+    teamId: string;
+    plan: OrgPlanPayload;
+    text: string;
+    state?: 'pending' | 'approved';
+  }
   /** 反馈处理结果（决定 create / revise / clarify / hold） */
   | { type: 'team_feedback_result'; payload: TeamFeedbackResultPayload }
   /** 团队进度（FR-7：只在关键节点推送） */

@@ -207,24 +207,29 @@ export function revisePlan(team: TeamSnapshot, next: Omit<OrgPlan, 'version' | '
 }
 
 /**
- * 方案指纹（v2.3.2）——判断“这一轮 Leader 输出的方案是否与已存的相同”。
+ * 方案指纹（v2.3.2，v2.3.5 扩充）——判断“这一轮 Leader 输出的方案是否与已存的相同”。
  *
- * 为什么需要：方案出炉时要立即入库并推卡片（否则用户看不到可批准的卡片），
- * 而每轮任务结束都会尝试采集，`team.plan` 已存在时不能无脑再 revise，
- * 否则一次普通问答就会让版本从 v1 涨到 v5。
+ * 为何需要：方案出炉时要立即入库并推卡片，而每轮任务结束都会尝试采集，
+ * 已存在时不能无脑再 revise，否则一次普通问答会让版本从 v1 涨到 v5。
  *
- * 指纹只含**会影响分工的字段**（成员名 + 角色），不含 rationale/createdAt：
- * 改文案不该被当成“新方案”。
+ * **包含 duty 与 parallelism**（v2.3.5 修正）：之前只比 name+role，
+ * 导致“并行度改成 1”“把 Agent-2 职责改成写测试”这类调整永远进不了库，
+ * 卡片不刷新、批准后子智能体拿到的仍是旧职责。
+ *
+ * 仍不含 rationale：改文案不算新方案。
  */
-export function planSignature(plan: Pick<OrgPlan, 'members'> | undefined): string {
+export function planSignature(plan: Pick<OrgPlan, 'members' | 'parallelism'> | undefined): string {
   if (!plan) return '';
-  return plan.members.map((m) => `${m.name}\u0000${m.role}`).join('\u0001');
+  const members = plan.members
+    .map((m) => `${m.name}\u0000${m.role}\u0000${m.duty}`)
+    .join('\u0001');
+  return `${plan.parallelism ?? 0}\u0002${members}`;
 }
 
-/** 两个方案的分工是否一致（用于避免重复推卡片 / 重复升版） */
+/** 两个方案是否实质相同（用于避免重复推卡片 / 重复升版） */
 export function isSamePlan(
-  a: Pick<OrgPlan, 'members'> | undefined,
-  b: Pick<OrgPlan, 'members'> | undefined,
+  a: Pick<OrgPlan, 'members' | 'parallelism'> | undefined,
+  b: Pick<OrgPlan, 'members' | 'parallelism'> | undefined,
 ): boolean {
   return planSignature(a) === planSignature(b);
 }

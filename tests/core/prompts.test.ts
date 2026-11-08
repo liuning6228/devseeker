@@ -154,3 +154,21 @@ describe('renderTeamPhaseSection（v2.1.8 阶段约束注入）', () => {
     expect(new Set([a, b, c]).size).toBe(3);
   });
 });
+
+describe('parseOrgPlan · v2.3.5 稳定命名', () => {
+  it('成员缺 name 时按位置命名 Agent-1/Agent-2（不能随机）', () => {
+    const raw = JSON.stringify({
+      rationale: '按线并行',
+      parallelism: 2,
+      members: [
+        { role: '后端', duty: 'a', reason: 'r1' },
+        { role: '测试', duty: 'b', reason: 'r2' },
+      ],
+    });
+    const first = parseOrgPlan(raw, CTX)!;
+    const second = parseOrgPlan(raw, CTX)!;
+    expect(first.members.map((m) => m.name)).toEqual(['Agent-1', 'Agent-2']);
+    // 关键：两次解析必须一致，否则每次采集都被当成“新方案”，版本会无限膨胀
+    expect(second.members.map((m) => m.name)).toEqual(first.members.map((m) => m.name));
+  });
+});

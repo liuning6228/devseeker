@@ -1291,6 +1291,11 @@ export class DualMindChatPanel {
       (this as any).sessionStore = new SqliteSessionStore({ db: this.sqliteDb });
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (this as any).usageStore = new SqliteUsageStore({ db: this.sqliteDb, dbPath });
+      // v2.3.5 · 关键：协作 store 是惰性 memoize 的，可能在 initDb 完成前就被
+      // get_teams 创建并绑定到占位 InMemoryDb 上。不重置的话，本场会话后续所有
+      // 团队读写都打在一个没有表的内存库上 → “团队永远不出现”。
+      this.teamStoreInstance = null;
+      this.lastInboxTotal = -1;
       // 继承面板开启前的累计：这些记录当时没有 sink，只能靠合并进 initialTotal 保留。
       const carried = this.costTracker.carryOver({
         base: this.sessionStore.loadTotalCost(),
@@ -2582,7 +2587,18 @@ export class DualMindChatPanel {
    * 所以以**宿主的 currentSession 为准**：只要宿主已有会话，就忽略 UI 传来的 id。
    */
   private collabSessionId(preferred?: string): string {
-    return resolveCollabSessionId(this.currentSession?.id, preferred);
+    if (this.currentSession) return this.currentSession.id;
+    // v2.3.5 · 读侧兼顾“重载后还没有当前会话”：
+    // 2.3.1 之后协作数据都存在真实会话里，而重载后 `currentSession` 是 undefined，
+    // UI 只能发 'default' —— 不兜底最近会话的话，侧栏会一直空到用户手点历史会话。
+    // 注意：这里只读，**不**设置 currentSession（不改变“不自动恢复会话”的既有语义）。
+    let latest: string | undefined;
+    try {
+      latest = this.sessionStore.listSessions()[0]?.id;
+    } catch {
+      latest = undefined;
+    }
+    return resolveCollabSessionId(undefined, latest ?? preferred);
   }
 
   /** 推送团队列表快照（组织架构视图数据源） */
@@ -3062,7 +3078,21 @@ export class DualMindChatPanel {
     const now = Date.now();
     const teamId = `team-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const leaderId = `leader-${teamId}`;
-    store.create({ teamId, sessionId, name: trimmed, leaderId, now });
+    try {
+      store.create({ teamId, sessionId, name: trimmed, leaderId, now });
+    } catch (e) {
+      // v2.3.5 · 写失败必须告知（存储降级/占位库时这里会抛），不能静默
+      log.warn({ err: String(e), sessionId }, 'team create failed');
+      this.post({
+        type: 'team_feedback_result',
+        payload: {
+          teamId: '',
+          action: 'hold',
+          reason: `创建团队失败：${e instanceof Error ? e.message : String(e)}`,
+        },
+      });
+      return;
+    }
     // v2.1.2 · 设计 §6.10「确认后动作」：创建团队必须同时建 `user--leader` 线程
     // 并写入首条 system 消息，否则侧栏窗口无数据源、后续消息无处可投。
     this.ensureLeaderThread(sessionId, leaderId, trimmed, `团队「${trimmed}」已创建，主智能体已就绪。请先描述你的需求，我会先做澄清再出方案。`);
@@ -3204,7 +3234,11 @@ export class DualMindChatPanel {
     }
   }
 
-  /** 用户发出「开始组建」信号：requirement → planning */
+  /** v2.3.5 · 本轮是否为「开始组建」发起的出方案任务（决定解析失败时要不要弹提示） */
+  private planningAwaitingPlan = false;
+
+  /**
+   * 用户发出「开始组建」信号：requirement → planning */
   private handleTeamStartPlanning(sessionId: string, teamId: string): void {
     const store = this.teamStore;
     if (!store) return;
@@ -3231,6 +3265,8 @@ export class DualMindChatPanel {
     // 不拼 buildPlanPrompt 的 goal（宿主拿不到对话语义），
     // 让模型从本会话上下文推断，只固定输出格式。
     const maxSub = readCollabConfig().maxSubAgents;
+    // v2.3.5 · 标记“这一轮应该在出方案”，解析失败时才会提示用户
+    this.planningAwaitingPlan = true;
     void this.startTask(
       '可以开始组建了。请根据本会话已确认的需求，输出**组织架构方案 JSON**（只输出 JSON，不要解释、不要 markdown 围栏）：\n' +
       '{"rationale":"分组依据（一句话）","parallelism":2,"members":[{"name":"Agent-1","role":"角色","duty":"职责","reason":"为什么需要它而不是主智能体兼任"}]}\n' +
@@ -3255,7 +3291,10 @@ export class DualMindChatPanel {
    * 每轮任务结束都会调一次；用 `isSamePlan` 比对已存方案，分工没变就不重复推、
    * 不重复升版（否则一次普通问答会把 v1 推成 v5）。
    */
-  private capturePlanFromAssistant(sessionId: string): void {
+  private capturePlanFromAssistant(
+    sessionId: string,
+    opts: { readonly announce?: boolean } = {},
+  ): void {
     const store = this.teamStore;
     if (!store) return;
     try {
@@ -3269,15 +3308,18 @@ export class DualMindChatPanel {
         now: Date.now(),
       });
       if (!plan) {
-        // 解析不到不要静默：告诉用户下一步怎么办，否则又变成“点了没反应”
-        this.post({
-          type: 'team_feedback_result',
-          payload: {
-            teamId: team.teamId,
-            action: 'hold',
-            reason: '方案没能解析成结构化 JSON。请回复“重新出方案”，或手动告诉主智能体要调整哪里',
-          },
-        });
+        // v2.3.5 · 只有**真的该出方案的那一轮**才提示。
+        // 旧实现每轮 planning 期普通问答都弹一次“方案没能解析”，变成了噪音。
+        if (opts.announce) {
+          this.post({
+            type: 'team_feedback_result',
+            payload: {
+              teamId: team.teamId,
+              action: 'hold',
+              reason: '方案没能解析成结构化 JSON。请回复“重新出方案”，或手动告诉主智能体要调整哪里',
+            },
+          });
+        }
         return;
       }
 
@@ -3309,6 +3351,30 @@ export class DualMindChatPanel {
       );
     } catch (e) {
       log.warn({ err: String(e), sessionId }, 'capturePlanFromAssistant failed');
+    }
+  }
+
+  /**
+   * v2.3.5 · 按状态恢复方案卡片（从 DB 读，不依赖任何 push 事件）。
+   *
+   * 为什么必需：`history` 是全量替换消息流，而卡片是靠 `team_plan_ready` 追加进去的。
+   * 会话重载/切回时，之前的卡片必然被 history 冲掉，而 `isSamePlan` 又阻止再次采集——
+   * 用户于是只看到“团队在待审批，但没有可点的卡”。
+   */
+  private restorePlanCard(sessionId: string): void {
+    const store = this.teamStore;
+    if (!store) return;
+    try {
+      const team = store.list(sessionId).find((t) => t.phase === 'planning' && t.plan);
+      if (!team?.plan) return;
+      this.post({
+        type: 'team_plan_ready',
+        teamId: team.teamId,
+        plan: team.plan,
+        text: renderPlanMessage(team.plan),
+      });
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'restorePlanCard failed');
     }
   }
 
@@ -3391,12 +3457,14 @@ export class DualMindChatPanel {
           withPlan.plan!.members.map((m, i) => `${i + 1}. ${m.name}（${m.role}）：${m.duty}`).join('\n'),
       );
 
-      // 把方案推给前端渲染 org_plan 卡片
+      // v2.3.5 · 卡片已经在“方案出炉”时推过了，这里只把它标为已批准。
+      // 旧实现在这里再推一张 pending 卡 → 界面出现两张一样的方案，旧卡永远待审批且点了报错。
       this.post({
         type: 'team_plan_ready',
         teamId,
         plan: withPlan.plan!,
         text: renderPlanMessage(withPlan.plan!),
+        state: 'approved',
       });
       this.post({ type: 'team_feedback_result', payload: { teamId, action: 'create' } });
       this.pushTeams(sessionId);
@@ -3620,10 +3688,23 @@ export class DualMindChatPanel {
    * 1. `新建对话 → 建团队 → 打开旧会话` 会因时间守卫拒绝而**永久看不见**；
    * 2. 两个窗口共用一个库时，孤儿会被**另一个窗口**的下一个会话抢走。
    *
-   * 所以写侧直接造一个真会话并**先落库**，`'default'` 只在读历史残留时出现。
+   * ## v2.3.5 · 优先用目标团队自己的会话
+   *
+   * `team_start_planning` / `team_submit_feedback` 针对的是**已有团队**，
+   * 它的 `session_id` 才是唯一正确答案。若此时盲目新建会话，老团队会被“又写丢一次”。
    */
-  private async ensureCollabSession(): Promise<string> {
+  private async ensureCollabSession(ownerSessionId?: string): Promise<string> {
     if (this.currentSession) return this.currentSession.id;
+
+    // 目标团队已归属某个真实会话 → 直接加载它（不造新会话）
+    if (ownerSessionId && ownerSessionId !== 'default') {
+      const existing = this.sessionStore.getSession(ownerSessionId);
+      if (existing) {
+        await this.handleLoadSession(ownerSessionId);
+        return ownerSessionId;
+      }
+    }
+
     const now = Date.now();
     const session: StoredSession = {
       id: newSessionId(),
@@ -3645,6 +3726,15 @@ export class DualMindChatPanel {
     this.pushSessionList();
     this.adoptOrphanCollabData(session.id, session.createdAt);
     return session.id;
+  }
+
+  /** v2.3.5 · 取某个团队归属的会话 id（用于不需要造会话的写入口） */
+  private teamSessionId(teamId: string): string | undefined {
+    try {
+      return this.teamStore?.get(teamId)?.sessionId;
+    } catch {
+      return undefined;
+    }
   }
 
   private pushSessionList(): void {
@@ -3725,6 +3815,8 @@ export class DualMindChatPanel {
         this.pushSessionList();
         this.pushIndexStatus();
         this.pushModeStatus();
+        // v2.3.5 · webview 重载后卡片会随消息流一起清空，按 DB 状态恢复一张
+        if (this.currentSession) this.restorePlanCard(this.currentSession.id);
         this.pushLocale(); // M7-7 · 透传语言，webview 端固定文案据此本地化
         this.pushNickname(); // 推送用户自定义昵称
         this.pushGeneralPrefs(); // 设置 → 通用 →「能力开关」初值
@@ -3840,7 +3932,11 @@ export class DualMindChatPanel {
       case 'delete_team':
         // v2.2.0 · 删除团队（FR-13）：级联清线程 + 进度快照，执行中拒绝
         // 注：删除**不**造会话（create 才造），否则「删一个旧团队」反而新建一个空会话
-        this.handleDeleteTeam(this.collabSessionId(msg.sessionId), msg.teamId);
+        // v2.3.5 · 以团队自己的 session_id 为准，避免扫错会话的线程
+        this.handleDeleteTeam(
+          this.teamSessionId(msg.teamId) ?? this.collabSessionId(msg.sessionId),
+          msg.teamId,
+        );
         break;
 
       case 'get_thread_messages':
@@ -3853,17 +3949,44 @@ export class DualMindChatPanel {
 
       case 'team_create':
         // v2.3.1 · 写侧先保证有真会话（否则团队会落到 'default' 桶）
-        void this.ensureCollabSession().then((sid) => this.handleTeamCreate(sid, msg.name));
+        // v2.3.5 · 加上 catch：写失败/存储降级时必须告知用户，不能变成“点了没反应”
+        void this.ensureCollabSession()
+          .then((sid) => this.handleTeamCreate(sid, msg.name))
+          .catch((e) => this.post({
+            type: 'team_feedback_result',
+            payload: {
+              teamId: '',
+              action: 'hold',
+              reason: `创建团队失败：${e instanceof Error ? e.message : String(e)}`,
+            },
+          }));
         break;
 
       case 'team_start_planning':
-        void this.ensureCollabSession()
-          .then((sid) => this.handleTeamStartPlanning(sid, msg.teamId));
+        // v2.3.5 · 已有团队 → 以它自己的 session_id 为准，避免造新会话把老团队写丢
+        void this.ensureCollabSession(this.teamSessionId(msg.teamId))
+          .then((sid) => this.handleTeamStartPlanning(sid, msg.teamId))
+          .catch((e) => this.post({
+            type: 'team_feedback_result',
+            payload: {
+              teamId: msg.teamId,
+              action: 'hold',
+              reason: `开始组建失败：${e instanceof Error ? e.message : String(e)}`,
+            },
+          }));
         break;
 
       case 'team_submit_feedback':
-        void this.ensureCollabSession()
-          .then((sid) => this.handleTeamFeedback(sid, msg.teamId, msg.text));
+        void this.ensureCollabSession(this.teamSessionId(msg.teamId))
+          .then((sid) => this.handleTeamFeedback(sid, msg.teamId, msg.text))
+          .catch((e) => this.post({
+            type: 'team_feedback_result',
+            payload: {
+              teamId: msg.teamId,
+              action: 'hold',
+              reason: `处理反馈失败：${e instanceof Error ? e.message : String(e)}`,
+            },
+          }));
         break;
 
       case 'update_embed_config':
@@ -4289,8 +4412,9 @@ export class DualMindChatPanel {
     this.currentSession = s;
     // v2.3.1 · 加载会话时认领历史遗留的 'default' 协作数据（时间守卫不会抢更早的会话）
     this.adoptOrphanCollabData(s.id, s.createdAt);
-    // v2.3.2 · 会话里可能已经有“方案已输出但没入卡片”的卡死状态 → 补采集一次
-    this.capturePlanFromAssistant(s.id);
+    // v2.3.2 / v2.3.5 · 会话里可能已经有“方案已输出但没入卡片”的卡死状态 → 补采集一次。
+    // 注意：这里**不** announcing（用户只是切会话，不需要弹错误）。
+    this.capturePlanFromAssistant(s.id, { announce: false });
     this.costTracker.resetSession();
     this.skillDedup.clear(); // W9.11 · 切换会话清除 ALREADY LOADED 记录
     // v2.1.6 · 换会话 = 新的对话上下文，防震荡与频率计数全部清零
@@ -4320,6 +4444,10 @@ export class DualMindChatPanel {
     });
     this.pushCostSummary();
     this.pushSessionList();
+    // v2.3.5 · 卡片必须“按状态渲染”，不能依赖 push 事件的历史：
+    // `history` 是整体替换消息流的，之前捕获时推的卡片会被它冲掉。
+    // 所以这里在 history 之后，直接按 DB 里的 team.plan 重推一张。
+    this.restorePlanCard(s.id);
     // Phase 3 · 恢复会话时重新推送 diff 数据，让 ChangeSummary 和 inline decorations 重建
     void this.restoreDiffsForSession(s);
 
@@ -5646,7 +5774,11 @@ export class DualMindChatPanel {
         // v2.1.7 · 进度兜底（Leader 未上报时告知用户本轮结束）
         this.finalizeTeamProgress();
         // v2.3.2 · 方案出炉即入库并推卡片（否则用户看不到可批准的卡片）
-        this.capturePlanFromAssistant(this.currentSession?.id ?? 'default');
+        // v2.3.5 · 只有“开始组建”那一轮解析失败才提示，普通问答不再弹错误
+        this.capturePlanFromAssistant(this.currentSession?.id ?? 'default', {
+          announce: this.planningAwaitingPlan,
+        });
+        this.planningAwaitingPlan = false;
         // Checkpoint：任务结束后落盘（即使失败也记，便于回滚半成品）
         if (coordinator && this.currentSession) {
           const snapshot = loop.getHistorySnapshot().filter((m) => m.role !== 'system');

@@ -277,7 +277,7 @@ export type Action =
    */
   | { type: 'TURN_FINALIZE'; streamId: string; text: string }
   /** 方案出炉：追加一条带 org_plan part 的助手消息（FR-2.2） */
-  | { type: 'ORG_PLAN'; teamId: string; plan: import('../protocol').OrgPlanPayload }
+  | { type: 'ORG_PLAN'; teamId: string; plan: import('../protocol').OrgPlanPayload; state?: 'pending' | 'approved' }
   /** 追加消息到指定线程桶（不影响 state.messages） */
   | { type: 'THREAD_APPEND'; threadKey: string; message: UiMessage }
   /** 切换活跃线程（undefined = 回到单会话模式） */
@@ -321,10 +321,30 @@ export function reducer(state: AppState, action: Action): AppState {
       };
     }
     case 'ORG_PLAN': {
+      // v2.3.5 · 同一 team 只保留一张卡：
+      // - approved：把已有卡置为“已批准”（不新增，否则批准后会多出一张永远 pending 的卡）
+      // - pending（新版本或重载恢复）：旧卡置 superseded，再追加新卡
+      if (action.state === 'approved') {
+        return {
+          ...state,
+          messages: state.messages.map((m) => ({
+            ...m,
+            parts: m.parts.map((p) =>
+              p.kind === 'org_plan' && p.teamId === action.teamId ? { ...p, state: 'approved' as const } : p,
+            ),
+          })),
+        };
+      }
+      const superseded = state.messages.map((m) => ({
+        ...m,
+        parts: m.parts.map((p) =>
+          p.kind === 'org_plan' && p.teamId === action.teamId ? { ...p, state: 'superseded' as const } : p,
+        ),
+      }));
       return {
         ...state,
         messages: [
-          ...state.messages,
+          ...superseded,
           {
             id: nextId('orgplan'),
             role: 'assistant',

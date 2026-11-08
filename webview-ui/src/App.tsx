@@ -537,7 +537,13 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
       if (msg?.type === 'team_plan_ready') {
         // 必须由 AppInner 自己的 reducer 处理：卡片渲染读的正是 AppState.messages。
         // （AppWithNav 的 dispatch 属于 ExtensionStateContext，写进去不会出现在消息流里）
-        dispatch({ type: 'ORG_PLAN', teamId: msg.teamId, plan: msg.plan });
+        // v2.3.5 · state 透传：approved = 把已有卡改为“已批准”，不新增第二张
+        dispatch({
+          type: 'ORG_PLAN',
+          teamId: msg.teamId,
+          plan: msg.plan,
+          ...(msg.state ? { state: msg.state } : {}),
+        });
       }
     }
     window.addEventListener('message', onTeamsMessage);

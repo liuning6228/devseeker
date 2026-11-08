@@ -184,8 +184,10 @@ export function parseOrgPlan(
   const members = obj.members
     .filter((m): m is NonNullable<typeof m> => !!m && typeof m.role === 'string')
     .slice(0, ctx.maxSubAgents)
-    .map((m) => ({
-      name: typeof m.name === 'string' && m.name ? m.name : `Agent-${Math.random().toString(36).slice(2, 6)}`,
+    .map((m, i) => ({
+      // v2.3.5 · 缺失 name 时按**位置**命名，不能用随机串：
+      // 随机名会让 planSignature 每次都变，导致同一段文本每轮都被当成新方案（版本无限膨胀）。
+      name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : `Agent-${i + 1}`,
       role: m.role,
       duty: typeof m.duty === 'string' ? m.duty : '',
       reason: typeof m.reason === 'string' ? m.reason : '',

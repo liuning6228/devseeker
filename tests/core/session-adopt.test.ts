@@ -194,3 +194,30 @@ describe('缝测试：建团队 → 建会话 → 侧栏可见（评审 C4）', 
     expect(teams.list('default')).toHaveLength(0);
   });
 });
+
+describe('adoptOrphanCollabData · v2.3.5 进度快照守卫', () => {
+  it('团队被时间守卫拦下时，它的进度快照不得被搬走', () => {
+    insertTeam('team-later', 'default', 5000);
+    saveProgressSnapshot(db, {
+      sessionId: 'default', teamId: 'team-later', percent: 30, summary: '进行中', updatedAt: 5000,
+    });
+
+    // 用更早的会话（守卫会拒绝 team-later）
+    const res = adoptOrphanCollabData(db, { sessionId: 's-old', sessionCreatedAt: 2000 });
+
+    expect(res.teams).toBe(0);
+    expect(res.progress).toBe(0);
+    // 快照仍在原会话，两个方向都还能读（没被搬到 s-old）
+    expect(readProgressSnapshot(db, 'team-later', 'default')?.percent).toBe(30);
+    expect(readProgressSnapshot(db, 'team-later', 's-old')).toBeUndefined();
+  });
+
+  it('没有任何可认领行时不改任何进度快照', () => {
+    saveProgressSnapshot(db, {
+      sessionId: 'default', teamId: 'team-none', percent: 10, summary: 'x', updatedAt: 1,
+    });
+    const res = adoptOrphanCollabData(db, { sessionId: 's-new', sessionCreatedAt: 9999 });
+    expect(res).toEqual({ teams: 0, threads: 0, events: 0, progress: 0, remaining: 0 });
+    expect(readProgressSnapshot(db, 'team-none', 'default')?.percent).toBe(10);
+  });
+});

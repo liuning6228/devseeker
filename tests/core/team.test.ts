@@ -264,3 +264,25 @@ describe('planSignature / isSamePlan（v2.3.2 方案采集幂等）', () => {
     expect(isSamePlan(undefined, undefined)).toBe(true);
   });
 });
+
+describe('planSignature · v2.3.5 扩充（duty / parallelism 必须进指纹）', () => {
+  const m = (name: string, role: string, duty: string) => ({ name, role, duty, reason: 'r' });
+
+  it('只改 duty → 视为新方案（否则“把职责改成写测试”永远不生效）', () => {
+    const a = { parallelism: 2, members: [m('A', '后端', '写接口')] };
+    const b = { parallelism: 2, members: [m('A', '后端', '写测试')] };
+    expect(isSamePlan(a, b)).toBe(false);
+  });
+
+  it('只改 parallelism → 视为新方案', () => {
+    const a = { parallelism: 2, members: [m('A', '后端', '写接口')] };
+    const b = { parallelism: 1, members: [m('A', '后端', '写接口')] };
+    expect(isSamePlan(a, b)).toBe(false);
+  });
+
+  it('duty/parallelism 全同 → 同一方案', () => {
+    const a = { parallelism: 3, members: [m('A', 'x', 'd1'), m('B', 'y', 'd2')] };
+    const b = { parallelism: 3, members: [m('A', 'x', 'd1'), m('B', 'y', 'd2')] };
+    expect(isSamePlan(a, b)).toBe(true);
+  });
+});

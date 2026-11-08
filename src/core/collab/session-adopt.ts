@@ -94,7 +94,10 @@ export function adoptOrphanCollabData(
     events: countOf(db, `SELECT COUNT(*) AS n FROM work_events WHERE ${T} AND ts <= ?`, sessionCreatedAt),
   };
   if (before.teams + before.threads + before.events === 0) {
-    return { ...EMPTY, progress: migrateProgressSnapshots(db, sessionId) };
+    // v2.3.5 · 什么都没认领就不改任何东西。
+    // 旧实现这里仍无条件跑 migrateProgressSnapshots，会把“被时间守卫拦下的团队”的
+    // 进度快照强行改到本会话，使该团队在两边都读不出进度（快照原值丢失）。
+    return EMPTY;
   }
 
   db.exec('BEGIN IMMEDIATE');
@@ -147,6 +150,17 @@ function migrateProgressSnapshots(db: SqliteDatabaseLike, sessionId: string): nu
       continue;
     }
     if (parsed.sessionId !== ORPHAN_SESSION_ID) continue;
+
+    // v2.3.5 · 只改“团队确实已挂到本会话”的那些。
+    // 否则被时间守卫拦在 'default' 里的团队，其进度快照会被搬到当前会话，
+    // 结果两边都 readProgressSnapshot 失败（快照原值丢了）。
+    const teamId = typeof parsed.teamId === 'string' ? parsed.teamId : '';
+    if (!teamId) continue;
+    const owned = db
+      .prepare(`SELECT 1 AS ok FROM teams WHERE team_id = ? AND session_id = ?`)
+      .get(teamId, sessionId) as { ok: number } | undefined;
+    if (!owned) continue;
+
     parsed.sessionId = sessionId;
     try {
       db.prepare(`UPDATE meta SET value = ? WHERE key = ?`).run(JSON.stringify(parsed), row.key);
