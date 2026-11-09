@@ -3002,11 +3002,10 @@ export class DualMindChatPanel {
       const team = this.teamStore?.list(sessionId).find((t) => t.phase === 'executing');
       const memberIds = (team?.members ?? []).map((m) => m.id);
       const senderIsLeader = from === 'leader' || from === 'main' || from === '主智能体';
-      // v2.3.8 · 群聊目标：只有 Leader 能向群里发言（子代理不得自行群发）
-      if (to.startsWith('group--')) {
-        return senderIsLeader
-          ? { allowed: true }
-          : { allowed: false, reason: '只有主智能体能向群聊发言（FR-3.4）' };
+      // v2.3.10 · 群聊目标：仍限 Leader，但**不再提前放行** —— 后面的频率/去重/防震荡照样生效
+      const isGroupTarget = to.startsWith('group--');
+      if (isGroupTarget && !senderIsLeader) {
+        return { allowed: false, reason: '只有主智能体能向群聊发言（FR-3.4）' };
       }
       const sender = {
         id: from,
@@ -3049,8 +3048,9 @@ export class DualMindChatPanel {
         recipients: [to],
         mode,
         // 有团队时按团队名单做作用域校验；Leader 的所有别名都要算“在团内”
+        // v2.3.10 · 群目标把群键自身也算作合法收件人（否则作用域闸会拒掉群发）
         teamMemberIds: team
-          ? [...memberIds, sender.id, ...LEADER_ALIASES]
+          ? [...memberIds, sender.id, ...LEADER_ALIASES, ...(isGroupTarget ? [to] : [])]
           : [to, sender.id],
         priority: 'P2',
         textLength: message.length,
@@ -3289,6 +3289,8 @@ export class DualMindChatPanel {
 
       this.lastProgress.delete(teamId);
       store.delete(teamId);
+      // v2.3.10 · 连带清掉该团队物化出来的成员专家目录（否则工作区残留过期定义）
+      this.removeTeamMemberAgents(teamId);
 
       this.recordWorkEvent(sessionId, 'phase_change', {
         teamId, from: team.phase, to: 'deleted', name: team.name,
@@ -3498,13 +3500,9 @@ export class DualMindChatPanel {
     const root = getPrimaryRootPath();
     if (!root) return [];
     try {
-      const specs = buildMemberAgentSpecs(
-        team.plan,
-        team.name,
-        Math.max(1, (this.teamStore?.list(this.currentSession?.id ?? 'default').findIndex(
-          (t) => t.teamId === team.teamId,
-        ) ?? 0) + 1),
-      );
+      // v2.3.10 · 用 teamId 派生稳定名，并顺手清掉方案缩员留下的旧成员目录
+      const specs = buildMemberAgentSpecs(team.plan, team.name, team.teamId);
+      this.pruneStaleMemberAgents(root, team.teamId, specs.length);
       for (const spec of specs) {
         const dir = path.join(root, '.devseeker', 'agents', spec.agentName);
         fsSync.mkdirSync(dir, { recursive: true });
@@ -3760,6 +3758,54 @@ export class DualMindChatPanel {
     this.pushCollabInbox(sid);
   }
 
+  /**
+   * v2.3.10 · 把 Leader 本轮最终回复镜像到 `dm--<leaderId>--user` 线程。
+   *
+   * 为什么需要：Leader 只有**一条**输出流（主对话区），他在“人↔Leader”窗口
+   * 里收到的消息处理完后，回复看不见 —— 那个窗口变成单向记录。
+   * 这里在每轮落库之后把最终 assistant 文本追加进线程（幂等：与上一条相同则跳过）。
+   */
+  private mirrorAssistantReplyToLeaderThread(sessionId: string): void {
+    const db = this.sqliteDb;
+    if (!db || !readCollabConfig().enabled) return;
+    try {
+      const team = this.teamStore?.list(sessionId)[0];
+      if (!team) return;
+      const threadKey = deriveThreadKey({
+        kind: 'user-agent',
+        participantIds: ['user', team.leaderId],
+      });
+      const threads = new ThreadStore(db);
+      const thread = threads.getThread(threadKey);
+      if (!thread || thread.sessionId !== sessionId) return;
+
+      const text = this.lastAssistantText(sessionId);
+      if (!text || !text.trim()) return;
+      const last = threads.getMessages(threadKey, {
+        afterSeq: Math.max(0, thread.seq - 1),
+        limit: 1,
+      })[0];
+      if (last?.content.text === text) return;
+
+      const now = Date.now();
+      threads.appendMessage({
+        threadKey,
+        messageId: `msg-l-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        ts: now,
+        sender: { id: team.leaderId, name: team.name, type: 'agent', role: 'main' },
+        recipientIds: [],
+        kind: 'text',
+        content: { text },
+        delivery: { priority: 'P1', requiresReply: false },
+      });
+      this.pushThreads(sessionId);
+      // 若该窗口正开着，顺带刷新；没开时前端会忽略
+      this.handleGetThreadMessages(threadKey);
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'mirrorAssistantReplyToLeaderThread failed');
+    }
+  }
+
   /** v2.3.9 · Leader 空闲时踢一轮，使窗口消息能被真正处理（否则只入队永不消费） */
   private wakeLeaderIfIdle(nudge: string): void {
     if (this.taskLoop?.isRunning()) return;
@@ -3789,6 +3835,38 @@ export class DualMindChatPanel {
     } catch (e) {
       log.warn({ err: String(e), sessionId, threadKey }, 'enqueueLeaderSteering failed');
     }
+  }
+
+  /**
+   * v2.3.10 · 清理团队物化产物：
+   * - 方案缩员时删掉超出当前成员数的 `team<key>-expert<N>` 目录；
+   * - 删除团队时删掉该团队的全部成员目录（否则工作区会残留过期专家定义）。
+   *
+   * 失败只 warn：清理属于卫生工作，不能因为删目录失败而阻断业务动作。
+   */
+  private pruneStaleMemberAgents(root: string, teamId: string, keepCount: number): void {
+    try {
+      const base = path.join(root, '.devseeker', 'agents');
+      if (!fsSync.existsSync(base)) return;
+      const prefix = `team${teamId.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(-6) || '1'}-expert`;
+      for (const name of fsSync.readdirSync(base)) {
+        if (!name.startsWith(prefix)) continue;
+        const idx = Number(name.slice(prefix.length));
+        if (Number.isFinite(idx) && idx > keepCount) {
+          fsSync.rmSync(path.join(base, name), { recursive: true, force: true });
+        }
+      }
+    } catch (e) {
+      log.warn({ err: String(e), teamId }, 'pruneStaleMemberAgents failed');
+    }
+  }
+
+  /** v2.3.10 · 删除团队时清掉它的成员专家目录 */
+  private removeTeamMemberAgents(teamId: string): void {
+    const root = getPrimaryRootPath();
+    if (!root) return;
+    this.pruneStaleMemberAgents(root, teamId, 0);
+    this.agentLoader?.invalidate();
   }
 
   /**
@@ -6205,6 +6283,8 @@ export class DualMindChatPanel {
         log.info('runWithProvider finally: persisting session');
         await this.persistCurrentSession(loop);
         log.info('runWithProvider finally: session persisted');
+        // v2.3.10 · 让“人↔Leader”窗口也能看到回复
+        this.mirrorAssistantReplyToLeaderThread(this.currentSession?.id ?? 'default');
         // v2.1 · 落库完成 → 清除在飞标记（下次启动不再提示「上次被中断」）
         this.endInflightTask();
         // v2.1 · 长程记忆：沉淀一条「任务连续性」记录（目标 / 改动文件 / 未完成项）

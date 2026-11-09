@@ -115,3 +115,21 @@ describe('buildMemberAgentSpecs · 多团队不冲突（v2.3.9）', () => {
     expect(t2[0]!.agentName).toBe('team2-expert1');
   });
 });
+
+describe('memberAgentName · teamId 派生（v2.3.10 可反算/可清理）', () => {
+  it('同一 teamId 始终得到同一名字', () => {
+    expect(memberAgentName('team-mw4y4nz6-bjno', 1)).toBe(memberAgentName('team-mw4y4nz6-bjno', 1));
+  });
+
+  it('不同 teamId 得到不同名字（不会互相覆盖）', () => {
+    expect(memberAgentName('team-aaa111', 1)).not.toBe(memberAgentName('team-bbb222', 1));
+  });
+
+  it('名字只含 [a-z0-9-]，可直接做目录名', () => {
+    expect(memberAgentName('team-mw4y4nz6-bjno', 3)).toMatch(/^team[a-z0-9]+-expert3$/);
+  });
+
+  it('数字形式仍兼容（旧用例/测试）', () => {
+    expect(memberAgentName(2, 1)).toBe('team2-expert1');
+  });
+});

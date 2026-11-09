@@ -5,6 +5,38 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.10] - 2026-11-09
+
+清掉 v2.3.9 里明确记录的三条已知限制。
+
+### 1 · 群聊不再绕过频率 / 去重 / 防震荡
+
+- `guardCollabSend` 对 `group--` 目标**不再提前放行**：仍限 Leader，但随后照常走
+  对聊挂起 → @义务上限 → `guardSend`（长度/频率/作用域） → 同源去重 → 出口计数。
+- 作用域闸把**群键自身**计入合法收件人（否则会被当成"未知收件人"拒掉）。
+- 效果：Leader 在群里循环刷同一句话会被"同一条消息 5 分钟内已发过"拦住，
+  每分钟出口频率也计入 `OutboundRateCounter`。
+
+### 2 · 成员专家产物可清理 + 命名可反算
+
+- `memberAgentName(teamKey, index)` 改为**从 teamId 派生**短键：
+  `team-mw4y4nz6-bjno` → `teamz6bjno-expert1`。名稳定、可反算，不再怕会话内增删团队。
+- 新增 `pruneStaleMemberAgents()`：批准方案时**删掉方案缩员后多出来的目录**；
+  `handleDeleteTeam` 调用 `removeTeamMemberAgents()` 把该团队的全部成员目录清掉，
+  并 `agentLoader.invalidate()`。
+- 失败只 `warn`：清理属于卫生工作，不阻断业务动作。
+
+### 3 · Leader 的回复也会落回「人↔Leader」窗口
+
+- 新增 `mirrorAssistantReplyToLeaderThread()`：每轮落库后把最终 assistant 文本
+  追加到 `dm--<leaderId>--user` 线程（幂等：与上一条相同则跳过），
+  并推送刷新——于是那个窗口不再只有用户自己说的话。
+
+### 测试
+
+- `member-agent.test.ts` +4（teamId 派生稳定性/不碰撞/目录名安全/数字兼容）
+- 全量：281 文件 / **4052 用例通过**（2 skipped）
+
 ## [2.3.9] - 2026-11-09
 
 对 v2.3.7/v2.3.8 做完整代码评审，修掉 **4 BLOCKER + 6 SHOULD FIX**。

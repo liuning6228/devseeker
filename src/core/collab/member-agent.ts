@@ -45,8 +45,14 @@ export const MEMBER_AGENT_TOOLS: readonly string[] = [
  * `slugifyAgentName` 会得到空串。所以按“团队序号 + 成员序号”生成 ASCII 名，
  * 保证：① 多次批准得到同一个名字（幂等）；② 不撞内置类型（research/verify…）。
  */
-export function memberAgentName(teamIndex: number, memberIndex: number): string {
-  return `team${Math.max(1, teamIndex)}-expert${Math.max(1, memberIndex)}`;
+export function memberAgentName(teamKey: string | number, memberIndex: number): string {
+  const idx = Math.max(1, Math.floor(memberIndex));
+  if (typeof teamKey === 'number') {
+    return `team${Math.max(1, Math.floor(teamKey))}-expert${idx}`;
+  }
+  // v2.3.10 · 用 teamId 派生稳定短键：重启/增删团队都不会变，删团队时才能反算目录名
+  const key = teamKey.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(-6) || '1';
+  return `team${key}-expert${idx}`;
 }
 
 /** 该成员作为子代理的一句话描述（Agent 工具的选择依据） */
@@ -106,11 +112,14 @@ export interface MemberAgentSpec {
 export function buildMemberAgentSpecs(
   plan: Pick<OrgPlan, 'members'>,
   teamName: string,
-  /** 团队序号（同一会话内稳定即可）；v2.3.9 修：不能再硬编码 1，否则第二个团队会覆盖第一个团队的专家定义 */
-  teamIndex = 1,
+  /**
+   * 团队标识（建议直接传 teamId）；v2.3.9 修掉硬编码 1，v2.3.10 改为 teamId 派生：
+   * 会话内增删团队都不会重命名，删团队时也能反算目录。
+   */
+  teamKey: string | number = 1,
 ): MemberAgentSpec[] {
   return plan.members.map((member, i) => ({
-    agentName: memberAgentName(teamIndex, i + 1),
+    agentName: memberAgentName(teamKey, i + 1),
     member,
     description: memberAgentDescription(teamName, member),
     systemPrompt: memberAgentSystemPrompt({ teamName, member }),
