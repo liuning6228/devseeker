@@ -394,6 +394,10 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [threadHasMoreBefore, setThreadHasMoreBefore] = useState(false);
   /** v2.3.8 · 在主编辑区展示的窗口（undefined = 返回主对话） */
   const [mainThreadKey, setMainThreadKey] = useState<string | undefined>(undefined);
+  /** v2.3.9 · 主区域独立消息缓冲（侧栏切窗口不串台） */
+  const [mainThreadMessages, setMainThreadMessages] = useState<ThreadMessagePayload[]>([]);
+  const mainThreadMessagesRef = useRef<ThreadMessagePayload[]>([]);
+  const mainThreadKeyRef = useRef<string | undefined>(undefined);
   /** 已请求过但还没回来的空洞，避免重复拉 */
   const pendingGapRef = useRef<Set<string>>(new Set());
   /** 团队进度（FR-7）：只在关键节点推送 */
@@ -488,22 +492,39 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
       }
       if (msg?.type === 'thread_messages') {
         const payload = msg.payload as ThreadMessagesPayload;
-        if (!payload || payload.threadKey !== activeThreadKeyRef.current) return;
+        if (!payload) return;
+        const isSidebar = payload.threadKey === activeThreadKeyRef.current;
+        const isMain = payload.threadKey === mainThreadKeyRef.current;
+        if (!isSidebar && !isMain) return;
 
         // replace = 首屏/重载（已按 seq 升序）；append = 空洞补拉或加载更早
-        const merged = payload.mode === 'append'
-          ? mergeBySeq(threadMessagesRef.current, payload.messages)
-          : [...payload.messages].sort((a, b) => a.seq - b.seq);
+        const mergeInto = (
+          prev: ThreadMessagePayload[],
+        ): ThreadMessagePayload[] => (payload.mode === 'append'
+          ? mergeBySeq(prev, payload.messages)
+          : [...payload.messages].sort((a, b) => a.seq - b.seq));
 
-        threadMessagesRef.current = merged;
-        setThreadMessages(merged);
-        setThreadHasMoreBefore(payload.hasMoreBefore);
+        let probe: ThreadMessagePayload[] = [];
+        if (isSidebar) {
+          const merged = mergeInto(threadMessagesRef.current);
+          threadMessagesRef.current = merged;
+          setThreadMessages(merged);
+          setThreadHasMoreBefore(payload.hasMoreBefore);
+          probe = merged;
+        }
+        // v2.3.9 · 主区域用**独立**缓冲：否则侧栏切窗口会把主区域内容串成别的线程
+        if (isMain) {
+          const merged = mergeInto(mainThreadMessagesRef.current);
+          mainThreadMessagesRef.current = merged;
+          setMainThreadMessages(merged);
+          probe = merged;
+        }
 
         // FR-8.2 R3 · 空洞自动补拉：只补「中间/尾部」缺口；
         // 前导缺口属“更早的历史”，交给用户点「加载更早」，不自动拉。
-        if (merged.length > 0) {
-          const gaps = findSeqGaps(merged.map((m) => m.seq), {
-            expectedStart: merged[0]!.seq,
+        if (probe.length > 0) {
+          const gaps = findSeqGaps(probe.map((m) => m.seq), {
+            expectedStart: probe[0]!.seq,
             expectedEnd: payload.totalCount,
           });
           const gap = gaps[0];
@@ -678,6 +699,11 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
           // 方案 B：会话切换/清空历史 → 清理 StreamController 残留会话
           streamController.resetAll();
           streamMsgIdRef.current = null;
+          // v2.3.9 · 换会话时关闭主区域窗口，避免拿旧会话的线程继续发言
+          setMainThreadKey(undefined);
+          mainThreadKeyRef.current = undefined;
+          setMainThreadMessages([]);
+          mainThreadMessagesRef.current = [];
           dispatch({
             type: 'HISTORY_RESET',
             messages: msg.messages as HistoryMessage[],
@@ -1389,6 +1415,9 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             }}
             onOpenThreadInMain={(threadKey) => {
               setMainThreadKey(threadKey);
+              mainThreadKeyRef.current = threadKey;
+              setMainThreadMessages([]);
+              mainThreadMessagesRef.current = [];
               setActiveThreadKey(threadKey);
               activeThreadKeyRef.current = threadKey;
               postToHost({ type: 'get_thread_messages', threadKey });
@@ -1536,7 +1565,12 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             <div style={{ marginTop: 8 }}>
               <button
                 type="button"
-                onClick={() => setMainThreadKey(undefined)}
+                onClick={() => {
+                  setMainThreadKey(undefined);
+                  mainThreadKeyRef.current = undefined;
+                  setMainThreadMessages([]);
+                  mainThreadMessagesRef.current = [];
+                }}
                 style={{
                   fontSize: 11, padding: '2px 8px', cursor: 'pointer',
                   background: 'transparent', borderRadius: 4,
@@ -1550,8 +1584,12 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
                 title={threads.find((t) => t.threadKey === mainThreadKey)?.title ?? mainThreadKey}
                 kind={threads.find((t) => t.threadKey === mainThreadKey)?.kind}
                 participants={threads.find((t) => t.threadKey === mainThreadKey)?.participantNames}
-                messages={threadMessages}
-                onSend={(text) => postToHost({ type: 'send_thread_message', threadKey: mainThreadKey, text })}
+                messages={mainThreadMessages}
+                onSend={
+                  threads.find((t) => t.threadKey === mainThreadKey)?.kind === 'agent-agent'
+                    ? undefined
+                    : (text) => postToHost({ type: 'send_thread_message', threadKey: mainThreadKey, text })
+                }
               />
             </div>
           )}

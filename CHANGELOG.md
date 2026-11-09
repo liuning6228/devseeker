@@ -5,6 +5,58 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.9] - 2026-11-09
+
+对 v2.3.7/v2.3.8 做完整代码评审，修掉 **4 BLOCKER + 6 SHOULD FIX**。
+
+### BLOCKER
+
+- **B1 人↔成员窗口是单向的**：子代理 `resume()` 的返回被丢弃，窗口永远只有用户自己那一条。
+  现在把 `summary` 回写成 agent 消息（发送者用成员名），窗口オ成为双向。
+  Leader 窗口的回复仍出现在主对话区（Leader 只有一条输出流），窗口内会有明确提示。
+- **B2 主区域窗口串台 + 跨会话写入**：主区域与侧栏共用 `threadMessages`，
+  侧栏切窗口会把主区域内容换掉；`mainThreadKey` 也不随会话清理。
+  现在主区域用独立缓冲 `mainThreadMessages` + `mainThreadKeyRef`，`history` 到达时全部重置；
+  宿主侧新增 `thread.sessionId !== sid` 与 `kind === 'agent-agent'` 拒绝。
+- **B3 第二个团队覆盖第一个团队的专家定义**：`buildMemberAgentSpecs` 里 `teamIndex = 1` 是硬编码，
+  两团队都写 `team1-expert1/AGENT.md`。 改为参数化（按团队在会话中的序号）。
+- **B4 窗口发言唤不醒空闲 Leader**：邮箱只在 SP-1 轮边界消费，Leader 空闲时永远不会处理。
+  新增 `wakeLeaderIfIdle()`：无运行任务时踢一轮（nudge 文案不带正文，避免与邮箱注入重复）。
+
+### SHOULD FIX
+
+- **S1 多团队认错 Leader**：`teamStore.list(sid)[0]` 改为按 agentId 反查所属团队（leaderId 或 members）。
+- **S2 归属/越权校验**：`send_thread_message` 校验线程属于当前会话且不是 agent-agent；
+  `open_agent_chat` 校验 agentId 属于本会话团队（不再为任意 id 建线程）。
+- **S3 群不存在时谎报成功**：`onMessageSent` 可返回 `false`，`send_message` 据此返回
+  “群聊 xxx 不存在或已归档”。
+- **S4 群聊丢 @ 义务**：群分支补上 mentions 解析 + `MentionObligationStore.create` + `markAnswered`，
+  与私聊一致（FR-4.1/4.2）。
+- **S6 主区域对 agent-agent 线程也显示输入框**：主区域按 `kind` 禁用输入，宿主也已拒绝。
+- **S7 中文输入法误发送**：`ThreadView` 与主 `Composer` 的 Enter 发送均加 `isComposing` 判断。
+
+### CONSIDER
+
+- 切窗口清空草稿（`ThreadView` 用 `title` 作依赖）。
+- 用户/群消息不再写 `recipientIds`（成员邮箱无消费者，只会积累永不结算的死行）。
+- 群消息 `sender.name` 改用成员名/团队名，不再显示 agentId。
+- `subagent_type` 先 `trim()` 再解析（自定义 agent 是精确匹配，空格漂移会让整轮派发失败）。
+- `group_create` 返回文案改为 `to=group--<groupId>`（与新的 send_message 一致）。
+- `open_agent_chat` 存储未就绪时不再静默返回，改为 hold 提示。
+
+### 明确未做（已知限制）
+
+- **群聊绕过频率/去重/防震荡**：`guardCollabSend` 对群目标仍提前放行（仅校验 Leader 身份）。
+  群刷屏防护需要先把“收件人”概念扩到群，留待后续。
+- **物化产物不清理**：删除团队/方案缩员不会删 `.devseeker/agents/team*-expert*`。
+- **Leader DM 回复不落窗口**：Leader 只有一条输出流（主对话），窗口只保留用户发出的消息。
+
+### 测试
+
+- `member-agent.test.ts` +1（不同 teamIndex 不冲突）
+- `send-message-group.test.ts` +1（群不存在 → ok:false）
+- 全量回归见输出
+
 ## [2.3.8] - 2026-11-09
 
 按 1 → 2 → 3 补齐**窗口与群聊**（设计 §4.1 / FR-3.4 / R5）。

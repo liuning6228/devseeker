@@ -194,7 +194,10 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
       registry = undefined;
     }
 
-    if (!isNewPath && registry && !registry.resolve(args.subagent_type)) {
+    // v2.3.9 · 归一化后再解析/透传：自定义 agent 是 Map 精确匹配，
+    // 模型输出多一个空格或大小写漂移就会整轮派发失败（原来固定 Research 不会遭遇）。
+    const requestedType = args.subagent_type.trim();
+    if (!isNewPath && registry && !registry.resolve(requestedType)) {
       const avail = registry.list().map((d) => d.type).join(' / ');
       return {
         ok: false,
@@ -202,6 +205,7 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
         errorCode: ErrorCodes.SUBAGENT_INVOCATION_INVALID,
       };
     }
+    args = { ...args, subagent_type: requestedType };
 
     // ── 新路径：完整实现 ──
     if (isNewPath) {

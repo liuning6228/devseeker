@@ -112,7 +112,7 @@ export class GroupCreateTool implements ITool<GroupCreateArgs, ToolResult> {
         `<group_created name="${name}" threadKey="${created.threadKey}">`,
         `群「#${name}」已创建，共 ${created.memberCount} 人。`,
         '',
-        '在这个群里发言请用 send_message 并把 to 填为群成员 agentId；',
+        `在群里发言请用 send_message，to 填 "${created.threadKey}"（group--<groupId> 形式），仅 Leader 可用；`,
         '@某人会为它创建回复义务（60 秒未回会上报）。',
         `</group_created>`,
       ].join('\n'),

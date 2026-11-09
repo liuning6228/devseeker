@@ -73,3 +73,16 @@ describe('SendMessageTool · 群聊目标', () => {
     expect(res.content).toContain('send_message');
   });
 });
+
+describe('SendMessageTool · 群不存在（v2.3.9）', () => {
+  it('宿主返回 false → 工具报错，不谎报已写入', async () => {
+    const tool = new SendMessageTool({
+      findRunningAgent: () => undefined,
+      guardSend: () => ({ allowed: true }),
+      onMessageSent: () => false,
+    });
+    const res = await tool.execute({ to: 'group--missing', message: 'x' }, ctx);
+    expect(res.ok).toBe(false);
+    expect(res.content).toContain('不存在或已归档');
+  });
+});

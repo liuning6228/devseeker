@@ -12,7 +12,7 @@
  * 侧栏内联是低风险的第一步；等 P6 有了多窗口切换器再迁到主区域。
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ThreadMessagePayload } from '../../protocol.js';
 
 export interface ThreadViewProps {
@@ -81,6 +81,8 @@ export function ThreadView({
   title, messages, onClose, kind, participants, hasMoreBefore, onLoadMore, onSend, onOpenInMain,
 }: ThreadViewProps): JSX.Element {
   const [draft, setDraft] = useState('');
+  // v2.3.9 · 切窗口时清空草稿，避免“在 A 写的字被发到 B”
+  useEffect(() => { setDraft(''); }, [title]);
   const submit = () => {
     const text = draft.trim();
     if (!text || !onSend) return;
@@ -224,6 +226,8 @@ export function ThreadView({
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
+                // v2.3.9 · 中文输入法选词时按 Enter 是上屏，不是发送
+                if (e.nativeEvent.isComposing) return;
                 e.preventDefault();
                 submit();
               }

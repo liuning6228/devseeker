@@ -103,8 +103,12 @@ export interface MemberAgentSpec {
   readonly maxTurns: number;
 }
 
-export function buildMemberAgentSpecs(plan: Pick<OrgPlan, 'members'>, teamName: string): MemberAgentSpec[] {
-  const teamIndex = 1;
+export function buildMemberAgentSpecs(
+  plan: Pick<OrgPlan, 'members'>,
+  teamName: string,
+  /** 团队序号（同一会话内稳定即可）；v2.3.9 修：不能再硬编码 1，否则第二个团队会覆盖第一个团队的专家定义 */
+  teamIndex = 1,
+): MemberAgentSpec[] {
   return plan.members.map((member, i) => ({
     agentName: memberAgentName(teamIndex, i + 1),
     member,

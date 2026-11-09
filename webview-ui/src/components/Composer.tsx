@@ -179,6 +179,8 @@ export function Composer({
   const handleKeyDown = useCallback(
     (ev: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (ev.key === 'Enter' && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+        // v2.3.9 · 中文输入法选词时 Enter 是上屏，不是发送
+        if (ev.nativeEvent.isComposing) return;
         ev.preventDefault();
         submit();
         return;

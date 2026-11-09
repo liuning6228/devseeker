@@ -61,7 +61,11 @@ export interface SendMessageDeps {
     readonly from: string;
     readonly to: string;
     readonly message: string;
-  }) => void;
+    /**
+     * v2.3.9 · 可选返回值：`false` = 目标不存在/已归档（目前群聊用）。
+     * 返回 `void` 视为成功（非群目标的行为不变）。
+     */
+  }) => boolean | void;
   /**
    * 发送守卫（设计 §7.3）：频率 / 长度 / 作用域 / 子直连用户。
    *
@@ -146,10 +150,20 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
     // 因此这里明确告诉 Leader：“消息已入群，需要跟进请再发指令”。
     const target = args.to.trim();
     if (target.startsWith('group--')) {
+      let delivered = true;
       try {
-        this.deps.onMessageSent?.({ from, to: target, message: args.message });
+        const r = this.deps.onMessageSent?.({ from, to: target, message: args.message });
+        // v2.3.9 · 群不存在/已归档时不能谎报成功（宿主返回 false）
+        if (r === false) delivered = false;
       } catch {
-        // 落库失败不影响工具结果
+        delivered = false;
+      }
+      if (!delivered) {
+        return {
+          ok: false,
+          content: `Error: 群聊 ${target} 不存在或已归档，消息未发送`,
+          errorCode: ErrorCodes.TOOL_EXEC_FAILED,
+        };
       }
       return {
         ok: true,

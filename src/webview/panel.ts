@@ -966,36 +966,69 @@ export class DualMindChatPanel {
         guardSend: ({ from, to, message }) => this.guardCollabSend(from, to, message),
         // 消息落库（P5）：把 agent 间对话写进 ThreadStore，侧栏窗口才有数据源。
         // 协作关闭时不写（开关关闭直接返回）。
-        onMessageSent: ({ from, to, message }) => {
+        onMessageSent: ({ from, to, message }): boolean | void => {
           if (!readCollabConfig().enabled) return;
           const db = this.sqliteDb;
           if (!db) return;
 
           const sessionId = this.currentSession?.id ?? 'default';
           // v2.3.8 · 群聊：to = `group--<gid>`，写入群线程并扇出到全部成员
+          // v2.3.9 · 返回 false = 群不存在/已归档（工具层据此报错，不再谎报成功）
           if (to.startsWith('group--')) {
             const now = Date.now();
             const threads = new ThreadStore(db);
             const thread = threads.getThread(to);
-            if (!thread) return;
+            if (!thread || thread.archived) return false;
+
             const senderIsLeader = from === 'leader' || from === 'main';
+            const team = this.teamStore?.list(sessionId).find(
+              (t) => (t.members ?? []).some((mm) => thread.participants.some((p) => p.id === mm.id)),
+            );
+            const senderName = senderIsLeader
+              ? (team?.name ?? from)
+              : ((team?.members ?? []).find((mm) => mm.id === from)?.name ?? from);
+
+            // @ 提及：与私聊一致，要建回复义务（FR-4.1/4.2）
+            const mentions = [...message.matchAll(/@([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5-]*)/g)]
+              .map((m) => m[1])
+              .filter((n): n is string => !!n);
+            const messageId = `msg-g-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+
             threads.appendMessage({
               threadKey: to,
-              messageId: `msg-g-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+              messageId,
               ts: now,
               sender: {
                 id: from,
-                name: from,
+                name: senderName,
                 type: 'agent',
                 role: senderIsLeader ? 'main' : 'worker',
               },
-              recipientIds: thread.participants.filter((p) => p.id !== from).map((p) => p.id),
+              // 成员邮箱只由主 loop 消费，此处不写 recipient 行（避免永不结算的死行）
+              recipientIds: [],
               kind: 'text',
-              content: { text: message },
-              delivery: { priority: 'P2', requiresReply: false },
+              content: { text: message, ...(mentions.length > 0 ? { mentions } : {}) },
+              delivery: { priority: 'P2', requiresReply: mentions.length > 0 },
             });
+
+            const obligations = new MentionObligationStore(db);
+            for (const n of mentions) {
+              const mentionedId = team?.members?.find((mm) => mm.name === n)?.id;
+              if (!mentionedId) continue;
+              obligations.create({
+                obligationId: makeObligationId(messageId, mentionedId),
+                threadKey: to,
+                messageId,
+                mentionedAgentId: mentionedId,
+                issuerId: from,
+                createdAt: now,
+                timeoutMs: MENTION_TIMEOUT_MS,
+              });
+            }
+            obligations.markAnswered(from, to, messageId);
+
             this.pushThreads(sessionId);
-            return;
+            return true;
           }
 
           // v2.1.3 · 真实发送者（主 loop = leader，子代理 = agent-<hex>）
@@ -3465,7 +3498,13 @@ export class DualMindChatPanel {
     const root = getPrimaryRootPath();
     if (!root) return [];
     try {
-      const specs = buildMemberAgentSpecs(team.plan, team.name);
+      const specs = buildMemberAgentSpecs(
+        team.plan,
+        team.name,
+        Math.max(1, (this.teamStore?.list(this.currentSession?.id ?? 'default').findIndex(
+          (t) => t.teamId === team.teamId,
+        ) ?? 0) + 1),
+      );
       for (const spec of specs) {
         const dir = path.join(root, '.devseeker', 'agents', spec.agentName);
         fsSync.mkdirSync(dir, { recursive: true });
@@ -3499,7 +3538,13 @@ export class DualMindChatPanel {
    */
   private handleOpenAgentChat(sessionId: string, agentId: string, agentName?: string): void {
     const db = this.sqliteDb;
-    if (!db) return;
+    if (!db) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '本地存储未就绪，稍后再试' },
+      });
+      return;
+    }
     if (!readCollabConfig().enabled) {
       this.post({
         type: 'team_feedback_result',
@@ -3509,8 +3554,18 @@ export class DualMindChatPanel {
     }
 
     const sid = this.collabSessionId(sessionId);
-    const team = this.teamStore?.list(sid)[0];
+    // v2.3.9 · 按 agentId 反查所属团队（多团队时 list[0] 会认错 Leader）
+    const team = this.teamStore?.list(sid).find(
+      (t) => t.leaderId === agentId || (t.members ?? []).some((m) => m.id === agentId),
+    );
     const isLeader = agentId === 'leader' || agentId === team?.leaderId;
+    if (!isLeader && !team) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '该智能体不属于当前会话的任何团队' },
+      });
+      return;
+    }
     const name = agentName
       || (team?.members ?? []).find((m) => m.id === agentId)?.name
       || (isLeader ? (team?.name ?? '主智能体') : agentId);
@@ -3584,21 +3639,41 @@ export class DualMindChatPanel {
       });
       return;
     }
+    // v2.3.9 · 归属与类型校验：不能往别的会话的线程写，也不能往 agent 互聊窗口插话
+    if (thread.sessionId !== sid) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '这个窗口不属于当前会话，请重新打开后再发送' },
+      });
+      return;
+    }
+    if (thread.kind === 'agent-agent') {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '这是智能体之间的对话记录，不能直接插话' },
+      });
+      return;
+    }
 
-    const team = this.teamStore?.list(sid)[0];
+    // 团队反查：多团队时不能用 list[0]
+    const peerHint = route.kind === 'dm' ? peerOf(threadKey, 'user') : undefined;
+    const team = this.teamStore?.list(sid).find(
+      (t) => (peerHint && (t.leaderId === peerHint || (t.members ?? []).some((m) => m.id === peerHint)))
+        || (t.members ?? []).some((m) => thread.participants.some((p) => p.id === m.id)),
+    );
     const user = { id: 'user', name: '我', type: 'human' as const };
     const msgId = `msg-u-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const isLeaderId = (id: string): boolean =>
       id === 'leader' || id === 'main' || id === '主智能体' || id === team?.leaderId;
 
     if (route.kind === 'group') {
-      const memberIds = thread.participants.filter((p) => p.id !== 'user').map((p) => p.id);
+      // recipientIds 留空：成员邮箱只由主 loop 消费，写进去只会变成永不结算的死行
       threads.appendMessage({
         threadKey,
         messageId: msgId,
         ts: now,
         sender: user,
-        recipientIds: memberIds,
+        recipientIds: [],
         kind: 'text',
         content: { text: body },
         delivery: { priority: 'P1', requiresReply: true },
@@ -3608,10 +3683,11 @@ export class DualMindChatPanel {
       this.pushThreads(sid);
       this.handleGetThreadMessages(threadKey);
       this.pushCollabInbox(sid);
+      this.wakeLeaderIfIdle('你在群聊窗口收到一条用户消息，请处理。');
       return;
     }
 
-    const peer = peerOf(threadKey, 'user');
+    const peer = peerHint;
     if (!peer) {
       this.post({
         type: 'team_feedback_result',
@@ -3625,7 +3701,7 @@ export class DualMindChatPanel {
       messageId: msgId,
       ts: now,
       sender: user,
-      recipientIds: [peer],
+      recipientIds: [],
       kind: 'text',
       content: { text: body },
       delivery: { priority: 'P1', requiresReply: true },
@@ -3633,6 +3709,8 @@ export class DualMindChatPanel {
 
     if (isLeaderId(peer)) {
       this.enqueueLeaderSteering(sid, threadKey, msgId, body, now);
+      // v2.3.9 · Leader 空闲时邮箱不会被消费，必须踢一轮，否则用户“发了没反应”
+      this.wakeLeaderIfIdle('你在对话窗口收到一条用户消息，请处理。');
     } else {
       const entry = continuableRegistry.find(peer);
       if (!entry) {
@@ -3645,15 +3723,49 @@ export class DualMindChatPanel {
           },
         });
       } else {
-        void entry.resume(body).catch((e) => {
-          log.warn({ err: String(e), agentId: peer }, 'resume from thread view failed');
-        });
+        const peerName = (team?.members ?? []).find((m) => m.id === peer)?.name ?? peer;
+        // v2.3.9 · BLOCKER：子代理的回复必须写回同一个窗口，否则这个窗口永远是单向的
+        void entry.resume(body)
+          .then((r) => {
+            const replyAt = Date.now();
+            threads.appendMessage({
+              threadKey,
+              messageId: `msg-a-${replyAt.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+              ts: replyAt,
+              sender: { id: peer, name: peerName, type: 'agent', role: 'worker' },
+              recipientIds: [],
+              kind: 'text',
+              content: { text: r.summary || '（无输出）' },
+              delivery: { priority: 'P1', requiresReply: false },
+            });
+            this.pushThreads(sid);
+            this.handleGetThreadMessages(threadKey);
+          })
+          .catch((e) => {
+            log.warn({ err: String(e), agentId: peer }, 'resume from thread view failed');
+            this.post({
+              type: 'team_feedback_result',
+              payload: {
+                teamId: team?.teamId ?? '',
+                action: 'hold',
+                reason: `成员处理失败：${e instanceof Error ? e.message : String(e)}`,
+              },
+            });
+          });
       }
     }
 
     this.pushThreads(sid);
     this.handleGetThreadMessages(threadKey);
     this.pushCollabInbox(sid);
+  }
+
+  /** v2.3.9 · Leader 空闲时踢一轮，使窗口消息能被真正处理（否则只入队永不消费） */
+  private wakeLeaderIfIdle(nudge: string): void {
+    if (this.taskLoop?.isRunning()) return;
+    void this.startTask(nudge).catch((e) => {
+      log.warn({ err: String(e) }, 'wakeLeaderIfIdle: startTask failed');
+    });
   }
 
   /** 把用户发到窗口的消息投给 Leader 邮箱（唯一消费点是 SP-1） */

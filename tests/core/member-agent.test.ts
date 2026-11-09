@@ -104,3 +104,14 @@ describe('buildMemberAgentSpecs', () => {
     expect(md).toContain(MEMBER.role);
   });
 });
+
+describe('buildMemberAgentSpecs · 多团队不冲突（v2.3.9）', () => {
+  it('不同 teamIndex 产出不同的 agentName（否则第二个团队会覆盖第一个的 AGENT.md）', () => {
+    const plan = { members: [MEMBER] };
+    const t1 = buildMemberAgentSpecs(plan, 'A', 1);
+    const t2 = buildMemberAgentSpecs(plan, 'B', 2);
+    expect(t1[0]!.agentName).not.toBe(t2[0]!.agentName);
+    expect(t1[0]!.agentName).toBe('team1-expert1');
+    expect(t2[0]!.agentName).toBe('team2-expert1');
+  });
+});
