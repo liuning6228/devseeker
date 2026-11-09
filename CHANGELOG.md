@@ -5,6 +5,43 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.11] - 2026-11-10
+
+对 v2.3.9/v2.3.10 的修复再做一轮评审，修掉 **2 BLOCKER + 4 SHOULD FIX**。
+
+### BLOCKER
+
+- **群聊 @ 义务必然误报**：v2.3.9 给群分支补了 `MentionObligationStore.create`，但群成员
+  ①收不到投递（`recipientIds` 为空）②没有写群线程的权限（群只允许 Leader 发言），
+  于是 60 秒后**必然**弹「@ 提及超过 60 秒未回应」，并把成员的 `pendingCount` 顶到上限，
+  使其 `send_message` 被拒 —— 表现为「专家不说话」。
+  现在群聊**不建义务**，`mentions` 只留作 UI 展示；`group_create` 的返回文案同步删掉那句承诺。
+- **窗口唤醒造幽灵会话**：`wakeLeaderIfIdle()` 在 `currentSession` 为空时（面板刚打开/
+  新建会话后是默认状态）调 `startTask`，后者会**新建**一个以 nudge 为标题的会话；
+  那个会话里没有团队，Leader 等不到上下文、mirror 直接 return，DM 窗口依旧单向，
+  历史里还多出一条「你在对话窗口收到一条用户消息，请处理。」的怪会话。
+  现在先 `ensureCollabSession()` 并提示「正在准备会话，请 1 秒后再发一次」，且加 `taskStarting` 防并发起两轮。
+
+### SHOULD FIX
+
+- **S-1 每轮都把 assistant 全文镜像进 Leader DM**：主对话聊 50 轮就灌 50 条，未读永远清不掉；
+  且用 `list(sid)[0]` 取团队（多团队会认错）、文本幂等会吞掉合法重复回复。
+  改为**仅当本轮由该 DM 窗口发起**时镜像一次（`pendingLeaderDmMirror`），
+  Leader 身份从 `thread.participants` 反查，幂等条件改为「上一条是 Leader 且文本相同」。
+- **S-2 切会话后侧栏仍停在旧窗口**：新增的归属校验会让发言被拒，而用户找不到“重新打开”入口。
+  `history` 到达时一并清 `activeThreadKey` / `threadMessages` / `hasMoreBefore`。
+- **S-3 旧命名专家目录永久残留**：2.3.7~2.3.9 的 `team<N>-expert<M>` 不会被新前缀清理命中，
+  且仍可被 Leader 用旧 `subagent_type` 静默派发到过期职责。
+  新增 `isLegacyMemberAgentName()` + `cleanupLegacyMemberAgents()`：物化时清扫旧命名目录，
+  且只删**内容确为本工具生成**（systemPrompt 含「你是团队「」）的那些。
+- **S-4 主区域窗口没有「加载更早」**：加 `mainThreadHasMoreBefore` 状态与 `onLoadMore`，
+  与侧栏能力对齐。
+
+### 测试
+
+- `member-agent.test.ts` +2（旧命名识别 / 不误伤新命名与用户 agent）
+- 双端 tsc 通过；全量回归见输出
+
 ## [2.3.10] - 2026-11-09
 
 清掉 v2.3.9 里明确记录的三条已知限制。

@@ -398,6 +398,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [mainThreadMessages, setMainThreadMessages] = useState<ThreadMessagePayload[]>([]);
   const mainThreadMessagesRef = useRef<ThreadMessagePayload[]>([]);
   const mainThreadKeyRef = useRef<string | undefined>(undefined);
+  /** v2.3.11 · 主区域也要能“加载更早”（此前只有侧栏有） */
+  const [mainThreadHasMoreBefore, setMainThreadHasMoreBefore] = useState(false);
   /** 已请求过但还没回来的空洞，避免重复拉 */
   const pendingGapRef = useRef<Set<string>>(new Set());
   /** 团队进度（FR-7）：只在关键节点推送 */
@@ -517,6 +519,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
           const merged = mergeInto(mainThreadMessagesRef.current);
           mainThreadMessagesRef.current = merged;
           setMainThreadMessages(merged);
+          setMainThreadHasMoreBefore(payload.hasMoreBefore);
           probe = merged;
         }
 
@@ -704,6 +707,14 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
           mainThreadKeyRef.current = undefined;
           setMainThreadMessages([]);
           mainThreadMessagesRef.current = [];
+          setMainThreadHasMoreBefore(false);
+          // v2.3.11 · 侧栏选择也要一起清：否则会停在上一会话的线程上，
+          // 发言被宿主以“不属于当前会话”拒掉，而用户又找不到“重新打开”的入口。
+          setActiveThreadKey(undefined);
+          activeThreadKeyRef.current = undefined;
+          setThreadMessages([]);
+          threadMessagesRef.current = [];
+          setThreadHasMoreBefore(false);
           dispatch({
             type: 'HISTORY_RESET',
             messages: msg.messages as HistoryMessage[],
@@ -1585,6 +1596,18 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
                 kind={threads.find((t) => t.threadKey === mainThreadKey)?.kind}
                 participants={threads.find((t) => t.threadKey === mainThreadKey)?.participantNames}
                 messages={mainThreadMessages}
+                hasMoreBefore={mainThreadHasMoreBefore}
+                onLoadMore={() => {
+                  const key = mainThreadKeyRef.current;
+                  const first = mainThreadMessagesRef.current[0];
+                  if (!key || !first) return;
+                  postToHost({
+                    type: 'get_thread_messages',
+                    threadKey: key,
+                    beforeSeq: first.seq,
+                    limit: THREAD_MESSAGE_PAGE,
+                  });
+                }}
                 onSend={
                   threads.find((t) => t.threadKey === mainThreadKey)?.kind === 'agent-agent'
                     ? undefined

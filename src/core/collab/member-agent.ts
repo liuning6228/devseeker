@@ -55,6 +55,17 @@ export function memberAgentName(teamKey: string | number, memberIndex: number): 
   return `team${key}-expert${idx}`;
 }
 
+/**
+ * v2.3.11 · 是否为 v2.3.7~v2.3.9 时期的旧命名（`team1-expert1` 这类纯数字短键）。
+ *
+ * 为什么要能区分：那些目录在改名后不会被新前缀的清理命中，会永久残留；
+ * 更糟的是它们仍在 agent 注册表里，Leader 沿用它历史里见过的旧 `subagent_type`
+ * 会静默派发到职责过期的专家。物化时按这个判据做一次性清扫。
+ */
+export function isLegacyMemberAgentName(name: string): boolean {
+  return /^team\d{1,2}-expert\d+$/.test(name);
+}
+
 /** 该成员作为子代理的一句话描述（Agent 工具的选择依据） */
 export function memberAgentDescription(teamName: string, member: OrgPlanMember): string {
   return `[${teamName}] ${member.name} —— ${member.role}：${member.duty}`;

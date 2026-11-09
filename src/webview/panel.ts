@@ -105,7 +105,7 @@ import {
 import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js';
 import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../core/collab/prompts.js';
 // v2.3.7 · 团队成员 → 专属子代理定义（每个成员一份 AGENT.md，而不是统一 Research）
-import { buildMemberAgentSpecs, type MemberAgentSpec } from '../core/collab/member-agent.js';
+import { buildMemberAgentSpecs, isLegacyMemberAgentName, type MemberAgentSpec } from '../core/collab/member-agent.js';
 // v2.3.8 · 窗口键反解（用户在某窗口发言时决定投给谁）
 import { parseThreadKey, peerOf } from '../core/collab/thread-route.js';
 import { renderAgentMd } from '../core/tools/create_agent.js';
@@ -426,6 +426,10 @@ export class DualMindChatPanel {
   private readonly lastProgress = new Map<string, ProgressReport>();
   /** v2.1.7 · 本轮任务是否已有 Leader 主动上报过进度 */
   private progressReportedForTask = false;
+  /** v2.3.11 · startTask 已发起但 taskLoop 尚未创建（防并发起两轮） */
+  private taskStarting = false;
+  /** v2.3.11 · 本轮应由哪个 DM 窗口回写回复（决定 mirror 是否生效） */
+  private pendingLeaderDmMirror: string | undefined;
   /** v2.1.9 · 上次推送的 Leader 待处理数（-1 = 未推过），用于去重避免每轮刷 */
   private lastInboxTotal = -1;
   private get teamStore(): TeamStore | null {
@@ -1011,22 +1015,9 @@ export class DualMindChatPanel {
               delivery: { priority: 'P2', requiresReply: mentions.length > 0 },
             });
 
-            const obligations = new MentionObligationStore(db);
-            for (const n of mentions) {
-              const mentionedId = team?.members?.find((mm) => mm.name === n)?.id;
-              if (!mentionedId) continue;
-              obligations.create({
-                obligationId: makeObligationId(messageId, mentionedId),
-                threadKey: to,
-                messageId,
-                mentionedAgentId: mentionedId,
-                issuerId: from,
-                createdAt: now,
-                timeoutMs: MENTION_TIMEOUT_MS,
-              });
-            }
-            obligations.markAnswered(from, to, messageId);
-
+            // v2.3.11 · 群聊**不建 @ 义务**：群成员既收不到投递（recipientIds 为空），
+            // 也没有写群线程的权限（群只允许 Leader 发言），建义务只会 100% 超时误报，
+            // 并把成员卡在「未完成义务达到上限」里发不出消息。mentions 仅用于 UI 展示。
             this.pushThreads(sessionId);
             return true;
           }
@@ -3503,6 +3494,8 @@ export class DualMindChatPanel {
       // v2.3.10 · 用 teamId 派生稳定名，并顺手清掉方案缩员留下的旧成员目录
       const specs = buildMemberAgentSpecs(team.plan, team.name, team.teamId);
       this.pruneStaleMemberAgents(root, team.teamId, specs.length);
+      // v2.3.11 · 一次性清扫 2.3.7~2.3.9 的旧命名目录（team1-expertN 等）
+      this.cleanupLegacyMemberAgents(root, specs.map((sp) => sp.agentName));
       for (const spec of specs) {
         const dir = path.join(root, '.devseeker', 'agents', spec.agentName);
         fsSync.mkdirSync(dir, { recursive: true });
@@ -3707,6 +3700,8 @@ export class DualMindChatPanel {
 
     if (isLeaderId(peer)) {
       this.enqueueLeaderSteering(sid, threadKey, msgId, body, now);
+      // v2.3.11 · 只在“本轮由该 DM 窗口发起”时把回复镜像回去，避免每轮灌一遍主对话
+      this.pendingLeaderDmMirror = threadKey;
       // v2.3.9 · Leader 空闲时邮箱不会被消费，必须踢一轮，否则用户“发了没反应”
       this.wakeLeaderIfIdle('你在对话窗口收到一条用户消息，请处理。');
     } else {
@@ -3768,16 +3763,18 @@ export class DualMindChatPanel {
   private mirrorAssistantReplyToLeaderThread(sessionId: string): void {
     const db = this.sqliteDb;
     if (!db || !readCollabConfig().enabled) return;
+    // v2.3.11 · 只在“本轮由该 DM 窗口发起”时镜像（一次性），
+    // 否则主对话每聊一轮就往 DM 窗口灌一条，未读永远清不掉。
+    const expected = this.pendingLeaderDmMirror;
+    this.pendingLeaderDmMirror = undefined;
+    if (!expected) return;
     try {
-      const team = this.teamStore?.list(sessionId)[0];
-      if (!team) return;
-      const threadKey = deriveThreadKey({
-        kind: 'user-agent',
-        participantIds: ['user', team.leaderId],
-      });
       const threads = new ThreadStore(db);
-      const thread = threads.getThread(threadKey);
+      const thread = threads.getThread(expected);
       if (!thread || thread.sessionId !== sessionId) return;
+      const leader = thread.participants.find((p) => p.role === 'main');
+      if (!leader) return;
+      const threadKey = expected;
 
       const text = this.lastAssistantText(sessionId);
       if (!text || !text.trim()) return;
@@ -3785,14 +3782,15 @@ export class DualMindChatPanel {
         afterSeq: Math.max(0, thread.seq - 1),
         limit: 1,
       })[0];
-      if (last?.content.text === text) return;
+      // 上一条已是 Leader 自己且文本相同才跳过（重复回复同一句仍应落窗）
+      if (last?.sender.id === leader.id && last.content.text === text) return;
 
       const now = Date.now();
       threads.appendMessage({
         threadKey,
         messageId: `msg-l-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         ts: now,
-        sender: { id: team.leaderId, name: team.name, type: 'agent', role: 'main' },
+        sender: { id: leader.id, name: leader.name, type: 'agent', role: 'main' },
         recipientIds: [],
         kind: 'text',
         content: { text },
@@ -3806,12 +3804,32 @@ export class DualMindChatPanel {
     }
   }
 
-  /** v2.3.9 · Leader 空闲时踢一轮，使窗口消息能被真正处理（否则只入队永不消费） */
+  /**
+   * v2.3.9 · Leader 空闲时踢一轮，使窗口消息能被真正处理（否则只入队永不消费）。
+   *
+   * v2.3.11 · BLOCKER 修复：必须先有当前会话。`startTask` 在 `currentSession` 为空时
+   * 会**新建**一个以 nudge 为标题的会话，而那个会话里没有团队/线程 →
+   * 用户消息发出去了却等不到回复，历史里还多出一条怪会话。
+   */
   private wakeLeaderIfIdle(nudge: string): void {
-    if (this.taskLoop?.isRunning()) return;
-    void this.startTask(nudge).catch((e) => {
-      log.warn({ err: String(e) }, 'wakeLeaderIfIdle: startTask failed');
-    });
+    if (this.taskLoop?.isRunning() || this.taskStarting) return;
+    if (!this.currentSession) {
+      // 先补一个真会话（内部会 saveSession + pushSessionList），提示用户重发
+      void this.ensureCollabSession();
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '正在准备会话，请 1 秒后再发一次' },
+      });
+      return;
+    }
+    this.taskStarting = true;
+    void this.startTask(nudge)
+      .catch((e) => {
+        log.warn({ err: String(e) }, 'wakeLeaderIfIdle: startTask failed');
+      })
+      .finally(() => {
+        this.taskStarting = false;
+      });
   }
 
   /** 把用户发到窗口的消息投给 Leader 邮箱（唯一消费点是 SP-1） */
@@ -3858,6 +3876,35 @@ export class DualMindChatPanel {
       }
     } catch (e) {
       log.warn({ err: String(e), teamId }, 'pruneStaleMemberAgents failed');
+    }
+  }
+
+  /**
+   * v2.3.11 · 清掉旧命名（2.3.7~2.3.9 的 `team<N>-expert<M>`）成员目录。
+   *
+   * 为什么必须一次性清：改名后新前缀匹配不到它们，会永久残留；而它们仍在
+   * agent 注册表里，Leader 沿用它历史里见过的旧 `subagent_type` 就会静默派发到
+   * 职责已过期的专家。只删**内容是本工具生成**（systemPrompt 以“你是团队「”开头）的目录。
+   */
+  private cleanupLegacyMemberAgents(root: string, keepNames: readonly string[]): void {
+    try {
+      const base = path.join(root, '.devseeker', 'agents');
+      if (!fsSync.existsSync(base)) return;
+      const keep = new Set(keepNames);
+      for (const name of fsSync.readdirSync(base)) {
+        if (keep.has(name) || !isLegacyMemberAgentName(name)) continue;
+        const dir = path.join(base, name);
+        const mdPath = path.join(dir, 'AGENT.md');
+        try {
+          const md = fsSync.readFileSync(mdPath, 'utf8');
+          if (!md.includes('你是团队「')) continue; // 不是我们生成的，保留
+          fsSync.rmSync(dir, { recursive: true, force: true });
+        } catch {
+          /* 读不到/删不掉就跳过，下次再试 */
+        }
+      }
+    } catch (e) {
+      log.warn({ err: String(e) }, 'cleanupLegacyMemberAgents failed');
     }
   }
 
@@ -4916,6 +4963,8 @@ export class DualMindChatPanel {
     this.lastProgress.clear();
     this.progressReportedForTask = false;
     this.lastInboxTotal = -1;
+    this.pendingLeaderDmMirror = undefined;
+    this.taskStarting = false;
   }
 
   private async handleLoadSession(sessionId: string): Promise<void> {

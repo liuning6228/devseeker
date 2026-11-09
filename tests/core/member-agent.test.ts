@@ -17,6 +17,7 @@ import {
   memberAgentDescription,
   memberAgentName,
   memberAgentSystemPrompt,
+  isLegacyMemberAgentName,
 } from '../../src/core/collab/member-agent.js';
 import { renderAgentMd } from '../../src/core/tools/create_agent.js';
 
@@ -131,5 +132,19 @@ describe('memberAgentName · teamId 派生（v2.3.10 可反算/可清理）', ()
 
   it('数字形式仍兼容（旧用例/测试）', () => {
     expect(memberAgentName(2, 1)).toBe('team2-expert1');
+  });
+});
+
+describe('isLegacyMemberAgentName（v2.3.11 旧命名清扫）', () => {
+  it('识别 v2.3.7~2.3.9 的纯数字短键', () => {
+    expect(isLegacyMemberAgentName('team1-expert1')).toBe(true);
+    expect(isLegacyMemberAgentName('team12-expert3')).toBe(true);
+  });
+
+  it('不误伤新命名与用户自定义 agent', () => {
+    expect(isLegacyMemberAgentName('teamz6bjno-expert1')).toBe(false);
+    expect(isLegacyMemberAgentName('my-reviewer')).toBe(false);
+    expect(isLegacyMemberAgentName('team-abc-expert1')).toBe(false);
+    expect(isLegacyMemberAgentName('team123-expert1')).toBe(false);
   });
 });
