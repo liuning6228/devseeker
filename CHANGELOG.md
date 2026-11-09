@@ -5,6 +5,37 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.13] - 2026-11-10
+
+补齐 07-prototype 里剩下的两处交互细节。
+
+### Added · @ 补全（对齐原型的 picker）
+
+- `ThreadView` 输入框：输入 `@` 弹出候选（线程参与者，去掉"我"），
+  `↑/↓` 选择、`Enter/Tab` 确认、`Esc` 关闭、鼠标点击可选。
+- `@` 后出现空白即视为普通文本，不误弹。
+- 由 `ThreadPane` 把 `participantNames` 作为候选传入主区域会话。
+
+### Added · 群成员状态点
+
+- 群聊成员条每个成员前加状态点：`active` = 实心绿（在岗）、
+  `pending` = 虚线黄（待审批）、其余 = 空心灰（空闲）。
+- 状态来源：`teams[].members[].state`（Leader 视为在岗），
+  由 App 汇总成 `memberStates` 传给 `ThreadPane → ThreadView`。
+
+### Changed · 输入框提示文案对齐原型
+
+```
+运行中的智能体将在下一轮看到你的消息 · 被 @ 的成员必须回复（最迟下一轮）· 输入 @ 可补全
+```
+
+只读窗口的提示改为「要与团队沟通，请用主对话或成员窗口」
+（旧的"请用底部输入框"在侧栏内联视图移除后已不成立）。
+
+### 测试
+
+- 双端 tsc 通过；全量 281 文件 / 4054 用例通过（2 skipped）
+
 ## [2.3.12] - 2026-11-10
 
 按 `docs/plans/mockups/07-prototype.html` 重做主区域交互。核心差异：**用户要的不是"侧栏里的小窗口"，

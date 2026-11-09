@@ -1377,6 +1377,12 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const activeThreadSummary = mainThreadKey
     ? threads.find((t) => t.threadKey === mainThreadKey)
     : undefined;
+  /** v2.3.13 · 成员状态表（群成员条状态点 / @ 补全共用）：active=工作中，pending=待审批 */
+  const memberStates: Record<string, 'active' | 'pending'> = {};
+  for (const t of teams) {
+    memberStates[t.name] = 'active'; // Leader 视为在岗
+    for (const m of t.members ?? []) memberStates[m.name] = m.state;
+  }
   const mainTimelineItems: OrgTimelineItem[] = mainThreadKey
     ? [
       ...workEvents.map((e) => ({
@@ -1611,6 +1617,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
               onClose={closeMainThread}
               timelineItems={mainTimelineItems}
               onExport={() => postToHost({ type: 'export_collab', sessionId: sidebarSessionId })}
+              mentionCandidates={activeThreadSummary.participantNames}
+              memberStates={memberStates}
             />
           ) : (
             <MessageList messages={state.messages} onRevert={handleRevertStep} onOpenFile={handleOpenFile} onOpenTerminal={handleOpenTerminal} onRevertHunk={handleRevertHunk} revertedHunks={state.revertedHunks} pendingApprovals={state.pendingApprovals} onApprovalResponse={handleApprovalResponseWithToolCallId} currentStreamMsgId={state.currentStreamMsgId} nickname={extState.nickname} />

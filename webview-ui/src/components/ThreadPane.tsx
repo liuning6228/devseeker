@@ -54,11 +54,15 @@ export interface ThreadPaneProps {
   readonly onClose: () => void;
   readonly timelineItems: readonly TimelineItem[];
   readonly onExport?: () => void;
+  /** v2.3.13 · @ 补全候选（通常是线程参与者，组件内部会过滤掉“我”） */
+  readonly mentionCandidates?: readonly string[];
+  /** v2.3.13 · 群成员状态点 */
+  readonly memberStates?: Readonly<Record<string, 'active' | 'pending'>>;
 }
 
 export function ThreadPane({
   thread, view, onViewChange, messages, hasMoreBefore, onLoadMore, onSend, onClose,
-  timelineItems, onExport,
+  timelineItems, onExport, mentionCandidates, memberStates,
 }: ThreadPaneProps): JSX.Element {
   const isAgentOnly = thread.kind === 'agent-agent';
 
@@ -150,6 +154,8 @@ export function ThreadPane({
           hasMoreBefore={hasMoreBefore}
           onLoadMore={onLoadMore}
           onSend={isAgentOnly ? undefined : onSend}
+          mentionCandidates={mentionCandidates}
+          memberStates={memberStates}
         />
       )}
     </div>
