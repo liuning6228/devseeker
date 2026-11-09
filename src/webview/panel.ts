@@ -106,6 +106,8 @@ import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js'
 import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../core/collab/prompts.js';
 // v2.3.7 · 团队成员 → 专属子代理定义（每个成员一份 AGENT.md，而不是统一 Research）
 import { buildMemberAgentSpecs, type MemberAgentSpec } from '../core/collab/member-agent.js';
+// v2.3.8 · 窗口键反解（用户在某窗口发言时决定投给谁）
+import { parseThreadKey, peerOf } from '../core/collab/thread-route.js';
 import { renderAgentMd } from '../core/tools/create_agent.js';
 import { UsageJsonlStore } from '../core/cost/usage-store.js';
 import { createOnce } from '../core/util/once.js';
@@ -970,6 +972,32 @@ export class DualMindChatPanel {
           if (!db) return;
 
           const sessionId = this.currentSession?.id ?? 'default';
+          // v2.3.8 · 群聊：to = `group--<gid>`，写入群线程并扇出到全部成员
+          if (to.startsWith('group--')) {
+            const now = Date.now();
+            const threads = new ThreadStore(db);
+            const thread = threads.getThread(to);
+            if (!thread) return;
+            const senderIsLeader = from === 'leader' || from === 'main';
+            threads.appendMessage({
+              threadKey: to,
+              messageId: `msg-g-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+              ts: now,
+              sender: {
+                id: from,
+                name: from,
+                type: 'agent',
+                role: senderIsLeader ? 'main' : 'worker',
+              },
+              recipientIds: thread.participants.filter((p) => p.id !== from).map((p) => p.id),
+              kind: 'text',
+              content: { text: message },
+              delivery: { priority: 'P2', requiresReply: false },
+            });
+            this.pushThreads(sessionId);
+            return;
+          }
+
           // v2.1.3 · 真实发送者（主 loop = leader，子代理 = agent-<hex>）
           const senderId = from;
           const senderIsLeader = senderId === 'leader' || senderId === 'main';
@@ -2941,6 +2969,12 @@ export class DualMindChatPanel {
       const team = this.teamStore?.list(sessionId).find((t) => t.phase === 'executing');
       const memberIds = (team?.members ?? []).map((m) => m.id);
       const senderIsLeader = from === 'leader' || from === 'main' || from === '主智能体';
+      // v2.3.8 · 群聊目标：只有 Leader 能向群里发言（子代理不得自行群发）
+      if (to.startsWith('group--')) {
+        return senderIsLeader
+          ? { allowed: true }
+          : { allowed: false, reason: '只有主智能体能向群聊发言（FR-3.4）' };
+      }
       const sender = {
         id: from,
         role: (senderIsLeader ? 'main' : 'worker') as 'main' | 'worker',
@@ -3453,6 +3487,195 @@ export class DualMindChatPanel {
     } catch (e) {
       log.warn({ err: String(e), teamId: team.teamId }, 'materializeTeamMemberAgents failed');
       return [];
+    }
+  }
+
+  /**
+   * v2.3.8 · 打开「人 ↔ 单个 agent」对话窗口。
+   *
+   * 设计 §4.1：`Thread: user--<agentId>` = 人 ↔ 单个专家。此前只存在
+   * `user--leader`（主对话），用户根本没入口跟某个成员单独聊。
+   * 这里确保线程存在后主动通知前端跳转。
+   */
+  private handleOpenAgentChat(sessionId: string, agentId: string, agentName?: string): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    if (!readCollabConfig().enabled) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '协作未开启：请先在设置里启用多智能体协作' },
+      });
+      return;
+    }
+
+    const sid = this.collabSessionId(sessionId);
+    const team = this.teamStore?.list(sid)[0];
+    const isLeader = agentId === 'leader' || agentId === team?.leaderId;
+    const name = agentName
+      || (team?.members ?? []).find((m) => m.id === agentId)?.name
+      || (isLeader ? (team?.name ?? '主智能体') : agentId);
+
+    try {
+      const threadKey = deriveThreadKey({
+        kind: 'user-agent',
+        participantIds: ['user', agentId],
+      });
+      const now = Date.now();
+      const threads = new ThreadStore(db);
+      threads.ensureThread({
+        threadKey,
+        sessionId: sid,
+        kind: 'user-agent',
+        mode: this.effectiveCollabMode(),
+        participants: [
+          { id: 'user', name: '我', type: 'human' },
+          { id: agentId, name, type: 'agent', role: isLeader ? 'main' : 'worker' },
+        ],
+        now,
+      });
+      this.pushThreads(sid);
+      this.post({ type: 'open_thread', threadKey });
+      this.handleGetThreadMessages(threadKey);
+    } catch (e) {
+      log.warn({ err: String(e), agentId }, 'handleOpenAgentChat failed');
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: `打开对话失败：${e instanceof Error ? e.message : String(e)}` },
+      });
+    }
+  }
+
+  /**
+   * v2.3.8 · 用户在窗口里发言（人 ↔ 成员 / 群聊）。
+   *
+   * 投递规则：
+   * - `dm--user--leader` → Leader 邮箱（唯一消费点是 SP-1 轮边界）；
+   * - `dm--user--<子代理>` → `resume()` 同步投递（与 send_message 同一通道）；
+   * - `group--<gid>` → 写群线程 + 投 Leader 邮箱（由 Leader 在群里转达）。
+   */
+  private handleSendThreadMessage(threadKey: string, text: string): void {
+    const db = this.sqliteDb;
+    const body = (text ?? '').trim();
+    if (!db || !body) return;
+    if (!readCollabConfig().enabled) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '协作未开启，无法发送到窗口' },
+      });
+      return;
+    }
+    const route = parseThreadKey(threadKey);
+    if (!route) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '无法识别的窗口，消息未发送' },
+      });
+      return;
+    }
+
+    const sid = this.collabSessionId();
+    const now = Date.now();
+    const threads = new ThreadStore(db);
+    const thread = threads.getThread(threadKey);
+    if (!thread) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '窗口不存在（可能已删除），请重新打开' },
+      });
+      return;
+    }
+
+    const team = this.teamStore?.list(sid)[0];
+    const user = { id: 'user', name: '我', type: 'human' as const };
+    const msgId = `msg-u-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const isLeaderId = (id: string): boolean =>
+      id === 'leader' || id === 'main' || id === '主智能体' || id === team?.leaderId;
+
+    if (route.kind === 'group') {
+      const memberIds = thread.participants.filter((p) => p.id !== 'user').map((p) => p.id);
+      threads.appendMessage({
+        threadKey,
+        messageId: msgId,
+        ts: now,
+        sender: user,
+        recipientIds: memberIds,
+        kind: 'text',
+        content: { text: body },
+        delivery: { priority: 'P1', requiresReply: true },
+      });
+      // 群里发言 → 交给 Leader（它才是与用户对话的窗口）
+      this.enqueueLeaderSteering(sid, threadKey, msgId, body, now);
+      this.pushThreads(sid);
+      this.handleGetThreadMessages(threadKey);
+      this.pushCollabInbox(sid);
+      return;
+    }
+
+    const peer = peerOf(threadKey, 'user');
+    if (!peer) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: { teamId: '', action: 'hold', reason: '这个窗口没有可投递的对象' },
+      });
+      return;
+    }
+
+    threads.appendMessage({
+      threadKey,
+      messageId: msgId,
+      ts: now,
+      sender: user,
+      recipientIds: [peer],
+      kind: 'text',
+      content: { text: body },
+      delivery: { priority: 'P1', requiresReply: true },
+    });
+
+    if (isLeaderId(peer)) {
+      this.enqueueLeaderSteering(sid, threadKey, msgId, body, now);
+    } else {
+      const entry = continuableRegistry.find(peer);
+      if (!entry) {
+        this.post({
+          type: 'team_feedback_result',
+          payload: {
+            teamId: team?.teamId ?? '',
+            action: 'hold',
+            reason: '该成员当前不在可续跑状态（本轮已结束或尚未创建），消息已存但不会立即处理',
+          },
+        });
+      } else {
+        void entry.resume(body).catch((e) => {
+          log.warn({ err: String(e), agentId: peer }, 'resume from thread view failed');
+        });
+      }
+    }
+
+    this.pushThreads(sid);
+    this.handleGetThreadMessages(threadKey);
+    this.pushCollabInbox(sid);
+  }
+
+  /** 把用户发到窗口的消息投给 Leader 邮箱（唯一消费点是 SP-1） */
+  private enqueueLeaderSteering(
+    sessionId: string,
+    threadKey: string,
+    messageId: string,
+    _text: string,
+    now: number,
+  ): void {
+    const db = this.sqliteDb;
+    if (!db) return;
+    try {
+      new Mailbox(db, true).enqueue({
+        agentId: 'leader',
+        messageId,
+        threadKey,
+        priority: 'P1',
+        queuedAt: now,
+      });
+    } catch (e) {
+      log.warn({ err: String(e), sessionId, threadKey }, 'enqueueLeaderSteering failed');
     }
   }
 
@@ -4044,6 +4267,16 @@ export class DualMindChatPanel {
           ...(msg.beforeSeq !== undefined ? { beforeSeq: msg.beforeSeq } : {}),
           ...(msg.limit !== undefined ? { limit: msg.limit } : {}),
         });
+        break;
+
+      case 'open_agent_chat':
+        // v2.3.8 · 人 ↔ 成员对话窗口
+        this.handleOpenAgentChat(msg.sessionId, msg.agentId, msg.agentName);
+        break;
+
+      case 'send_thread_message':
+        // v2.3.8 · 窗口内发言（人↔成员 / 群聊）
+        this.handleSendThreadMessage(msg.threadKey, msg.text);
         break;
 
       case 'team_create':

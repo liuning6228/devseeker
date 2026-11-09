@@ -85,8 +85,8 @@ const parameters = {
     to: {
       type: 'string',
       description:
-        '目标 agentId。可以是子代理（来自 Agent 工具返回的 agentId），'
-        + '也可以填 `leader` 发给主智能体。'
+        '目标：子代理 agentId（来自 Agent 工具返回的 agentId）、`leader`（主智能体），'
+        + '或 `group--<groupId>`（往已有群聊发言，仅 Leader 可用；可用 group_create 的返回值）。'
         + '当你卡住、需要裁决、或需要汇报进展时，发给 `leader`。',
     },
     message: {
@@ -136,6 +136,27 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
         ok: false,
         content: `Error: 发送被拒绝 —— ${guard.reason ?? '未通过发送守卫'}`,
         errorCode: ErrorCodes.TOOL_ARGS_INVALID,
+      };
+    }
+
+    // v2.3.8 · 群聊：`to` 可以是 `group--<groupId>`。
+    //
+    // 群不是一个可 resume 的 agent，所以不走 findRunningAgent；
+    // 只写群线程（由 onMessageSent 扇出到成员）。群员本轮是否响应由 Leader 决定，
+    // 因此这里明确告诉 Leader：“消息已入群，需要跟进请再发指令”。
+    const target = args.to.trim();
+    if (target.startsWith('group--')) {
+      try {
+        this.deps.onMessageSent?.({ from, to: target, message: args.message });
+      } catch {
+        // 落库失败不影响工具结果
+      }
+      return {
+        ok: true,
+        content: [
+          `<group_message_sent to="${escapeAttr(target)}"/>`,
+          '（消息已写入群聊窗口。群成员不会自动响应；需要他们行动时，请对具体 agentId 发 send_message。）',
+        ].join('\n'),
       };
     }
 

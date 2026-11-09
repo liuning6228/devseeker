@@ -5,6 +5,41 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.8] - 2026-11-09
+
+按 1 → 2 → 3 补齐**窗口与群聊**（设计 §4.1 / FR-3.4 / R5）。
+
+### 1 · 人 ↔ 成员对话窗口（设计 §4.1 `user--<agentId>`）
+
+- 协议：入站 `open_agent_chat`、`send_thread_message`；出站 `open_thread`。
+- 组织架构树：已激活成员的右侧新增「对话」按钮（pending 不显示）→ 宿主确保
+  `dm--user--<agentId>` 线程存在后回推 `open_thread`，前端自动切换并拉历史。
+- `ThreadView` 新增输入框（Enter 发送 / Shift+Enter 换行）：
+  - `dm--user--leader` → Leader 邮箱（唯一消费点仍是 SP-1）；
+  - `dm--user--<子代理>` → `continuableRegistry.resume()`（与 `send_message` 同通道）；
+  - `agent-agent` 窗口仍保持只读（那是智能体互聊记录）。
+- 新增 `src/core/collab/thread-route.ts`：`parseThreadKey` / `peerOf`，
+  按**最后一个 `--`** 切分（参与者 id 自带 `-`），非法输入一律 null 不猜。
+
+### 2 · 群聊发言
+
+- `send_message` 的 `to` 支持 `group--<gid>`：不走 `findRunningAgent`（群不可 resume），
+  直接写群线程并返回 `group_message_sent`。
+- 发送守卫：群聊目标**仅 Leader 可用**（子代理不得自行群发，FR-3.4）。
+- 群窗口输入框可用：宿主写群线程 + 投 Leader 邮箱（由 Leader 在群内转达），
+  并扇出 `recipientIds` 给全部成员。
+
+### 3 · 主区域窗口
+
+- `ThreadView` 增「在主区域打开」；App 新增 `mainThreadKey`，
+  主编辑区在主对话下方渲染完整窗口（带「← 返回对话」）。
+
+### 测试
+
+- 新增 `tests/core/thread-route.test.ts`（8）：dm/group 解析、带 `-` 的 id、非法输入、peerOf
+- 新增 `tests/core/send-message-group.test.ts`（3）：群目标不查 runner 且写线程、
+  群发受守卫约束、普通 agentId 仍走 resume
+
 ## [2.3.7] - 2026-11-09
 
 团队成员不再是“统一 Research 子代理”：**每个成员物化为专属专家 agent**。

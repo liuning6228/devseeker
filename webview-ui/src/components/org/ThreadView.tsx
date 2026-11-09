@@ -12,6 +12,7 @@
  * 侧栏内联是低风险的第一步；等 P6 有了多窗口切换器再迁到主区域。
  */
 
+import { useState } from 'react';
 import type { ThreadMessagePayload } from '../../protocol.js';
 
 export interface ThreadViewProps {
@@ -27,6 +28,15 @@ export interface ThreadViewProps {
   readonly hasMoreBefore?: boolean;
   /** v2.2.1 · 点击「加载更早」 */
   readonly onLoadMore?: () => void;
+  /**
+   * v2.3.8 · 可发言（人↔成员 / 群聊）。
+   *
+   * agent-agent 窗口仍保持只读：那是智能体之间的对话记录，
+   * 用户不应以第一人称插话。
+   */
+  readonly onSend?: (text: string) => void;
+  /** v2.3.8 · 在主编辑区打开（而非侧栏内联） */
+  readonly onOpenInMain?: () => void;
 }
 
 function hhmm(ts: number): string {
@@ -68,8 +78,15 @@ function TextFragment({ text }: { text: string }): JSX.Element {
 }
 
 export function ThreadView({
-  title, messages, onClose, kind, participants, hasMoreBefore, onLoadMore,
+  title, messages, onClose, kind, participants, hasMoreBefore, onLoadMore, onSend, onOpenInMain,
 }: ThreadViewProps): JSX.Element {
+  const [draft, setDraft] = useState('');
+  const submit = () => {
+    const text = draft.trim();
+    if (!text || !onSend) return;
+    onSend(text);
+    setDraft('');
+  };
   return (
     <div
       style={{
@@ -92,6 +109,23 @@ export function ThreadView({
           </button>
         )}
       </div>
+
+      {onOpenInMain && (
+        <div style={{ padding: '2px 10px 4px' }}>
+          <button
+            type="button"
+            onClick={onOpenInMain}
+            style={{
+              fontSize: 10, padding: '1px 6px', cursor: 'pointer',
+              background: 'transparent', borderRadius: 3,
+              border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
+              color: 'inherit', opacity: 0.7,
+            }}
+          >
+            在主区域打开
+          </button>
+        </div>
+      )}
 
       {/* v2.2.1 · 更早的历史按需加载（FR-8.2 R4）；不自动拉，避免打断阅读位置 */}
       {hasMoreBefore && onLoadMore && (
@@ -152,7 +186,9 @@ export function ThreadView({
         title="这个窗口是智能体之间的对话记录"
       >
         <span aria-hidden>🔒</span>
-        智能体间对话 · 只读（要与团队沟通，请用底部输入框）
+        {onSend
+          ? '这个窗口可以直接对话（消息会投递给对方）'
+          : '智能体间对话 · 只读（要与团队沟通，请用底部输入框）'}
       </div>
 
       <div style={{ maxHeight: 260, overflowY: 'auto', padding: '4px 8px 8px' }}>
@@ -179,6 +215,43 @@ export function ThreadView({
           </div>
         ))}
       </div>
+
+      {/* v2.3.8 · 可发言窗口的输入框（人↔成员 / 群聊） */}
+      {onSend && (
+        <div style={{ display: 'flex', gap: 4, padding: '0 8px 8px' }}>
+          <textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            placeholder="输入消息，Enter 发送（Shift+Enter 换行）"
+            rows={2}
+            style={{
+              flex: 1, resize: 'vertical', fontSize: 11, padding: '4px 6px',
+              color: 'inherit', background: 'var(--vscode-input-background, transparent)',
+              border: '1px solid var(--vscode-input-border, rgba(128,128,128,.35))',
+              borderRadius: 3,
+            }}
+          />
+          <button
+            type="button"
+            onClick={submit}
+            disabled={!draft.trim()}
+            style={{
+              fontSize: 10, padding: '0 8px', cursor: draft.trim() ? 'pointer' : 'default',
+              background: 'transparent', borderRadius: 3,
+              border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
+              color: 'inherit', opacity: draft.trim() ? 0.85 : 0.4,
+            }}
+          >
+            发送
+          </button>
+        </div>
+      )}
     </div>
   );
 }

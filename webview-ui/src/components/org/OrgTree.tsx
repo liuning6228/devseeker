@@ -44,6 +44,12 @@ export interface OrgTreeProps {
   readonly onDeleteTeam?: (teamId: string) => void;
   /** 点 agent 节点筛选线程（AC-6.2.3）；传 null 解除筛选 */
   readonly onSelectAgent?: (agentName: string | null) => void;
+  /**
+   * v2.3.8 · 打开「人 ↔ 该成员」的对话窗口。
+   *
+   * 设计 §4.1 有 `user--<agentId>` 线程，但此前没有入口。
+   */
+  readonly onOpenAgentChat?: (agentId: string, agentName: string) => void;
   /** 当前筛选的 agent（高亮） */
   readonly selectedAgent?: string;
 }
@@ -62,6 +68,7 @@ const PHASE_COLOR: Record<TeamSnapshotPayload['phase'], string> = {
 
 export function OrgTree({
   teams, currentTeamId, onCreate, onStartPlanning, onExport, onSelectAgent, selectedAgent, onDeleteTeam,
+  onOpenAgentChat,
 }: OrgTreeProps): JSX.Element {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   /** v2.2.0 · 鼠标悬停中的团队（决定 × 是否显示） */
@@ -258,6 +265,33 @@ export function OrgTree({
                     <span style={{ fontSize: 9, opacity: 0.55, flexShrink: 0 }}>{m.role}</span>
                     {m.state === 'pending' && (
                       <span style={{ fontSize: 9, opacity: 0.5, flexShrink: 0 }}>待创建</span>
+                    )}
+                    {/* v2.3.8 · 与人对话的入口（仅已激活的真实 agent） */}
+                    {onOpenAgentChat && m.state !== 'pending' && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`与 ${m.name} 对话`}
+                        title={`打开与 ${m.name} 的对话窗口`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenAgentChat(m.id, m.name);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.stopPropagation();
+                            onOpenAgentChat(m.id, m.name);
+                          }
+                        }}
+                        style={{
+                          marginLeft: 'auto', flexShrink: 0, cursor: 'pointer',
+                          fontSize: 9, opacity: 0.55,
+                          border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
+                          borderRadius: 3, padding: '0 4px',
+                        }}
+                      >
+                        对话
+                      </span>
                     )}
                   </div>
                 ))}

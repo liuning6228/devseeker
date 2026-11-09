@@ -30,6 +30,7 @@ import type {
   WorkEventPayload,
 } from './protocol';
 import { MessageList } from './components/MessageList';
+import { ThreadView } from './components/org/ThreadView';
 import {
   findSeqGaps,
   mergeBySeq,
@@ -391,6 +392,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
    */
   const threadMessagesRef = useRef<ThreadMessagePayload[]>([]);
   const [threadHasMoreBefore, setThreadHasMoreBefore] = useState(false);
+  /** v2.3.8 · 在主编辑区展示的窗口（undefined = 返回主对话） */
+  const [mainThreadKey, setMainThreadKey] = useState<string | undefined>(undefined);
   /** 已请求过但还没回来的空洞，避免重复拉 */
   const pendingGapRef = useRef<Set<string>>(new Set());
   /** 团队进度（FR-7）：只在关键节点推送 */
@@ -468,6 +471,19 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             for (const [k, v] of Object.entries(inc)) out[k] = (out[k] ?? 0) + v;
             return out;
           });
+        }
+      }
+      if (msg?.type === 'open_thread') {
+        // v2.3.8 · 宿主建议打开某个窗口（新建人↔成员对话时）
+        const key = String(msg.threadKey ?? '');
+        if (key) {
+          setActiveThreadKey(key);
+          activeThreadKeyRef.current = key;
+          setThreadMessages([]);
+          threadMessagesRef.current = [];
+          setThreadHasMoreBefore(false);
+          pendingGapRef.current.clear();
+          postToHost({ type: 'get_thread_messages', threadKey: key });
         }
       }
       if (msg?.type === 'thread_messages') {
@@ -1360,6 +1376,23 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             activeThreadKey={activeThreadKey}
             threadMessages={threadMessages}
             threadHasMoreBefore={threadHasMoreBefore}
+            onOpenAgentChat={(agentId, agentName) => {
+              postToHost({
+                type: 'open_agent_chat',
+                sessionId: sidebarSessionId,
+                agentId,
+                agentName,
+              });
+            }}
+            onSendThreadMessage={(threadKey, text) => {
+              postToHost({ type: 'send_thread_message', threadKey, text });
+            }}
+            onOpenThreadInMain={(threadKey) => {
+              setMainThreadKey(threadKey);
+              setActiveThreadKey(threadKey);
+              activeThreadKeyRef.current = threadKey;
+              postToHost({ type: 'get_thread_messages', threadKey });
+            }}
             onLoadMoreThreadMessages={() => {
               // v2.2.1 · 向更早方向分页（FR-8.2 R4）
               const key = activeThreadKeyRef.current;
@@ -1498,6 +1531,30 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             onRejectAll={handleRejectAll}
           />
           <MessageList messages={state.messages} onRevert={handleRevertStep} onOpenFile={handleOpenFile} onOpenTerminal={handleOpenTerminal} onRevertHunk={handleRevertHunk} revertedHunks={state.revertedHunks} pendingApprovals={state.pendingApprovals} onApprovalResponse={handleApprovalResponseWithToolCallId} currentStreamMsgId={state.currentStreamMsgId} nickname={extState.nickname} />
+          {/* v2.3.8 · 主区域窗口（点「在主区域打开」后显示） */}
+          {mainThreadKey && (
+            <div style={{ marginTop: 8 }}>
+              <button
+                type="button"
+                onClick={() => setMainThreadKey(undefined)}
+                style={{
+                  fontSize: 11, padding: '2px 8px', cursor: 'pointer',
+                  background: 'transparent', borderRadius: 4,
+                  border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
+                  color: 'inherit', opacity: 0.75, marginBottom: 6,
+                }}
+              >
+                ← 返回对话
+              </button>
+              <ThreadView
+                title={threads.find((t) => t.threadKey === mainThreadKey)?.title ?? mainThreadKey}
+                kind={threads.find((t) => t.threadKey === mainThreadKey)?.kind}
+                participants={threads.find((t) => t.threadKey === mainThreadKey)?.participantNames}
+                messages={threadMessages}
+                onSend={(text) => postToHost({ type: 'send_thread_message', threadKey: mainThreadKey, text })}
+              />
+            </div>
+          )}
         </div>
       </div>
       {/* 审批已内联到 ToolCard header 中，不再使用独立 ApprovalCard */}

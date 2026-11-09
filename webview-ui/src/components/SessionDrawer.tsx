@@ -38,6 +38,12 @@ export interface SessionDrawerProps {
   onStartPlanning?: (teamId: string) => void;
   /** v2.2.0 · 删除团队（FR-13 多团队） */
   onDeleteTeam?: (teamId: string) => void;
+  /** v2.3.8 · 打开与某个成员的对话窗口 */
+  onOpenAgentChat?: (agentId: string, agentName: string) => void;
+  /** v2.3.8 · 在窗口里发言（人↔成员 / 群聊） */
+  onSendThreadMessage?: (threadKey: string, text: string) => void;
+  /** v2.3.8 · 在当前窗口「在主区域打开」 */
+  onOpenThreadInMain?: (threadKey: string) => void;
   /**
    * 当前协作模式（FR-6.1.2）。
    *
@@ -71,6 +77,9 @@ export function SessionDrawer({
   onCreateTeam,
   onStartPlanning,
   onDeleteTeam,
+  onOpenAgentChat,
+  onSendThreadMessage,
+  onOpenThreadInMain,
   collabMode,
   leaderPending,
   threadUnread,
@@ -187,6 +196,7 @@ export function SessionDrawer({
           onCreate={onCreateTeam}
           onStartPlanning={onStartPlanning}
           onDeleteTeam={onDeleteTeam}
+          onOpenAgentChat={onOpenAgentChat}
           onExport={onExportCollab}
           onSelectAgent={setFilterAgent}
           selectedAgent={filterAgent ?? undefined}
@@ -225,6 +235,13 @@ export function SessionDrawer({
           messages={threadMessages ?? []}
           hasMoreBefore={threadHasMoreBefore}
           onLoadMore={onLoadMoreThreadMessages}
+          onSend={onSendThreadMessage && activeThreadKey
+            && (threads ?? []).find((t) => t.threadKey === activeThreadKey)?.kind !== 'agent-agent'
+            ? (text) => onSendThreadMessage(activeThreadKey, text)
+            : undefined}
+          onOpenInMain={onOpenThreadInMain && activeThreadKey
+            ? () => onOpenThreadInMain(activeThreadKey)
+            : undefined}
           onClose={() => onSelectThread?.('')}
         />
       )}

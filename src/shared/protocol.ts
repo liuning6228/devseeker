@@ -444,6 +444,20 @@ export type WebviewInboundMessage =
     /** v2.2.1 · 本页条数（默认 200） */
     limit?: number;
   }
+  /**
+   * v2.3.8 · 打开「人 ↔ 单个 agent」的对话窗口（`user--<agentId>`）。
+   *
+   * 宿主确保该线程存在（不存在则建），随后回推 `open_thread` + 线程消息。
+   */
+  | { type: 'open_agent_chat'; sessionId: string; agentId: string; agentName?: string }
+  /**
+   * v2.3.8 · 用户在某个窗口里发言。
+   *
+   * 宿主按 `threadKey` 反解投递对象：
+   * - `dm--user--<agentId>` → 该 agent（leader 走邮箱，子代理走 resume）；
+   * - `group--<gid>` → 写群线程 + 投给 Leader 邮箱（由 Leader 转达）。
+   */
+  | { type: 'send_thread_message'; threadKey: string; text: string }
   /** 导出协作记录为 JSONL（FR-9.3） */
   | { type: 'export_collab'; sessionId: string }
   /**
@@ -1072,6 +1086,8 @@ export type WebviewOutboundMessage =
   | { type: 'threads_snapshot'; sessionId: string; threads: readonly ThreadSummaryPayload[] }
   /** 某窗口的消息列表（回推 get_thread_messages） */
   | { type: 'thread_messages'; payload: ThreadMessagesPayload }
+  /** v2.3.8 · 要求前端打开某个窗口（建好后主动跳转） */
+  | { type: 'open_thread'; threadKey: string }
   /** 方案出炉（Leader 输出后推送，前端渲染 org_plan 卡片） */
   /**
    * 方案卡片（v2.3.5 增 state）：
