@@ -5,6 +5,37 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.6] - 2026-11-08
+
+修「按提示回『可以』却不创建子智能体」：**提示与实现脱节**。
+
+### 现象
+
+侧栏在 `planning` 阶段写着“在对话里回「可以」或提调整”，但用户回「可以」后：
+只跑了一次普通 `startTask`，模型礼貌回一句，**成员永远是空**。
+
+### 根因
+
+`team_submit_feedback` 只挂在**卡片按钮**上（OrgPlanCard.tsx:89）。
+用户输入路径只接了 `tryStartPlanningByText`（requirement→planning），
+**完全没有 planning 阶段的反馈路由** → 打字审批无处可去。
+
+### Fixed
+
+- 新增 `panel.tryHandlePlanFeedbackByText()`，并在 `send_user_input` 里先于 `startTask` 调用：
+  - `approve`（可以/行/同意…）→ 走 `handleTeamFeedback` → 批准 → 派发子智能体；
+  - `adjust`（不要前端/改成 2 个…）→ 走同一入口 → `revise`，由 Leader 重出方案；
+  - `ambiguous`（嗯…/是不是有点多）→ **不接管**，继续普通对话，让模型追问。
+- `handleTeamFeedback` 的批准分支改为**优先用已入库的 `team.plan`**：
+  旧实现总是重新解析“最后一条 assistant 文本”，用户若先问了一句别的再回「可以」，
+  最后一条不是方案 → 报“没找到方案”而无法批准。
+- 侧栏提示改为可执行的文案（同时指明卡片按钮）。
+
+### 测试
+
+- `evaluateFeedback('可以') → create`、`('不要前端') → revise`、`('嗯…') ≠ create` 现场校验通过
+- 全量回归见输出
+
 ## [2.3.5] - 2026-11-08
 
 对 2.3.1~2.3.4 做一轮对抗式代码评审，修掉评审提出的 **2 个 BLOCKER + 6 个 SHOULD FIX**。

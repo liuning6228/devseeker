@@ -3379,6 +3379,42 @@ export class DualMindChatPanel {
   }
 
   /**
+   * v2.3.6 · 用户在对话里直接回复方案反馈（“可以” / “不要前端”）时，走方案审批通道。
+   *
+   * ## 为什么必须有
+   *
+   * 组织架构树在 `planning` 阶段写着“在对话里回「可以」或提调整”，
+   * 但旧实现只在卡片的「开始创建」按钮上挂 `team_submit_feedback`。
+   * 于是用户按提示打字“可以” → 只会跑一次普通 `startTask` → 模型礼貌回一句，
+   * **子智能体永远不会被创建**。提示与实现脱节，是本轮报告的直接成因。
+   *
+   * ## 只接管“确定意图”
+   *
+   * - `approve` → 批准建人；
+   * - `adjust` → 交回给模型重出方案（与卡片“提调整”等价）；
+   * - `ambiguous` / `silent` → **不接管**，继续当普通对话（模型会追问）。
+   */
+  private tryHandlePlanFeedbackByText(text: string | undefined): boolean {
+    const raw = (text ?? '').trim();
+    if (!raw || raw.length > 200) return false;
+    if (!readCollabConfig().enabled) return false;
+    const store = this.teamStore;
+    if (!store) return false;
+
+    const sessionId = this.collabSessionId();
+    const team = store.list(sessionId).find((t) => t.phase === 'planning');
+    if (!team) return false;
+    // 没方案可审时不要抢用户的普通请求
+    if (!team.plan && !this.lastAssistantText(sessionId)) return false;
+
+    const { action } = evaluateFeedback(raw, team.clarifiedOnce);
+    if (action !== 'create' && action !== 'revise') return false;
+
+    this.handleTeamFeedback(sessionId, team.teamId, raw);
+    return true;
+  }
+
+  /**
    * 处理用户对方案的反馈。
    *
    * 只做**分类与状态推进**；「调整后重出方案」需要模型参与，
@@ -3401,16 +3437,25 @@ export class DualMindChatPanel {
     const { action } = evaluateFeedback(text, team.clarifiedOnce);
 
     if (action === 'create') {
-      // 先从本会话最后一条 assistant 文本里解析方案（Leader 刚输出的那段 JSON）。
-      // 解析不到就不推进阶段 —— 宁可让用户重说一次，也不凭空建人。
-      const raw = this.lastAssistantText(sessionId);
-      const plan = raw
-        ? parseOrgPlan(raw, {
-          teamId,
-          maxSubAgents: readCollabConfig().maxSubAgents,
-          now: Date.now(),
-        })
-        : null;
+      // v2.3.6 · 优先用**已入库**的方案：方案在出炉时已被 capturePlanFromAssistant 落库。
+      // 旧实现总是重新解析“最后一条 assistant 文本”——如果用户先问了一句别的
+      // 再回“可以”，最后一条 assistant 就不是方案，于是报“没找到方案”而无法批准。
+      const stored = team.plan;
+      const raw = stored ? '' : this.lastAssistantText(sessionId);
+      const plan = stored
+        ? {
+          goal: stored.goal,
+          rationale: stored.rationale,
+          parallelism: stored.parallelism,
+          members: stored.members,
+        }
+        : (raw
+          ? parseOrgPlan(raw, {
+            teamId,
+            maxSubAgents: readCollabConfig().maxSubAgents,
+            now: Date.now(),
+          })
+          : null);
 
       if (!plan) {
         this.post({
@@ -3424,10 +3469,11 @@ export class DualMindChatPanel {
         return;
       }
 
-      // 存方案（版本 +1）并推进到 executing。
-      // v2.3.2 · 方案出炉时已入库（capturePlanFromAssistant）；分工没变就不再升版，
+      // 存方案并推进到 executing。
+      // v2.3.2 · 方案出炉时已入库（capturePlanFromAssistant）；分工没变就 不再升版，
       // 否则“批准”会让版本凭空从 v1 涨到 v2。
-      const withPlan = team.plan && isSamePlan(team.plan, plan)
+      // v2.3.6 · 已入库则直接用（上面已取 stored），不再依赖重新解析。
+      const withPlan = team.plan
         ? team
         : revisePlan(team, {
           goal: plan.goal,
@@ -3838,6 +3884,8 @@ export class DualMindChatPanel {
         // AC-2.7.5：直接说「可以开始组建了」等同点击按钮。
         // 只在 requirement 阶段生效，避免执行中误触。
         if (this.tryStartPlanningByText(msg.text)) break;
+        // v2.3.6 · planning 阶段打字“可以 / 不要前端”等同卡片按钮（之前完全没接）
+        if (this.tryHandlePlanFeedbackByText(msg.text)) break;
         this.startTask(msg.text, msg.images).catch((e) => {
           const err = toAgentError(e);
           log.error({ code: err.code, msg: err.message }, 'startTask failed');

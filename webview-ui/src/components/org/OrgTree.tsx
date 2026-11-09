@@ -299,7 +299,7 @@ export function OrgTree({
 
                 {t.phase === 'planning' && (
                   <div style={{ paddingLeft: 16, marginTop: 4, fontSize: 10, opacity: 0.6 }}>
-                    方案待审批 — 在对话里回「可以」或提调整
+                    方案待审批 — 点上方卡片的「开始创建」，或在对话里回「可以」
                   </div>
                 )}
               </>
