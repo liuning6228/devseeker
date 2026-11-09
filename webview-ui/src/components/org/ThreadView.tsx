@@ -37,6 +37,8 @@ export interface ThreadViewProps {
   readonly onSend?: (text: string) => void;
   /** v2.3.8 · 在主编辑区打开（而非侧栏内联） */
   readonly onOpenInMain?: () => void;
+  /** v2.3.12 · 主区域有外层标题栏时隐藏自带 header（避免两套标题） */
+  readonly hideHeader?: boolean;
 }
 
 function hhmm(ts: number): string {
@@ -78,7 +80,7 @@ function TextFragment({ text }: { text: string }): JSX.Element {
 }
 
 export function ThreadView({
-  title, messages, onClose, kind, participants, hasMoreBefore, onLoadMore, onSend, onOpenInMain,
+  title, messages, onClose, kind, participants, hasMoreBefore, onLoadMore, onSend, onOpenInMain, hideHeader,
 }: ThreadViewProps): JSX.Element {
   const [draft, setDraft] = useState('');
   // v2.3.9 · 切窗口时清空草稿，避免“在 A 写的字被发到 B”
@@ -96,6 +98,7 @@ export function ThreadView({
         marginTop: 4,
       }}
     >
+      {!hideHeader && (
       <div className="session-drawer__header">
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={title}>
           {title}
@@ -111,8 +114,9 @@ export function ThreadView({
           </button>
         )}
       </div>
+      )}
 
-      {onOpenInMain && (
+      {!hideHeader && onOpenInMain && (
         <div style={{ padding: '2px 10px 4px' }}>
           <button
             type="button"

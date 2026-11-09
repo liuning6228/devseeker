@@ -50,6 +50,11 @@ export interface OrgTreeProps {
    * 设计 §4.1 有 `user--<agentId>` 线程，但此前没有入口。
    */
   readonly onOpenAgentChat?: (agentId: string, agentName: string) => void;
+  /**
+   * v2.3.12 · 点团队名 = 切换当前团队并打开它的主窗口（对齐 07-prototype 的 data-team）。
+   * 三角仍然是折叠/展开，两者语义分开。
+   */
+  readonly onSelectTeam?: (teamId: string, leaderId: string, teamName: string) => void;
   /** 当前筛选的 agent（高亮） */
   readonly selectedAgent?: string;
 }
@@ -69,6 +74,7 @@ const PHASE_COLOR: Record<TeamSnapshotPayload['phase'], string> = {
 export function OrgTree({
   teams, currentTeamId, onCreate, onStartPlanning, onExport, onSelectAgent, selectedAgent, onDeleteTeam,
   onOpenAgentChat,
+  onSelectTeam,
 }: OrgTreeProps): JSX.Element {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   /** v2.2.0 · 鼠标悬停中的团队（决定 × 是否显示） */
@@ -176,7 +182,13 @@ export function OrgTree({
                 {open ? '▼' : '▶'}
               </span>
               <span
-                onClick={() => toggle(t.teamId)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  // v2.3.12 · 原型：点团队名切团队 + 打开主窗口；点三角才是折叠
+                  if (onSelectTeam) onSelectTeam(t.teamId, t.leaderId, t.name);
+                  else toggle(t.teamId);
+                }}
+                title={onSelectTeam ? '切换到该团队并打开主窗口' : '折叠/展开'}
                 style={{ cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
               >
                 团队 {t.name}
@@ -222,7 +234,11 @@ export function OrgTree({
               <>
                 {/* 主智能体：名称 = 团队名（FR-2.8） */}
                 <div
-                  onClick={() => onSelectAgent?.(selectedAgent === t.name ? null : t.name)}
+                  onClick={() => {
+                    // v2.3.12 · 原型：点智能体 = 主区域切到它的会话
+                    if (onOpenAgentChat) onOpenAgentChat(t.leaderId, t.name);
+                    else onSelectAgent?.(selectedAgent === t.name ? null : t.name);
+                  }}
                   style={{
                     display: 'flex', alignItems: 'center', gap: 5,
                     padding: '2px 0 2px 16px', fontSize: 11, fontWeight: 600,
@@ -245,7 +261,15 @@ export function OrgTree({
                 {(t.members ?? []).map((m) => (
                   <div
                     key={m.id}
-                    onClick={() => onSelectAgent?.(selectedAgent === m.name ? null : m.name)}
+                    onClick={() => {
+                      if (m.state === 'pending') {
+                        onSelectAgent?.(selectedAgent === m.name ? null : m.name);
+                        return;
+                      }
+                      // v2.3.12 · 原型：点成员 = 主区域切到「我 ↔ 该成员」会话
+                      if (onOpenAgentChat) onOpenAgentChat(m.id, m.name);
+                      else onSelectAgent?.(selectedAgent === m.name ? null : m.name);
+                    }}
                     style={{
                       display: 'flex', alignItems: 'center', gap: 5,
                       paddingLeft: 30, fontSize: 11,

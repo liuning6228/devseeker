@@ -1,8 +1,7 @@
 import { useState, useMemo } from 'react';
-import type { SessionSummary, TeamSnapshotPayload, ThreadSummaryPayload, ThreadMessagePayload } from '../protocol';
+import type { SessionSummary, TeamSnapshotPayload, ThreadSummaryPayload } from '../protocol';
 import { OrgTree } from './org/OrgTree.js';
 import { ThreadList } from './org/ThreadList.js';
-import { ThreadView } from './org/ThreadView.js';
 import { Timeline, type TimelineItem } from './org/Timeline.js';
 
 export interface SessionDrawerProps {
@@ -22,12 +21,6 @@ export interface SessionDrawerProps {
   threads?: readonly ThreadSummaryPayload[];
   /** 当前打开的窗口 key */
   activeThreadKey?: string;
-  /** 当前窗口的消息（由宿主回推） */
-  threadMessages?: readonly ThreadMessagePayload[];
-  /** v2.2.1 · 当前窗口是否还有更早的历史（FR-8.2 R4） */
-  threadHasMoreBefore?: boolean;
-  /** v2.2.1 · 加载更早的消息 */
-  onLoadMoreThreadMessages?: () => void;
   /** 点选窗口（空字符串 = 关闭详情） */
   onSelectThread?: (threadKey: string) => void;
   /** 双泳道时间线条目（工作事件 × 窗口消息，已按时间合并） */
@@ -40,10 +33,8 @@ export interface SessionDrawerProps {
   onDeleteTeam?: (teamId: string) => void;
   /** v2.3.8 · 打开与某个成员的对话窗口 */
   onOpenAgentChat?: (agentId: string, agentName: string) => void;
-  /** v2.3.8 · 在窗口里发言（人↔成员 / 群聊） */
-  onSendThreadMessage?: (threadKey: string, text: string) => void;
-  /** v2.3.8 · 在当前窗口「在主区域打开」 */
-  onOpenThreadInMain?: (threadKey: string) => void;
+  /** v2.3.12 · 点团队名切换团队并打开其主窗口 */
+  onSelectTeam?: (teamId: string, leaderId: string, teamName: string) => void;
   /**
    * 当前协作模式（FR-6.1.2）。
    *
@@ -69,17 +60,13 @@ export function SessionDrawer({
   teams,
   threads,
   activeThreadKey,
-  threadMessages,
-  threadHasMoreBefore,
-  onLoadMoreThreadMessages,
   onSelectThread,
   timelineItems,
   onCreateTeam,
   onStartPlanning,
   onDeleteTeam,
   onOpenAgentChat,
-  onSendThreadMessage,
-  onOpenThreadInMain,
+  onSelectTeam,
   collabMode,
   leaderPending,
   threadUnread,
@@ -197,6 +184,7 @@ export function SessionDrawer({
           onStartPlanning={onStartPlanning}
           onDeleteTeam={onDeleteTeam}
           onOpenAgentChat={onOpenAgentChat}
+          onSelectTeam={onSelectTeam}
           onExport={onExportCollab}
           onSelectAgent={setFilterAgent}
           selectedAgent={filterAgent ?? undefined}
@@ -225,24 +213,6 @@ export function SessionDrawer({
           onSelect={onSelectThread}
           unread={threadUnread}
           filterAgent={filterAgent ?? undefined}
-        />
-      )}
-      {orgTabAvailable && effectiveTab === 'org' && activeThreadKey && (
-        <ThreadView
-          title={(threads ?? []).find((t) => t.threadKey === activeThreadKey)?.title ?? activeThreadKey}
-          kind={(threads ?? []).find((t) => t.threadKey === activeThreadKey)?.kind}
-          participants={(threads ?? []).find((t) => t.threadKey === activeThreadKey)?.participantNames}
-          messages={threadMessages ?? []}
-          hasMoreBefore={threadHasMoreBefore}
-          onLoadMore={onLoadMoreThreadMessages}
-          onSend={onSendThreadMessage && activeThreadKey
-            && (threads ?? []).find((t) => t.threadKey === activeThreadKey)?.kind !== 'agent-agent'
-            ? (text) => onSendThreadMessage(activeThreadKey, text)
-            : undefined}
-          onOpenInMain={onOpenThreadInMain && activeThreadKey
-            ? () => onOpenThreadInMain(activeThreadKey)
-            : undefined}
-          onClose={() => onSelectThread?.('')}
         />
       )}
       {orgTabAvailable && effectiveTab === 'org' && (

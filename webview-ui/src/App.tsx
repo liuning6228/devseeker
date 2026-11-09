@@ -30,7 +30,8 @@ import type {
   WorkEventPayload,
 } from './protocol';
 import { MessageList } from './components/MessageList';
-import { ThreadView } from './components/org/ThreadView';
+import { ThreadPane, type ThreadPaneView } from './components/ThreadPane';
+import type { TimelineItem as OrgTimelineItem } from './components/org/Timeline';
 import {
   findSeqGaps,
   mergeBySeq,
@@ -400,6 +401,40 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const mainThreadKeyRef = useRef<string | undefined>(undefined);
   /** v2.3.11 · 主区域也要能“加载更早”（此前只有侧栏有） */
   const [mainThreadHasMoreBefore, setMainThreadHasMoreBefore] = useState(false);
+  /** v2.3.12 · 主区域显示方式：对话 / 合并（对齐 07-prototype 的 data-view） */
+  const [mainThreadView, setMainThreadView] = useState<ThreadPaneView>('chat');
+
+  /** v2.3.12 · 在主区域打开某个会话（侧栏行 / 组织架构 / 宿主 open_thread 共用） */
+  const openThreadInMain = (threadKey: string): void => {
+    setMainThreadKey(threadKey);
+    mainThreadKeyRef.current = threadKey;
+    setMainThreadView('chat');
+    setMainThreadMessages([]);
+    mainThreadMessagesRef.current = [];
+    setMainThreadHasMoreBefore(false);
+    setActiveThreadKey(threadKey);
+    activeThreadKeyRef.current = threadKey;
+    setThreadMessages([]);
+    threadMessagesRef.current = [];
+    setThreadHasMoreBefore(false);
+    pendingGapRef.current.clear();
+    // 打开即已读（FR-8.3.4）
+    setUnreadByThread((cur) => ({ ...cur, [threadKey]: 0 }));
+    postToHost({ type: 'get_thread_messages', threadKey });
+  };
+
+  const closeMainThread = (): void => {
+    setMainThreadKey(undefined);
+    mainThreadKeyRef.current = undefined;
+    setMainThreadMessages([]);
+    mainThreadMessagesRef.current = [];
+    setMainThreadHasMoreBefore(false);
+    setActiveThreadKey(undefined);
+    activeThreadKeyRef.current = undefined;
+    setThreadMessages([]);
+    threadMessagesRef.current = [];
+    setThreadHasMoreBefore(false);
+  };
   /** 已请求过但还没回来的空洞，避免重复拉 */
   const pendingGapRef = useRef<Set<string>>(new Set());
   /** 团队进度（FR-7）：只在关键节点推送 */
@@ -480,17 +515,9 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
         }
       }
       if (msg?.type === 'open_thread') {
-        // v2.3.8 · 宿主建议打开某个窗口（新建人↔成员对话时）
+        // v2.3.12 · 宿主建议打开某个会话（点子智能体「对话」/切团队）→ 直接切到主区域
         const key = String(msg.threadKey ?? '');
-        if (key) {
-          setActiveThreadKey(key);
-          activeThreadKeyRef.current = key;
-          setThreadMessages([]);
-          threadMessagesRef.current = [];
-          setThreadHasMoreBefore(false);
-          pendingGapRef.current.clear();
-          postToHost({ type: 'get_thread_messages', threadKey: key });
-        }
+        if (key) openThreadInMain(key);
       }
       if (msg?.type === 'thread_messages') {
         const payload = msg.payload as ThreadMessagesPayload;
@@ -1346,6 +1373,28 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
     }
   }, [state.taskStatus, state.lastError]);
 
+  // v2.3.12 · 主区域会话面板的数据源（对齐 07-prototype 的 renderMain）
+  const activeThreadSummary = mainThreadKey
+    ? threads.find((t) => t.threadKey === mainThreadKey)
+    : undefined;
+  const mainTimelineItems: OrgTimelineItem[] = mainThreadKey
+    ? [
+      ...workEvents.map((e) => ({
+        id: e.eventId,
+        lane: 'work' as const,
+        ts: e.ts,
+        title: e.title,
+        ...(e.detail ? { detail: e.detail } : {}),
+      })),
+      ...mainThreadMessages.map((m) => ({
+        id: `chat-${m.messageId}`,
+        lane: 'chat' as const,
+        ts: m.ts,
+        title: `${m.senderName}：${m.text.replace(/\s+/g, ' ').slice(0, 80)}`,
+      })),
+    ].sort((a, b) => a.ts - b.ts)
+    : [];
+
   return (
     <div className="app flex flex-col flex-1 min-h-0 overflow-hidden">
       {/* Step 10: 跳过链接（Tab 键首次聚焦时出现） */}
@@ -1411,8 +1460,15 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             }}
             threadUnread={unreadByThread}
             activeThreadKey={activeThreadKey}
-            threadMessages={threadMessages}
-            threadHasMoreBefore={threadHasMoreBefore}
+            onSelectTeam={(teamId, leaderId, teamName) => {
+              setCurrentTeamId(teamId);
+              postToHost({
+                type: 'open_agent_chat',
+                sessionId: sidebarSessionId,
+                agentId: leaderId,
+                agentName: teamName,
+              });
+            }}
             onOpenAgentChat={(agentId, agentName) => {
               postToHost({
                 type: 'open_agent_chat',
@@ -1421,51 +1477,13 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
                 agentName,
               });
             }}
-            onSendThreadMessage={(threadKey, text) => {
-              postToHost({ type: 'send_thread_message', threadKey, text });
-            }}
-            onOpenThreadInMain={(threadKey) => {
-              setMainThreadKey(threadKey);
-              mainThreadKeyRef.current = threadKey;
-              setMainThreadMessages([]);
-              mainThreadMessagesRef.current = [];
-              setActiveThreadKey(threadKey);
-              activeThreadKeyRef.current = threadKey;
-              postToHost({ type: 'get_thread_messages', threadKey });
-            }}
-            onLoadMoreThreadMessages={() => {
-              // v2.2.1 · 向更早方向分页（FR-8.2 R4）
-              const key = activeThreadKeyRef.current;
-              const first = threadMessagesRef.current[0];
-              if (!key || !first) return;
-              postToHost({
-                type: 'get_thread_messages',
-                threadKey: key,
-                beforeSeq: first.seq,
-                limit: THREAD_MESSAGE_PAGE,
-              });
-            }}
             onSelectThread={(key) => {
               if (!key) {
-                setActiveThreadKey(undefined);
-                // v2.2.1 · ref 也要清：否则关闭后迟到的 thread_messages 仍被认为属于当前窗口
-                activeThreadKeyRef.current = undefined;
-                setThreadMessages([]);
-                threadMessagesRef.current = [];
-                setThreadHasMoreBefore(false);
-                pendingGapRef.current.clear();
+                closeMainThread();
                 return;
               }
-              // 先清空，避免切换瞬间显示上一个窗口的残留消息
-              setActiveThreadKey(key);
-              activeThreadKeyRef.current = key;
-              // 打开即已读（FR-8.3.4）
-              setUnreadByThread((cur) => ({ ...cur, [key]: 0 }));
-              setThreadMessages([]);
-              threadMessagesRef.current = [];
-              setThreadHasMoreBefore(false);
-              pendingGapRef.current.clear();
-              postToHost({ type: 'get_thread_messages', threadKey: key });
+              // v2.3.12 · 点窗口 = 在主区域打开它（对齐 07-prototype 的 data-th 行为）
+              openThreadInMain(key);
             }}
             timelineItems={[
               ...workEvents.map((e) => ({
@@ -1570,51 +1588,32 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             onRejectFile={handleRejectFile}
             onRejectAll={handleRejectAll}
           />
-          <MessageList messages={state.messages} onRevert={handleRevertStep} onOpenFile={handleOpenFile} onOpenTerminal={handleOpenTerminal} onRevertHunk={handleRevertHunk} revertedHunks={state.revertedHunks} pendingApprovals={state.pendingApprovals} onApprovalResponse={handleApprovalResponseWithToolCallId} currentStreamMsgId={state.currentStreamMsgId} nickname={extState.nickname} />
-          {/* v2.3.8 · 主区域窗口（点「在主区域打开」后显示） */}
-          {mainThreadKey && (
-            <div style={{ marginTop: 8 }}>
-              <button
-                type="button"
-                onClick={() => {
-                  setMainThreadKey(undefined);
-                  mainThreadKeyRef.current = undefined;
-                  setMainThreadMessages([]);
-                  mainThreadMessagesRef.current = [];
-                }}
-                style={{
-                  fontSize: 11, padding: '2px 8px', cursor: 'pointer',
-                  background: 'transparent', borderRadius: 4,
-                  border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
-                  color: 'inherit', opacity: 0.75, marginBottom: 6,
-                }}
-              >
-                ← 返回对话
-              </button>
-              <ThreadView
-                title={threads.find((t) => t.threadKey === mainThreadKey)?.title ?? mainThreadKey}
-                kind={threads.find((t) => t.threadKey === mainThreadKey)?.kind}
-                participants={threads.find((t) => t.threadKey === mainThreadKey)?.participantNames}
-                messages={mainThreadMessages}
-                hasMoreBefore={mainThreadHasMoreBefore}
-                onLoadMore={() => {
-                  const key = mainThreadKeyRef.current;
-                  const first = mainThreadMessagesRef.current[0];
-                  if (!key || !first) return;
-                  postToHost({
-                    type: 'get_thread_messages',
-                    threadKey: key,
-                    beforeSeq: first.seq,
-                    limit: THREAD_MESSAGE_PAGE,
-                  });
-                }}
-                onSend={
-                  threads.find((t) => t.threadKey === mainThreadKey)?.kind === 'agent-agent'
-                    ? undefined
-                    : (text) => postToHost({ type: 'send_thread_message', threadKey: mainThreadKey, text })
-                }
-              />
-            </div>
+          {mainThreadKey && activeThreadSummary ? (
+            /* v2.3.12 · 主区域会话面板：标题栏 [对话|合并] + 消息流/时间线（对齐 07-prototype） */
+            <ThreadPane
+              thread={activeThreadSummary}
+              view={mainThreadView}
+              onViewChange={setMainThreadView}
+              messages={mainThreadMessages}
+              hasMoreBefore={mainThreadHasMoreBefore}
+              onLoadMore={() => {
+                const key = mainThreadKeyRef.current;
+                const first = mainThreadMessagesRef.current[0];
+                if (!key || !first) return;
+                postToHost({
+                  type: 'get_thread_messages',
+                  threadKey: key,
+                  beforeSeq: first.seq,
+                  limit: THREAD_MESSAGE_PAGE,
+                });
+              }}
+              onSend={(text) => postToHost({ type: 'send_thread_message', threadKey: mainThreadKey, text })}
+              onClose={closeMainThread}
+              timelineItems={mainTimelineItems}
+              onExport={() => postToHost({ type: 'export_collab', sessionId: sidebarSessionId })}
+            />
+          ) : (
+            <MessageList messages={state.messages} onRevert={handleRevertStep} onOpenFile={handleOpenFile} onOpenTerminal={handleOpenTerminal} onRevertHunk={handleRevertHunk} revertedHunks={state.revertedHunks} pendingApprovals={state.pendingApprovals} onApprovalResponse={handleApprovalResponseWithToolCallId} currentStreamMsgId={state.currentStreamMsgId} nickname={extState.nickname} />
           )}
         </div>
       </div>
@@ -1639,6 +1638,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
         onOpen={handleOpenPreview}
         onDismiss={handleDismissPreview}
       />
+      {/* v2.3.12 · 主区域打开会话时用会话内输入框，避免两套发送入口 */}
+      {(!mainThreadKey || !activeThreadSummary) && (
       <Composer
         disabled={false}
         isRunning={isRunning}
@@ -1664,6 +1665,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
         usedTokens={state.lastUsage?.promptTokens ?? 0}
         totalTokens={1048576}
       />
+      )}
       {/* QuestionCard 已提升到 AppWithNav 层级，AppInner 不再渲染 */}
     </div>
   );

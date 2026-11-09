@@ -5,6 +5,37 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.12] - 2026-11-10
+
+按 `docs/plans/mockups/07-prototype.html` 重做主区域交互。核心差异：**用户要的不是"侧栏里的小窗口"，
+而是"点智能体 → 主区域切到它那个会话，并在标题栏切换 对话 / 合并"**。
+
+### Added · 主区域会话面板（ThreadPane）
+
+- 新增 `webview-ui/src/components/ThreadPane.tsx`，标题栏与原型 `.hd` 对齐：
+  `◧/⇄/◨ + 会话名 + 类型 + [对话|合并] + 记录 + ×`。
+- `对话` 视图渲染消息流 + 输入框（`agent-agent` 自动只读）；
+  `合并` 视图渲染**双泳道时间线**（work 事件 × 聊天消息按时间交错）。
+- 打开会话时全局 `Composer` 隐藏，避免"两套发送入口"。
+
+### Changed · 交互改成原型行为
+
+| 交互 | 原型（07-prototype） | 旧实现 | 现在 |
+|---|---|---|---|
+| 点组织架构里的智能体 | 主区域切到它的会话 | 仅筛选窗口列表 | **打开该成员会话到主区域** |
+| 点团队名 | 切团队 + 打开主窗口 | 折叠/展开 | **切团队 + 打开主窗口**（三角仍负责折叠） |
+| 点窗口列表 | 主区域显示该会话 | 侧栏内联只读面板 | **主区域显示** |
+| 显示方式 | 标题栏 [对话/合并] | 无 | **有** |
+| 待审批成员 | 虚影不可点 | 无对话按钮 | 仍不可对话（只能筛选） |
+
+- `SessionDrawer` 移除内联 `ThreadView`（它同时是"两个视图共享缓冲"串台问题的根源），
+  侧栏只保留「组织架构 + 窗口列表 + 时间线」。
+- 宿主 `open_thread` 事件改为直接在主区域打开（点子智能体「对话」与切团队共用）。
+
+### 测试
+
+- 双端 tsc 通过；全量回归见输出
+
 ## [2.3.11] - 2026-11-10
 
 对 v2.3.9/v2.3.10 的修复再做一轮评审，修掉 **2 BLOCKER + 4 SHOULD FIX**。
