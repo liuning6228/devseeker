@@ -235,9 +235,10 @@ export function OrgTree({
                 {/* 主智能体：名称 = 团队名（FR-2.8） */}
                 <div
                   onClick={() => {
-                    // v2.3.12 · 原型：点智能体 = 主区域切到它的会话
+                    // v2.3.12 · 原型：点智能体 = 主区域切到它的会话（同时设筛选）
+                    // v2.3.14 · 与成员行一致用 toggle，否则筛选设上后没有取消路径
+                    onSelectAgent?.(selectedAgent === t.name ? null : t.name);
                     if (onOpenAgentChat) onOpenAgentChat(t.leaderId, t.name);
-                    else onSelectAgent?.(selectedAgent === t.name ? null : t.name);
                   }}
                   style={{
                     display: 'flex', alignItems: 'center', gap: 5,
@@ -248,7 +249,7 @@ export function OrgTree({
                       ? 'var(--vscode-list-activeSelectionBackground, rgba(128,128,128,.25))'
                       : 'transparent',
                   }}
-                  title={`${t.name}（主智能体）${onSelectAgent ? ' · 点击筛选线程' : ''}`}
+                  title={`${t.name}（主智能体）${onOpenAgentChat ? ' · 点击打开会话' : ''}`}
                 >
                   <span style={{ width: 5, height: 5, borderRadius: 3, background: PHASE_COLOR[t.phase], flexShrink: 0 }} />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -262,13 +263,11 @@ export function OrgTree({
                   <div
                     key={m.id}
                     onClick={() => {
-                      if (m.state === 'pending') {
-                        onSelectAgent?.(selectedAgent === m.name ? null : m.name);
-                        return;
-                      }
+                      // 待审批成员只筛选列表（不参与调度，也没有可打开的会话）
+                      onSelectAgent?.(selectedAgent === m.name ? null : m.name);
+                      if (m.state === 'pending') return;
                       // v2.3.12 · 原型：点成员 = 主区域切到「我 ↔ 该成员」会话
                       if (onOpenAgentChat) onOpenAgentChat(m.id, m.name);
-                      else onSelectAgent?.(selectedAgent === m.name ? null : m.name);
                     }}
                     style={{
                       display: 'flex', alignItems: 'center', gap: 5,
@@ -281,7 +280,7 @@ export function OrgTree({
                         ? { border: '1px dashed var(--vscode-panel-border, rgba(128,128,128,.4))', borderRadius: 4, opacity: 0.65, margin: '1px 0 1px 30px', padding: '1px 5px' }
                         : { padding: '1px 0 1px 30px' }),
                     }}
-                    title={`${m.name} · ${m.role}${m.state === 'pending' ? ' · 待创建' : ''}${onSelectAgent ? ' · 点击筛选线程' : ''}`}
+                    title={`${m.name} · ${m.role}${m.state === 'pending' ? ' · 待创建（不参与调度）' : (onOpenAgentChat ? ' · 点击打开会话' : '')}`}
                   >
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {m.name}

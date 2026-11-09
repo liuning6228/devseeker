@@ -5,6 +5,45 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.14] - 2026-11-10
+
+对「聊天窗口切换逻辑」连做两轮评审后的收口修复。第一轮发现 1 BLOCKER + 4 SHOULD FIX，
+修完第二轮又发现 fillHeight 的 flex 链断裂等问题，一并修掉。
+
+### BLOCKER
+
+- **会话面板打开后审批不可达**：主区域用 `ThreadPane` 替换了 `MessageList`，而内联审批卡
+  渲染在 `MessageList` 的 ToolCard 里；`orphanApprovals` 又只收「没有内联卡片」的请求
+  → 运行中的任务停在审批上、界面无任何提示。现在 `inlineApprovalHostMounted` 与
+  `MessageList` 渲染条件严格互斥：面板打开时全部待审批走浮层。
+- **`fillHeight` 的 flex 链是断的**：只给消息区加 `flex:1`，父节点不是 flex 容器 →
+  长会话把输入框挤出可视区且消息不滚动。现在根节点在 `fillHeight` 时成为 flex 列。
+
+### SHOULD FIX
+
+- **IME 组字被 @ 补全吞掉**：`isComposing` 守卫提到 `onKeyDown` 第一行，
+  否则中文选词上屏被当成"选中成员"（会凭空插入成员名且丢字）。
+- **切线程后 @ 补全残留 / 草稿串台**：`ThreadPane` 用 `key={threadKey}` 重建；
+  `ThreadView` 的隔离键从 `title` 改为 `threadKey`（群改名不再误清草稿）。
+- **会话面板里无法中断**：`ThreadPane` 标题栏新增「⏸ 中断」（Composer 被隐藏时唯一入口）。
+- **群聊文案承诺「被 @ 的成员必须回复」但宿主不建群聊 @ 义务**：
+  群聊改为「群内发言会交给主智能体转达」；user-agent 保持"必须回复"（该分支确有义务）。
+- **Leader 状态语义**：`planning/requirement` 不再映射成 `pending`（会被渲染成"待审批"），
+  只有 `executing` 显示在岗绿点。
+- **Leader 行筛选无取消路径**：与成员行一致改为 toggle。
+- **`beforeSeq` 分页回 replace**：宿主对"加载更早"回 `append`，
+  不再整体替换缓冲丢掉新消息。
+- **`open_thread` 双拉竞态**：宿主已拉过一次，前端 `skipFetch`，避免旧快照覆盖新内容；
+  `history` 与 close 对称清 `pendingGapRef`。
+- **主区域会话区高度**、**agent-agent 渲染 disabled 输入框**、**合并视图标注
+  「本会话全部工作事件」**、**OrgTree tooltip 与实际行为对齐**。
+
+### 测试
+
+- 新增 `webview-ui/src/components/org/__tests__/thread-view.test.tsx`（4 例，jsdom）：
+  @ 补全插入、切线程收起补全、IME 组字不发送不插入、只读会话 disabled 输入框
+- 全量：283 文件 / **4058 用例通过**（2 skipped）
+
 ## [2.3.13] - 2026-11-10
 
 补齐 07-prototype 里剩下的两处交互细节。

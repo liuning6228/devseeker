@@ -49,6 +49,12 @@ export interface ThreadViewProps {
    * 我们只有 active/pending 两态，其余按 idle 处理。
    */
   readonly memberStates?: Readonly<Record<string, 'active' | 'pending'>>;
+  /** v2.3.14 · 主区域里铺满高度（侧栏内联时代的 maxHeight 260 会留下大片空白） */
+  readonly fillHeight?: boolean;
+  /** v2.3.14 · 渲染一个 disabled 输入框（agent-agent 会话，对齐原型的“看得见但不可用”） */
+  readonly readOnlyInput?: boolean;
+  /** v2.3.14 · 隔离键：按线程身份而不是 title（群改名/参与者改名不应清掉草稿） */
+  readonly threadKey?: string;
 }
 
 function hhmm(ts: number): string {
@@ -91,7 +97,7 @@ function TextFragment({ text }: { text: string }): JSX.Element {
 
 export function ThreadView({
   title, messages, onClose, kind, participants, hasMoreBefore, onLoadMore, onSend, onOpenInMain, hideHeader,
-  mentionCandidates, memberStates,
+  mentionCandidates, memberStates, fillHeight, readOnlyInput, threadKey,
 }: ThreadViewProps): JSX.Element {
   const [draft, setDraft] = useState('');
   /** v2.3.13 · @ 补全：记录 `@` 在草稿中的位置与已输入前缀 */
@@ -125,7 +131,10 @@ export function ThreadView({
   };
 
   // v2.3.9 · 切窗口时清空草稿，避免“在 A 写的字被发到 B”
-  useEffect(() => { setDraft(''); }, [title]);
+  // v2.3.14 · 切线程时清草稿 + 收起 @ 补全（否则新线程按 Enter 会凭空插入成员名）。
+  // 隔离键用 threadKey（缺省回退 title）：title 会因群改名而变，不能当作身份。
+  const isolateKey = threadKey ?? title;
+  useEffect(() => { setDraft(''); setPicker(null); setPickerIdx(0); }, [isolateKey]);
   const submit = () => {
     const text = draft.trim();
     if (!text || !onSend) return;
@@ -135,8 +144,11 @@ export function ThreadView({
   return (
     <div
       style={{
-        borderTop: '1px solid var(--vscode-panel-border, rgba(128,128,128,.25))',
-        marginTop: 4,
+        borderTop: fillHeight ? 'none' : '1px solid var(--vscode-panel-border, rgba(128,128,128,.25))',
+        marginTop: fillHeight ? 0 : 4,
+        // v2.3.14 · fillHeight 必须让根节点成为 flex 列：只给消息区加 flex 会被忽略，
+        // 长会话会撑破容器导致输入框落到可视区外（评审 BLOCKER）。
+        ...(fillHeight ? { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } : {}),
       }}
     >
       {!hideHeader && (
@@ -254,11 +266,20 @@ export function ThreadView({
       >
         <span aria-hidden>🔒</span>
         {onSend
-          ? '运行中的智能体将在下一轮看到你的消息 · 被 @ 的成员必须回复（最迟下一轮）· 输入 @ 可补全'
+          ? (kind === 'group'
+            // v2.3.14 · 群聊不建 @ 义务，文案不能承诺“必须回复”
+            ? '群内发言会交给主智能体转达 · 输入 @ 可补全成员名'
+            : '运行中的智能体将在下一轮看到你的消息 · 被 @ 的成员必须回复（最迟下一轮）· 输入 @ 可补全')
           : '智能体间对话 · 只读（要与团队沟通，请用主对话或成员窗口）'}
       </div>
 
-      <div style={{ maxHeight: 260, overflowY: 'auto', padding: '4px 8px 8px' }}>
+      <div
+        style={
+          fillHeight
+            ? { flex: 1, minHeight: 0, overflowY: 'auto', padding: '4px 8px 8px' }
+            : { maxHeight: 260, overflowY: 'auto', padding: '4px 8px 8px' }
+        }
+      >
         {messages.length === 0 && (
           <div style={{ fontSize: 10, opacity: 0.5, padding: '6px 0' }}>这个窗口还没有消息。</div>
         )}
@@ -284,7 +305,7 @@ export function ThreadView({
       </div>
 
       {/* v2.3.8 · 可发言窗口的输入框（人↔成员 / 群聊） */}
-      {onSend && (
+      {(onSend || readOnlyInput) && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '0 8px 8px' }}>
           {/* v2.3.13 · @ 补全（对齐 07-prototype 的 picker） */}
           {picker && filtered.length > 0 && (
@@ -320,6 +341,9 @@ export function ThreadView({
             value={draft}
             onChange={(e) => onDraftChange(e.target.value, e.target.selectionStart ?? e.target.value.length)}
             onKeyDown={(e) => {
+              // v2.3.14 · 顺序关键：中文输入法组字时按 Enter/Tab 是“上屏”，
+              // 不能被补全分支先吃掉（否则凭空插入成员名且丢字）。
+              if (e.nativeEvent.isComposing) return;
               // v2.3.13 · 补全打开时先处理方向键 / 确认 / 取消
               if (picker && filtered.length > 0) {
                 if (e.key === 'ArrowDown') {
@@ -344,13 +368,12 @@ export function ThreadView({
                 }
               }
               if (e.key === 'Enter' && !e.shiftKey) {
-                // v2.3.9 · 中文输入法选词时按 Enter 是上屏，不是发送
-                if (e.nativeEvent.isComposing) return;
                 e.preventDefault();
                 submit();
               }
             }}
-            placeholder="输入消息，Enter 发送（Shift+Enter 换行）"
+            placeholder={onSend ? '输入消息，Enter 发送（Shift+Enter 换行）' : '只读：智能体之间的对话由它们自己产生'}
+            disabled={!onSend}
             rows={2}
             style={{
               flex: 1, resize: 'vertical', fontSize: 11, padding: '4px 6px',
@@ -359,6 +382,7 @@ export function ThreadView({
               borderRadius: 3,
             }}
           />
+          {onSend && (
           <button
             type="button"
             onClick={submit}
@@ -372,6 +396,7 @@ export function ThreadView({
           >
             发送
           </button>
+          )}
           </div>
         </div>
       )}

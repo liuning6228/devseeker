@@ -405,7 +405,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [mainThreadView, setMainThreadView] = useState<ThreadPaneView>('chat');
 
   /** v2.3.12 · 在主区域打开某个会话（侧栏行 / 组织架构 / 宿主 open_thread 共用） */
-  const openThreadInMain = (threadKey: string): void => {
+  const openThreadInMain = (threadKey: string, opts: { skipFetch?: boolean } = {}): void => {
     setMainThreadKey(threadKey);
     mainThreadKeyRef.current = threadKey;
     setMainThreadView('chat');
@@ -420,7 +420,9 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
     pendingGapRef.current.clear();
     // 打开即已读（FR-8.3.4）
     setUnreadByThread((cur) => ({ ...cur, [threadKey]: 0 }));
-    postToHost({ type: 'get_thread_messages', threadKey });
+    // v2.3.14 · 宿主 handleOpenAgentChat 已顺手拉过一次；再拉会出现两条 replace 回包，
+    // 先发后到的那份会用旧快照覆盖新内容。
+    if (!opts.skipFetch) postToHost({ type: 'get_thread_messages', threadKey });
   };
 
   const closeMainThread = (): void => {
@@ -434,6 +436,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
     setThreadMessages([]);
     threadMessagesRef.current = [];
     setThreadHasMoreBefore(false);
+    // v2.3.14 · 与 open 侧对称，避免残留“已请求”标记阻挡重开后的补洞
+    pendingGapRef.current.clear();
   };
   /** 已请求过但还没回来的空洞，避免重复拉 */
   const pendingGapRef = useRef<Set<string>>(new Set());
@@ -517,7 +521,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
       if (msg?.type === 'open_thread') {
         // v2.3.12 · 宿主建议打开某个会话（点子智能体「对话」/切团队）→ 直接切到主区域
         const key = String(msg.threadKey ?? '');
-        if (key) openThreadInMain(key);
+        if (key) openThreadInMain(key, { skipFetch: true });
       }
       if (msg?.type === 'thread_messages') {
         const payload = msg.payload as ThreadMessagesPayload;
@@ -742,6 +746,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
           setThreadMessages([]);
           threadMessagesRef.current = [];
           setThreadHasMoreBefore(false);
+          // v2.3.14 · 切会话也清补洞标记（threadKey 不含 session，跨会话会复用）
+          pendingGapRef.current.clear();
           dispatch({
             type: 'HISTORY_RESET',
             messages: msg.messages as HistoryMessage[],
@@ -1056,15 +1062,19 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
    * 孤儿审批：待审批请求中**没有内联宿主卡片**的（如 webview 重载/会话恢复后
    * 历史只剩纯文本）→ 聊天视图也必须能作答，否则违反卡片契约 K4。
    */
+  /**
+   * v2.3.14 · 会话面板打开时 `MessageList`（内联审批卡的宿主）被整体替换，
+   * 此时所有待审批都必须走浮层，否则运行中的任务会在用户无感知的情况下卡住。
+   */
+  const inlineApprovalHostMounted = !(mainThreadKey && threads.some((t) => t.threadKey === mainThreadKey));
   const orphanApprovals = useMemo(
     () =>
       Object.values(state.pendingApprovals).filter(
-        (p) =>
-          !state.messages.some((m) =>
-            m.parts.some((x) => x.kind === 'tool' && x.toolCallId === p.toolCallId),
-          ),
+        (p) => !inlineApprovalHostMounted || !state.messages.some((m) =>
+          m.parts.some((x) => x.kind === 'tool' && x.toolCallId === p.toolCallId),
+        ),
       ),
-    [state.pendingApprovals, state.messages],
+    [state.pendingApprovals, state.messages, inlineApprovalHostMounted],
   );
 
   // 非聊天视图的覆盖层作答后，同步清除本组件的待审批（双份渲染状态的桥接）
@@ -1380,7 +1390,9 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   /** v2.3.13 · 成员状态表（群成员条状态点 / @ 补全共用）：active=工作中，pending=待审批 */
   const memberStates: Record<string, 'active' | 'pending'> = {};
   for (const t of teams) {
-    memberStates[t.name] = 'active'; // Leader 视为在岗
+    // v2.3.14 · 只有 executing 才算在岗；requirement/planning 不写 => 空心灰（空闲）。
+    // 旧写法把 planning 映射成 pending，会被渲染成“虚线黄点=待审批”，语义相反。
+    if (t.phase === 'executing') memberStates[t.name] = 'active';
     for (const m of t.members ?? []) memberStates[m.name] = m.state;
   }
   const mainTimelineItems: OrgTimelineItem[] = mainThreadKey
@@ -1619,6 +1631,8 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
               onExport={() => postToHost({ type: 'export_collab', sessionId: sidebarSessionId })}
               mentionCandidates={activeThreadSummary.participantNames}
               memberStates={memberStates}
+              isRunning={isRunning}
+              onAbort={handleAbort}
             />
           ) : (
             <MessageList messages={state.messages} onRevert={handleRevertStep} onOpenFile={handleOpenFile} onOpenTerminal={handleOpenTerminal} onRevertHunk={handleRevertHunk} revertedHunks={state.revertedHunks} pendingApprovals={state.pendingApprovals} onApprovalResponse={handleApprovalResponseWithToolCallId} currentStreamMsgId={state.currentStreamMsgId} nickname={extState.nickname} />

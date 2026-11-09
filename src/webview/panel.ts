@@ -2585,8 +2585,9 @@ export class DualMindChatPanel {
         type: 'thread_messages',
         payload: {
           threadKey,
-          // 有 afterSeq = 增量（空洞补拉 / 追加）；否则是首屏或向更早分页的“替换”
-          mode: opts.afterSeq !== undefined ? 'append' : 'replace',
+          // v2.3.14 · 有游标（afterSeq 增量 / beforeSeq 加载更早）都走 append：
+          // 旧实现对 beforeSeq 回 replace，会把缓冲整体换成更早那一页、丢掉新消息。
+          mode: (opts.afterSeq !== undefined || opts.beforeSeq !== undefined) ? 'append' : 'replace',
           messages: page.messages.map((m) => ({
             messageId: m.messageId,
             seq: m.seq,

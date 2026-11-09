@@ -58,11 +58,14 @@ export interface ThreadPaneProps {
   readonly mentionCandidates?: readonly string[];
   /** v2.3.13 · 群成员状态点 */
   readonly memberStates?: Readonly<Record<string, 'active' | 'pending'>>;
+  /** v2.3.14 · 运行中 → 标题栏提供「中断」（原型 renderMain 的 ⏸ 打断）；Composer 被隐藏时唯一入口 */
+  readonly isRunning?: boolean;
+  readonly onAbort?: () => void;
 }
 
 export function ThreadPane({
   thread, view, onViewChange, messages, hasMoreBefore, onLoadMore, onSend, onClose,
-  timelineItems, onExport, mentionCandidates, memberStates,
+  timelineItems, onExport, mentionCandidates, memberStates, isRunning, onAbort,
 }: ThreadPaneProps): JSX.Element {
   const isAgentOnly = thread.kind === 'agent-agent';
 
@@ -112,6 +115,20 @@ export function ThreadPane({
               </button>
             ))}
           </div>
+          {isRunning && onAbort && (
+            <button
+              type="button"
+              onClick={onAbort}
+              title="中止本轮（工具执行中会等当前工具结束）"
+              style={{
+                fontSize: 10, padding: '1px 6px', cursor: 'pointer', background: 'transparent',
+                border: '1px solid var(--vscode-errorForeground, #f14c4c)',
+                borderRadius: 4, color: 'var(--vscode-errorForeground, #f14c4c)',
+              }}
+            >
+              ⏸ 中断
+            </button>
+          )}
           {onExport && (
             <button
               type="button"
@@ -142,11 +159,19 @@ export function ThreadPane({
 
       {view === 'timeline' ? (
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+          {/* v2.3.14 · workEvents 是会话级、无 threadKey，避免被读成“属于本窗口” */}
+          <div style={{ fontSize: 10, opacity: 0.5, padding: '4px 10px 0' }}>
+            本会话全部工作事件 × 当前窗口消息（按时间交错）
+          </div>
           <Timeline items={timelineItems} limit={200} />
         </div>
       ) : (
         <ThreadView
+          key={thread.threadKey}
+          threadKey={thread.threadKey}
           hideHeader
+          fillHeight
+          readOnlyInput={isAgentOnly}
           title={thread.title}
           kind={thread.kind}
           participants={thread.participantNames}
