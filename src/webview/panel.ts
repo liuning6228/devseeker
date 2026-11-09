@@ -104,6 +104,9 @@ import {
 } from '../core/collab/mention-obligation.js';
 import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js';
 import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../core/collab/prompts.js';
+// v2.3.7 · 团队成员 → 专属子代理定义（每个成员一份 AGENT.md，而不是统一 Research）
+import { buildMemberAgentSpecs, type MemberAgentSpec } from '../core/collab/member-agent.js';
+import { renderAgentMd } from '../core/tools/create_agent.js';
 import { UsageJsonlStore } from '../core/cost/usage-store.js';
 import { createOnce } from '../core/util/once.js';
 import {
@@ -3415,6 +3418,45 @@ export class DualMindChatPanel {
   }
 
   /**
+   * v2.3.7 · 把方案成员物化为**专属子代理**（`.devseeker/agents/<name>/AGENT.md`）。
+   *
+   * 旧实现用同一个内置 `Research` 类型派发所有成员，成员差异只在 prompt 文本里，
+   * 看上去就是“一堆通用子代理”。物化后每个成员有自己的 systemPrompt / 工具白名单，
+   * `Agent` 工具的 `subagent_type` 直接指向它们（设计允许自定义 agent）。
+   *
+   * 失败（未打开工作区 / 写盘报错）→ 返回空数组，调用方回退到内置类型，不阻断建团队。
+   */
+  private materializeTeamMemberAgents(team: TeamSnapshot): MemberAgentSpec[] {
+    if (!team.plan) return [];
+    const root = getPrimaryRootPath();
+    if (!root) return [];
+    try {
+      const specs = buildMemberAgentSpecs(team.plan, team.name);
+      for (const spec of specs) {
+        const dir = path.join(root, '.devseeker', 'agents', spec.agentName);
+        fsSync.mkdirSync(dir, { recursive: true });
+        fsSync.writeFileSync(
+          path.join(dir, 'AGENT.md'),
+          renderAgentMd({
+            description: spec.description,
+            tools: spec.tools,
+            maxTurns: spec.maxTurns,
+            body: spec.systemPrompt,
+          }),
+          'utf8',
+        );
+      }
+      // 让下一次 Agent 调用就能命中新定义的 agent
+      this.agentLoader?.invalidate();
+      log.info({ teamId: team.teamId, agents: specs.map((s) => s.agentName) }, 'team member agents materialized');
+      return specs;
+    } catch (e) {
+      log.warn({ err: String(e), teamId: team.teamId }, 'materializeTeamMemberAgents failed');
+      return [];
+    }
+  }
+
+  /**
    * 处理用户对方案的反馈。
    *
    * 只做**分类与状态推进**；「调整后重出方案」需要模型参与，
@@ -3530,14 +3572,23 @@ export class DualMindChatPanel {
       // 所以点了创建之后组织架构树永远停在 pending。
       this.collabModeOverride = 'team';
       const approved = withPlan.plan!;
+      // v2.3.7 · 每个成员物化为专属子代理（有名字、有职责、有工具白名单）；
+      // 拿不到工作区或写盘失败时 specs 为空 → 回退到内置 Research。
+      const specs = this.materializeTeamMemberAgents(withMembers);
+      const byName = new Map(specs.map((s) => [s.member.name, s]));
+      const roster = approved.members.map((m, i) => {
+        const spec = byName.get(m.name);
+        const type = spec ? spec.agentName : 'Research';
+        return `${i + 1}. subagent_type="${type}"  description="${m.name} — ${m.role}"：${m.duty}`;
+      }).join('\n');
       void this.startTask(
-        `方案 v${approved.version} 已批准。请用 Agent 工具在同一轮并行派发 ${approved.members.length} 个子智能体：\n` +
-        approved.members.map((m, i) => `${i + 1}. name="${m.name}" role="${m.role}"：${m.duty}`).join('\n') +
+        `方案 v${approved.version} 已批准。请用 Agent 工具在同一轮并行派发 ${approved.members.length} 个团队成员：\n` +
+        roster +
         '\n\n调用要求（必须遵守）：\n' +
-        '- 工具用 `Agent`，`subagent_type` 填 "Research"（通用只读子代理）；同一轮 tool_call 里并行发出，不要串行等待。\n' +
+        '- 工具用 `Agent`，`subagent_type` **逐个用上面给定的值**（它们已按方案物化为专属专家：有独立 systemPrompt、职责与只读工具集）；同一轮 tool_call 里并行发出，不要串行等待。\n' +
         '- `description` 必须写成 `<成员名> — <角色>`（例：“支付拆分 — 后端工程师”）：系统靠它把成员从「计划中」绑定到真实 agent。\n' +
-        '- `prompt` 写明该成员的职责与交付物；子代理看不到本对话，必须自带全部上下文。\n' +
-        '- **不要用 `create_agent`**：它只写 AGENT.md 模板，不会派发任何智能体。',
+        '- `prompt` 写明本轮要交的产物与需要的上下文；子代理看不到本对话，必须自带全部上下文。\n' +
+        '- **不要用 `create_agent`**：它只写 AGENT.md 模板，不会派发任何智能体（这一步系统已经替你做完了）。',
       ).catch((e) => {
         log.warn({ err: String(e) }, 'team create-subagents task failed');
       }).finally(() => {

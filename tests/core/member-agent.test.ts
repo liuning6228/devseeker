@@ -1,0 +1,106 @@
+/**
+ * Copyright (c) 2026 DevSeeker Contributors
+ *
+ * MIT License - see LICENSE file for details
+ *
+ * 团队成员 → 专属子代理（v2.3.7）
+ *
+ * 锁住三件事：名字稳定（幂等，否则每轮重建目录）、
+ * 描述含成员与职责（Agent 工具靠它选型）、
+ * systemPrompt 带“只读 + 交回主智能体”的边界。
+ */
+
+import { describe, expect, it } from 'vitest';
+import {
+  MEMBER_AGENT_TOOLS,
+  buildMemberAgentSpecs,
+  memberAgentDescription,
+  memberAgentName,
+  memberAgentSystemPrompt,
+} from '../../src/core/collab/member-agent.js';
+import { renderAgentMd } from '../../src/core/tools/create_agent.js';
+
+const MEMBER = {
+  name: 'Agent-1',
+  role: '门禁与迁移治理',
+  duty: '结清 G17 上游漂移并维护 MANIFEST',
+  reason: '需要独立复核',
+};
+
+describe('memberAgentName', () => {
+  it('稳定：同输入同输出（幂等，不会每次批准都换目录）', () => {
+    expect(memberAgentName(1, 1)).toBe('team1-expert1');
+    expect(memberAgentName(1, 1)).toBe(memberAgentName(1, 1));
+  });
+
+  it('不与内置类型冲突', () => {
+    const reserved = ['research', 'browser', 'verify', 'guide', 'vision', 'debug', 'implement'];
+    for (let i = 1; i <= 12; i++) {
+      expect(reserved).not.toContain(memberAgentName(1, i));
+    }
+  });
+
+  it('序号非法时夹到 1', () => {
+    expect(memberAgentName(0, 0)).toBe('team1-expert1');
+    expect(memberAgentName(-3, -9)).toBe('team1-expert1');
+  });
+});
+
+describe('memberAgentDescription / systemPrompt', () => {
+  it('描述里同时含团队、成员名、角色与职责', () => {
+    const d = memberAgentDescription('DraftPort', MEMBER);
+    expect(d).toContain('DraftPort');
+    expect(d).toContain(MEMBER.name);
+    expect(d).toContain(MEMBER.role);
+    expect(d).toContain('G17');
+  });
+
+  it('systemPrompt 明确只读与“不要直接问用户”', () => {
+    const p = memberAgentSystemPrompt({ teamName: 'DraftPort', member: MEMBER });
+    expect(p).toContain(MEMBER.name);
+    expect(p).toContain(MEMBER.role);
+    expect(p).toContain(MEMBER.duty);
+    expect(p).toContain('只读');
+    expect(p).toContain('不要向用户直接提问');
+  });
+
+  it('duty 为空时给出兜底而不是空洞标题', () => {
+    const p = memberAgentSystemPrompt({
+      teamName: 'T', member: { ...MEMBER, duty: '' },
+    });
+    expect(p).toContain('方案未写具体职责');
+  });
+});
+
+describe('buildMemberAgentSpecs', () => {
+  it('按成员顺序产出，名字连续且与成员一一对应', () => {
+    const specs = buildMemberAgentSpecs(
+      { members: [MEMBER, { ...MEMBER, name: 'Agent-2', role: '工具装配链' }] },
+      'DraftPort',
+    );
+    expect(specs.map((s) => s.agentName)).toEqual(['team1-expert1', 'team1-expert2']);
+    expect(specs.map((s) => s.member.name)).toEqual(['Agent-1', 'Agent-2']);
+  });
+
+  it('工具集是只读白名单（不含 bash / write / edit）', () => {
+    for (const t of MEMBER_AGENT_TOOLS) {
+      expect(t).not.toMatch(/bash|write|edit|delete|append|search_replace/i);
+    }
+    expect(MEMBER_AGENT_TOOLS).toContain('read_file');
+  });
+
+  it('渲染成 AGENT.md 后 frontmatter 可被解析器读回', () => {
+    const [spec] = buildMemberAgentSpecs({ members: [MEMBER] }, 'DraftPort');
+    const md = renderAgentMd({
+      description: spec!.description,
+      tools: spec!.tools,
+      maxTurns: spec!.maxTurns,
+      body: spec!.systemPrompt,
+    });
+    expect(md.startsWith('---\n')).toBe(true);
+    expect(md).toContain('description:');
+    expect(md).toContain('tools:');
+    expect(md).toContain('max_turns: 20');
+    expect(md).toContain(MEMBER.role);
+  });
+});

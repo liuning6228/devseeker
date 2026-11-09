@@ -5,6 +5,45 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.7] - 2026-11-09
+
+团队成员不再是“统一 Research 子代理”：**每个成员物化为专属专家 agent**。
+
+### 问题
+
+用户反馈：“子智能体怎么是子代理，不是独立的专家模式的智能体？”
+
+事实核对（设计口径）：
+
+- `agent-team-architecture-design.md` 明确写：`Thread 的 agent 不占 maxConcurrent（它们不是独立 TaskLoop）`、
+  `Session 1:1 Runtime（本期单 loop）`、团队模式下**写操作由 Leader 独占**。
+  所以“让每个成员跑独立 TaskLoop”不是本期设计目标（与 Q-8=A 并行决议冲突）。
+- 但**实现确实偷懒了**：所有成员都用同一个内置 `subagent_type: "Research"` 派发，
+  成员差异只写在 prompt 文本里 —— 从 UI 和模型行为看都只是“一堆通用子代理”。
+
+### Fixed
+
+- 新增 `src/core/collab/member-agent.ts`：把方案成员渲染成子代理定义
+  （只读工具白名单 + 专属 systemPrompt：职责、结论优先、交回主智能体）。
+- 批准时 `panel.materializeTeamMemberAgents()` 为每个成员写
+  `.devseeker/agents/team1-expert<N>/AGENT.md`（复用 `renderAgentMd`，与 `create_agent` 同格式），
+  并 `agentLoader.invalidate()`；派发提示词改为**逐个指定 `subagent_type`**，
+  而不是一律 `Research`。
+- 拿不到工作区 / 写盘失败 → 回退内置 `Research`，不阻断建团队。
+
+### 明确未做（需要单独确认）
+
+- **独立 TaskLoop 的成员**：与设计决议冲突，需先改设计（Q-8=A）。
+- **人 ↔ 单个子智能体的聊天窗口**（`user--<agentId>`）与 **主区域窗口**：
+  目前窗口只在侧栏内联展示，且 `ThreadView` 是只读。
+- **群聊发言**：`group_create` 能建群、群线程能展示，但 `send_message` 的 `to`
+  只接受 agentId/leader，**发不到群** —— 需扩展投递路由。
+
+### 测试
+
+- 新增 `tests/core/member-agent.test.ts`（9）：名字幂等/不撞内置类型/描述含职责/
+  systemPrompt 含只读边界/工具集无写工具/AGENT.md frontmatter 可解析
+
 ## [2.3.6] - 2026-11-08
 
 修「按提示回『可以』却不创建子智能体」：**提示与实现脱节**。
