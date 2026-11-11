@@ -31,12 +31,15 @@ import type {
 } from './protocol';
 import { MessageList } from './components/MessageList';
 import { ThreadPane, type ThreadPaneView } from './components/ThreadPane';
+import { ThreadBuffers } from './state/thread-buffers';
 import type { TimelineItem as OrgTimelineItem } from './components/org/Timeline';
 import {
   findSeqGaps,
   mergeBySeq,
   THREAD_MESSAGE_PAGE,
 } from '../../src/core/collab/thread-gap';
+// v2.4.1 · 反解线程键：判断点开的窗口是不是「主智能体」（它等价于主对话）
+import { acceptThreadPayload, isLeaderDmThread } from '../../src/core/collab/thread-route';
 import { ProgressPanel } from './components/chat/ProgressPanel.js';
 import { Composer } from './components/Composer';
 import { StatusBar, ContextBadge } from './components/StatusBar';
@@ -384,15 +387,12 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [threads, setThreads] = useState<readonly ThreadSummaryPayload[]>([]);
   /** 当前打开的窗口与它的消息 */
   const [activeThreadKey, setActiveThreadKey] = useState<string | undefined>(undefined);
-  const [threadMessages, setThreadMessages] = useState<readonly ThreadMessagePayload[]>([]);
   /**
    * v2.2.1 · 线程消息的内存镜像 + 分页/空洞状态（FR-8.2）。
    *
    * 为什么用 ref 而不是 state：空洞补拉需要拿“当前已有哪些 seq”去算，
    * 在 setState 回调里发网络请求会把副作用带进渲染路径。
    */
-  const threadMessagesRef = useRef<ThreadMessagePayload[]>([]);
-  const [threadHasMoreBefore, setThreadHasMoreBefore] = useState(false);
   /** v2.3.8 · 在主编辑区展示的窗口（undefined = 返回主对话） */
   const [mainThreadKey, setMainThreadKey] = useState<string | undefined>(undefined);
   /** v2.3.9 · 主区域独立消息缓冲（侧栏切窗口不串台） */
@@ -404,24 +404,76 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   /** v2.3.12 · 主区域显示方式：对话 / 合并（对齐 07-prototype 的 data-view） */
   const [mainThreadView, setMainThreadView] = useState<ThreadPaneView>('chat');
 
+  /**
+   * v2.4.0 · 每个窗口一份独立缓冲。迟到回包不再丢弃——它属于哪个 threadKey
+   * 就写进哪个缓冲；切回时先渲染缓冲（0 延迟）再刷新。
+   */
+  const buffersRef = useRef(new ThreadBuffers());
+
+  /** 把缓冲内容映射到主区域渲染状态 */
+  const paintFromBuffer = (threadKey: string): void => {
+    const buf = buffersRef.current.get(threadKey);
+    if (!buf) return;
+    mainThreadMessagesRef.current = [...buf.messages];
+    setMainThreadMessages([...buf.messages]);
+    setMainThreadHasMoreBefore(buf.hasMoreBefore);
+  };
+
+  /**
+   * v2.4.1 · 主智能体的会话就是主对话，不单独开窗口。
+   *
+   * 为什么必须这样：Leader 只有一条输出流（主对话区），`dm--user--<leaderId>`
+   * 只是镜像入口。把它当普通会话打开会替换掉 `MessageList` + `Composer`，
+   * 于是协作模式（专家/团队）、模式选择器、草稿全部消失——用户看到的就是
+   * “切回主智能体后发送窗口没还原”。
+   */
+  const leaderIds = useMemo(() => {
+    const s = new Set<string>(['leader']);
+    for (const t of teams) if (t.leaderId) s.add(t.leaderId);
+    return s;
+  }, [teams]);
+
+  /**
+   * v2.4.2 · 用 ref 读最新值：`openThreadInMain` 会被 `useEffect(..., [])`
+   * 首渲染闭包捕获，直接依赖 `leaderIds` 会永远只含 'leader'。
+   */
+  const leaderIdsRef = useRef(leaderIds);
+  leaderIdsRef.current = leaderIds;
+
+  const isLeaderThread = useCallback(
+    (threadKey: string): boolean => isLeaderDmThread(threadKey, leaderIdsRef.current),
+    [],
+  );
+
   /** v2.3.12 · 在主区域打开某个会话（侧栏行 / 组织架构 / 宿主 open_thread 共用） */
   const openThreadInMain = (threadKey: string, opts: { skipFetch?: boolean } = {}): void => {
+    // v2.4.1 · 主智能体 → 回主对话（Composer / 专家模式 / 草稿随之还原）
+    if (isLeaderThread(threadKey)) {
+      closeMainThread();
+      return;
+    }
     setMainThreadKey(threadKey);
     mainThreadKeyRef.current = threadKey;
     setMainThreadView('chat');
-    setMainThreadMessages([]);
-    mainThreadMessagesRef.current = [];
-    setMainThreadHasMoreBefore(false);
     setActiveThreadKey(threadKey);
     activeThreadKeyRef.current = threadKey;
-    setThreadMessages([]);
-    threadMessagesRef.current = [];
-    setThreadHasMoreBefore(false);
     pendingGapRef.current.clear();
     // 打开即已读（FR-8.3.4）
     setUnreadByThread((cur) => ({ ...cur, [threadKey]: 0 }));
-    // v2.3.14 · 宿主 handleOpenAgentChat 已顺手拉过一次；再拉会出现两条 replace 回包，
-    // 先发后到的那份会用旧快照覆盖新内容。
+
+    const buf = buffersRef.current.get(threadKey);
+    if (buf) {
+      // v2.4.0 · 先秒开缓存，再对齐 DB
+      buffersRef.current.touch(threadKey);
+      paintFromBuffer(threadKey);
+    } else {
+      setMainThreadMessages([]);
+      mainThreadMessagesRef.current = [];
+      setMainThreadHasMoreBefore(false);
+      // 内存没有 → 先问宿主要落盘缓存（重载后秒开），DB 回包随后校正
+      postToHost({ type: 'load_thread_spill', sessionId: sessionIdRef.current, threadKey });
+    }
+
     if (!opts.skipFetch) postToHost({ type: 'get_thread_messages', threadKey });
   };
 
@@ -431,12 +483,10 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
     setMainThreadMessages([]);
     mainThreadMessagesRef.current = [];
     setMainThreadHasMoreBefore(false);
+    // v2.4.1 · 视图也复位，否则下次打开会沿用上次的「合并」视图
+    setMainThreadView('chat');
     setActiveThreadKey(undefined);
     activeThreadKeyRef.current = undefined;
-    setThreadMessages([]);
-    threadMessagesRef.current = [];
-    setThreadHasMoreBefore(false);
-    // v2.3.14 · 与 open 侧对称，避免残留“已请求”标记阻挡重开后的补洞
     pendingGapRef.current.clear();
   };
   /** 已请求过但还没回来的空洞，避免重复拉 */
@@ -520,46 +570,54 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
       }
       if (msg?.type === 'open_thread') {
         // v2.3.12 · 宿主建议打开某个会话（点子智能体「对话」/切团队）→ 直接切到主区域
+        // v2.4.1 · 空 key = 主智能体 → 回到主对话
         const key = String(msg.threadKey ?? '');
-        if (key) openThreadInMain(key, { skipFetch: true });
+        if (!key) closeMainThread();
+        else openThreadInMain(key, { skipFetch: true });
       }
       if (msg?.type === 'thread_messages') {
         const payload = msg.payload as ThreadMessagesPayload;
         if (!payload) return;
-        const isSidebar = payload.threadKey === activeThreadKeyRef.current;
-        const isMain = payload.threadKey === mainThreadKeyRef.current;
-        if (!isSidebar && !isMain) return;
+        // v2.4.2 · 切会话后迟到的主数据回包不能写进新会话的缓冲。
+        // `'default'`（UI 还没有会话）是通配符，必须放行，否则重载后打开窗口是空白。
+        if (!acceptThreadPayload(sessionIdRef.current, payload.sessionId)) return;
 
-        // replace = 首屏/重载（已按 seq 升序）；append = 空洞补拉或加载更早
-        const mergeInto = (
-          prev: ThreadMessagePayload[],
-        ): ThreadMessagePayload[] => (payload.mode === 'append'
-          ? mergeBySeq(prev, payload.messages)
-          : [...payload.messages].sort((a, b) => a.seq - b.seq));
-
-        let probe: ThreadMessagePayload[] = [];
-        if (isSidebar) {
-          const merged = mergeInto(threadMessagesRef.current);
-          threadMessagesRef.current = merged;
-          setThreadMessages(merged);
-          setThreadHasMoreBefore(payload.hasMoreBefore);
-          probe = merged;
+        // v2.4.0 · 迟到回包不丢：哪个 threadKey 的就写进哪份缓冲。
+        // 是否可见只影响“渲染”，不影响“保存”。
+        // v2.4.2 · 传入可见窗口作为保护键：后台线程的迟到回包不能把用户正在看的窗口挤掉
+        const { buffer, evicted, evictedThreads } = buffersRef.current.apply(payload.threadKey, payload, {
+          protectKey: mainThreadKeyRef.current,
+        });
+        if (evicted.length > 0) {
+          // 超容量淘汰的部分落盘（重启后秒开用；SQLite 仍是权威副本）
+          postToHost({
+            type: 'save_thread_spill',
+            sessionId: sessionIdRef.current,
+            threadKey: payload.threadKey,
+            messages: evicted,
+          });
         }
-        // v2.3.9 · 主区域用**独立**缓冲：否则侧栏切窗口会把主区域内容串成别的线程
-        if (isMain) {
-          const merged = mergeInto(mainThreadMessagesRef.current);
-          mainThreadMessagesRef.current = merged;
-          setMainThreadMessages(merged);
-          setMainThreadHasMoreBefore(payload.hasMoreBefore);
-          probe = merged;
+        // v2.4.1 · LRU 淘汰的其它窗口必须按它们自己的 threadKey 落盘，否则串台
+        for (const gone of evictedThreads) {
+          postToHost({
+            type: 'save_thread_spill',
+            sessionId: sessionIdRef.current,
+            threadKey: gone.threadKey,
+            messages: [...gone.messages],
+          });
+        }
+        if (payload.threadKey === mainThreadKeyRef.current) {
+          mainThreadMessagesRef.current = [...buffer.messages];
+          setMainThreadMessages([...buffer.messages]);
+          setMainThreadHasMoreBefore(buffer.hasMoreBefore);
         }
 
         // FR-8.2 R3 · 空洞自动补拉：只补「中间/尾部」缺口；
         // 前导缺口属“更早的历史”，交给用户点「加载更早」，不自动拉。
-        if (probe.length > 0) {
-          const gaps = findSeqGaps(probe.map((m) => m.seq), {
-            expectedStart: probe[0]!.seq,
-            expectedEnd: payload.totalCount,
+        if (buffer.messages.length > 0) {
+          const gaps = findSeqGaps(buffer.messages.map((m) => m.seq), {
+            expectedStart: buffer.messages[0]!.seq,
+            expectedEnd: buffer.totalCount,
           });
           const gap = gaps[0];
           if (gap) {
@@ -574,6 +632,28 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
               });
             }
           }
+        }
+      }
+      if (msg?.type === 'thread_spill') {
+        // v2.4.0 · 落盘缓存回包：内存没有该窗口时灌入并秒开
+        const key = String(msg.threadKey ?? '');
+        const msgs = (msg.messages ?? []) as ThreadMessagePayload[];
+        // v2.4.2 · 切会话后迟到的回包不能灌进新会话的缓冲；`'default'` 同上作为通配
+        if (!acceptThreadPayload(sessionIdRef.current, msg.sessionId)) return;
+        if (key) {
+          // v2.4.2 · hydrate 也会触发全局字节预算的 LRU 淘汰，同样要按 key 落盘
+          const res = buffersRef.current.hydrate(key, msgs, false, {
+            protectKey: mainThreadKeyRef.current,
+          });
+          for (const gone of res.evictedThreads) {
+            postToHost({
+              type: 'save_thread_spill',
+              sessionId: sessionIdRef.current,
+              threadKey: gone.threadKey,
+              messages: [...gone.messages],
+            });
+          }
+          if (res.adopted && key === mainThreadKeyRef.current) paintFromBuffer(key);
         }
       }
       if (msg?.type === 'progress_snapshot') {
@@ -627,6 +707,13 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   // 所以新开面板时 currentSessionId 为 undefined，必须用 'default' 兑底，
   // 否则「新建团队」会静默失败。
   const sidebarSessionId = state.currentSessionId ?? 'default';
+  /**
+   * v2.4.2 · 监听器（deps=[]）与 openThreadInMain 不能用渲染闭包捕获的
+   * sidebarSessionId：那会永远是首渲染的 'default'，缓存落盘/读取会被算到
+   * 错误的会话（切会话时既污染新目录，也读不到旧缓存）。
+   */
+  const sessionIdRef = useRef<string>(sidebarSessionId);
+  sessionIdRef.current = sidebarSessionId;
   useEffect(() => {
     postToHost({ type: 'get_teams', sessionId: sidebarSessionId });
   }, [sidebarSessionId]);
@@ -642,6 +729,13 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [modelConfig, setModelConfig] = useState<ModelConfigPayload | null>(null);
   // Step 6: 模式切换通知 banner
   const [modeSwitchBanner, setModeSwitchBanner] = useState<{ from: string; to: string; reason: string; suggestion?: string } | null>(null);
+  /**
+   * v2.6 · 任务暂停横幅（FR-10.1 AC-10.1.3）。
+   *
+   * 暂停是宿主的任务级状态：`queued` 是暂停期间积压的用户消息数（FR-10.2 R3）。
+   * 横幅上的「继续 / 终止」分别走 `resume_task` / `terminate_task`。
+   */
+  const [taskPaused, setTaskPaused] = useState<{ queued: number } | null>(null);
   // 会话库不可用 → 成本不落盘。扩展端在 storageDegraded 时随每次 cost_summary 下发，
   // 这里只认第一次（用 ref 锁住），关闭后不再出现。
   const [costPersistWarning, setCostPersistWarning] = useState<string | null>(null);
@@ -739,14 +833,10 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
           setMainThreadMessages([]);
           mainThreadMessagesRef.current = [];
           setMainThreadHasMoreBefore(false);
-          // v2.3.11 · 侧栏选择也要一起清：否则会停在上一会话的线程上，
-          // 发言被宿主以“不属于当前会话”拒掉，而用户又找不到“重新打开”的入口。
           setActiveThreadKey(undefined);
           activeThreadKeyRef.current = undefined;
-          setThreadMessages([]);
-          threadMessagesRef.current = [];
-          setThreadHasMoreBefore(false);
-          // v2.3.14 · 切会话也清补洞标记（threadKey 不含 session，跨会话会复用）
+          // v2.4.0 · 换会话必须清空所有窗口缓冲（threadKey 不含 session，会串会话）
+          buffersRef.current.clear();
           pendingGapRef.current.clear();
           dispatch({
             type: 'HISTORY_RESET',
@@ -759,6 +849,10 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             type: 'COST_SUMMARY',
             payload: msg.payload as CostSummaryPayload,
           });
+          break;
+        case 'task_paused':
+          // FR-10.1 AC-10.1.3 · 暂停横幅：暂停期间新消息不会发车，只累加积压数
+          setTaskPaused(msg.paused ? { queued: msg.queued } : null);
           break;
         case 'cost_persist_warning':
           // 扩展端每次推送成本摘要都会重发这条；只展示一次，避免变成常驻噪音
@@ -904,6 +998,21 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
 
   const handleAbort = useCallback(() => {
     postToHost({ type: 'abort' });
+  }, []);
+
+  /** FR-10.1 R1 · 打断：本轮结束后暂停（宿主在轮边界生效） */
+  const handlePauseTask = useCallback(() => {
+    postToHost({ type: 'pause_task' });
+  }, []);
+
+  /** FR-10.2 R1 · 暂停横幅「继续」：恢复工作并消费积压消息 */
+  const handleResumeTask = useCallback(() => {
+    postToHost({ type: 'resume_task' });
+  }, []);
+
+  /** FR-10.2 R2 · 暂停横幅「终止」：未消费消息标记为已降级 */
+  const handleTerminateTask = useCallback(() => {
+    postToHost({ type: 'terminate_task' });
   }, []);
 
   const handleOpenSettings = useCallback(() => {
@@ -1388,7 +1497,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
     ? threads.find((t) => t.threadKey === mainThreadKey)
     : undefined;
   /** v2.3.13 · 成员状态表（群成员条状态点 / @ 补全共用）：active=工作中，pending=待审批 */
-  const memberStates: Record<string, 'active' | 'pending'> = {};
+  const memberStates: Record<string, 'active' | 'pending' | 'paused'> = {};
   for (const t of teams) {
     // v2.3.14 · 只有 executing 才算在岗；requirement/planning 不写 => 空心灰（空闲）。
     // 旧写法把 planning 映射成 pending，会被渲染成“虚线黄点=待审批”，语义相反。
@@ -1439,6 +1548,23 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             已切换到 <strong>{modeSwitchBanner.to}</strong> 模式 · {modeSwitchBanner.reason}
           </span>
           <button className="mode-switch-banner__close" onClick={() => setModeSwitchBanner(null)}>✕</button>
+        </div>
+      )}
+      {/* v2.6 · 暂停横幅（FR-10.1 AC-10.1.3）：继续 / 终止 */}
+      {taskPaused && (
+        <div className="mode-switch-banner mode-switch-banner--paused" role="status">
+          <span className="mode-switch-banner__icon">⏸</span>
+          <span className="mode-switch-banner__text">
+            {extState.nickname ?? '主智能体'} 已暂停，等待你的指示
+            {taskPaused.queued > 0 ? `（积压 ${taskPaused.queued} 条）` : ''}
+            。「继续」会一并消费积压消息；「终止」会把它们标记为已降级并保留在记录里。
+          </span>
+          <button className="mode-switch-banner__action mode-switch-banner__action--primary" onClick={handleResumeTask}>
+            继续
+          </button>
+          <button className="mode-switch-banner__action" onClick={handleTerminateTask}>
+            终止
+          </button>
         </div>
       )}
       {/* 会话库不可用 → 成本不落盘。复用 banner 样式，避免为一次性提示新增 CSS */}
@@ -1500,6 +1626,14 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
                 closeMainThread();
                 return;
               }
+              // v2.4.1 · 主智能体的窗口就是主对话：给一个明确反馈，
+              // 否则侧栏高亮被清掉，看起来像“点了没反应”
+              if (isLeaderThread(key)) {
+                closeMainThread();
+                setCollabToast('主智能体就是当前主对话，已返回');
+                setTimeout(() => setCollabToast(''), 3000);
+                return;
+              }
               // v2.3.12 · 点窗口 = 在主区域打开它（对齐 07-prototype 的 data-th 行为）
               openThreadInMain(key);
             }}
@@ -1511,7 +1645,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
                 title: e.title,
                 ...(e.detail ? { detail: e.detail } : {}),
               })),
-              ...threadMessages.map((m) => ({
+              ...mainThreadMessages.map((m) => ({
                 id: m.messageId,
                 lane: 'chat' as const,
                 ts: m.ts,
@@ -1633,6 +1767,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
               memberStates={memberStates}
               isRunning={isRunning}
               onAbort={handleAbort}
+              onPause={handlePauseTask}
             />
           ) : (
             <MessageList messages={state.messages} onRevert={handleRevertStep} onOpenFile={handleOpenFile} onOpenTerminal={handleOpenTerminal} onRevertHunk={handleRevertHunk} revertedHunks={state.revertedHunks} pendingApprovals={state.pendingApprovals} onApprovalResponse={handleApprovalResponseWithToolCallId} currentStreamMsgId={state.currentStreamMsgId} nickname={extState.nickname} />
@@ -1661,12 +1796,16 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
         onDismiss={handleDismissPreview}
       />
       {/* v2.3.12 · 主区域打开会话时用会话内输入框，避免两套发送入口 */}
-      {(!mainThreadKey || !activeThreadSummary) && (
+      {/* v2.4.1 · 用 display 隐藏而不是卸载：卸载会丢掉草稿与内部选择状态，
+          从小 agent 切回主智能体时“发送窗口没还原”就是这么来的 */}
+      <div style={{ display: (!mainThreadKey || !activeThreadSummary) ? undefined : 'none' }}>
       <Composer
         disabled={false}
         isRunning={isRunning}
+        hidden={!!(mainThreadKey && activeThreadSummary)}
         onSend={handleSend}
         onAbort={handleAbort}
+        onPause={handlePauseTask}
         prefill={state.pendingPrefill}
         provider={state.providerStatus}
         onSelectProvider={handleSelectProvider}
@@ -1687,7 +1826,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
         usedTokens={state.lastUsage?.promptTokens ?? 0}
         totalTokens={1048576}
       />
-      )}
+      </div>
       {/* QuestionCard 已提升到 AppWithNav 层级，AppInner 不再渲染 */}
     </div>
   );

@@ -143,6 +143,15 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
       };
     }
 
+    // v1.6 · 不允许发给自己（后台子代理曾因 agentId 缺失退化成 leader→leader 自聊）
+    if (from === args.to.trim()) {
+      return {
+        ok: false,
+        content: 'Error: 不能给自己发消息（from 与 to 相同）',
+        errorCode: ErrorCodes.TOOL_ARGS_INVALID,
+      };
+    }
+
     // v2.3.8 · 群聊：`to` 可以是 `group--<groupId>`。
     //
     // 群不是一个可 resume 的 agent，所以不走 findRunningAgent；
@@ -170,6 +179,43 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
         content: [
           `<group_message_sent to="${escapeAttr(target)}"/>`,
           '（消息已写入群聊窗口。群成员不会自动响应；需要他们行动时，请对具体 agentId 发 send_message。）',
+        ].join('\n'),
+      };
+    }
+
+    // v1.6 · 发给主智能体：Leader 没有可 resume 的 runner，不能走 findRunningAgent。
+    // 消息交给 `onMessageSent` 写进线程 + Leader 邮箱（唯一消费点是 SP-1 轮边界），
+    // 宿主在 Leader 空闲时会唤醒一轮（FR-2.4 R3/R5）。
+    const LEADER_TARGETS = new Set(['leader', 'main', '主智能体']);
+    if (LEADER_TARGETS.has(target)) {
+      // v1.6 · 别名归一后再判自聊：`to='main'` 且 `from='leader'` 时 
+      // 上面的字面量比较会放过，归一后会变成 leader → leader 的幽灵消息。
+      if (LEADER_TARGETS.has(from)) {
+        return {
+          ok: false,
+          content: 'Error: 主智能体不需要给自己发消息（from 与 to 指向同一个 Leader）',
+          errorCode: ErrorCodes.TOOL_ARGS_INVALID,
+        };
+      }
+      let delivered = true;
+      try {
+        const r = this.deps.onMessageSent?.({ from, to: 'leader', message: args.message });
+        if (r === false) delivered = false;
+      } catch {
+        delivered = false;
+      }
+      if (!delivered) {
+        return {
+          ok: false,
+          content: 'Error: 消息未能投递给主智能体（线程写入失败）',
+          errorCode: ErrorCodes.TOOL_EXEC_FAILED,
+        };
+      }
+      return {
+        ok: true,
+        content: [
+          '<leader_message_sent/>',
+          '（消息已投递给主智能体，它会在下一个轮边界处理。）',
         ].join('\n'),
       };
     }

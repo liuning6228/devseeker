@@ -267,6 +267,16 @@ export interface TaskLoopConfig {
    * 并 emit `steering_applied`。协作关闭时由面板直接不提供该回调（零开销）。
    */
   onSafePoint?: (turn: number) => string | null;
+  /**
+   * 可选：轮结束回调（v2.6 · 中断恢复）。
+   *
+   * 在一轮真正收尾（assistant 文本 + tool 结果都已进 history）后调用，
+   * 由面板把 history 快照落库。为什么需要：任务收尾才 `persistCurrentSession`
+   * 时，扩展宿主被 kill 会丢掉本轮全部消息，重启后无法从中断点继续。
+   *
+   * 回调必须是同步、非阻塞的（面板侧自行做异步串行化），异常不得影响主循环。
+   */
+  onTurnEnd?: (turn: number) => void;
   /** 可选：最大循环次数，默认 150（rc.4 从 25 提升） */
   maxTurns?: number;
   /** 可选：外部发射事件（UI 消费） */
@@ -359,6 +369,27 @@ export interface TaskLoopConfig {
    * 只读子代理本就可并行；加限额避免一次派十个子代理把 provider 配额与上下文同时打满。
    */
   agentParallelLimit?: number;
+  /**
+   * v1.6 · 工具参数级守卫（成员受限写）。
+   *
+   * `toolFilter` 只能按**工具名**过滤；写作用域需要看参数里的路径，
+   * 所以在执行前再过一道。返回非空字符串 = 拒绝（内容回给模型）。
+   */
+  toolGuard?: (input: {
+    readonly name: string;
+    readonly args: Record<string, unknown>;
+  }) => string | null;
+  /**
+   * v2.6 · 工具落定回调（成功、失败、被过滤都会触发一次）。
+   *
+   * `toolGuard` 是同步前置检查，拿不到"执行结束"的时机；成员写锁必须成对释放，
+   * 否则锁表会一直持有旧 owner（同一文件后续写入被误拒）。抛错不影响主流程。
+   */
+  onToolSettled?: (input: {
+    readonly name: string;
+    readonly args: Record<string, unknown>;
+    readonly ok: boolean;
+  }) => void;
 }
 
 /**
@@ -386,6 +417,9 @@ export class TaskLoop {
   /** P0-7 · 实时 Diff 渲染 — 在 tool_args_delta 阶段实时渲染到编辑器 */
   private readonly streamingDiffView: StreamingDiffViewProvider | undefined;
   private readonly toolFilter?: TaskLoopToolFilter;
+  /** v1.6 · 参数级守卫（写作用域） */
+  private readonly toolGuard?: TaskLoopConfig['toolGuard'];
+  private readonly onToolSettled?: TaskLoopConfig['onToolSettled'];
   private readonly contextManager?: ContextManager;
   /** W15.5 · 本 Loop 所有轮次透传到 provider.createMessage 的 modelOverride */
   private readonly modelOverride?: string;
@@ -456,6 +490,8 @@ export class TaskLoop {
   private readonly agentId?: string;
   /** v2.1.3 · 轮边界安全点回调（设计 §6.3 SP-1） */
   private readonly onSafePoint?: (turn: number) => string | null;
+  /** v2.6 · 轮结束回调（中断恢复：每轮落库） */
+  private readonly onTurnEnd?: (turn: number) => void;
   private verificationState: VerificationState = 'NotEdited';
   private testPlan: TestPlan | undefined;
   private lastTestSummary: TestRunSummary | undefined;
@@ -577,9 +613,12 @@ export class TaskLoop {
     this.onEvent = cfg.onEvent;
     this.hookManager = cfg.hookManager;
     this.toolFilter = cfg.toolFilter;
+    this.toolGuard = cfg.toolGuard;
+    this.onToolSettled = cfg.onToolSettled;
     this.delegate = cfg.delegate;
     this.agentId = cfg.agentId;
     this.onSafePoint = cfg.onSafePoint;
+    this.onTurnEnd = cfg.onTurnEnd;
     this.contextManager = cfg.contextManager;
     this.modelOverride = cfg.modelOverride;
     // M1-A · 采样参数：未配置时使用编码代理推荐值（0.2 / 0.95 / 16384）
@@ -1007,6 +1046,20 @@ export class TaskLoop {
     log.info({ taskId: this.taskId, turn }, 'TaskLoop: collab mailbox consumed at turn boundary');
   }
 
+  /**
+   * v2.6 · 轮结束回调（中断恢复）。
+   *
+   * 异常一律吞掉：落库是旁路，任何失败都不能把正在跑的任务打断。
+   */
+  private notifyTurnEnd(turn: number): void {
+    if (!this.onTurnEnd) return;
+    try {
+      this.onTurnEnd(turn);
+    } catch (e) {
+      log.warn({ err: String(e), turn }, 'TaskLoop: onTurnEnd listener threw');
+    }
+  }
+
   /** 是否还有未生效的 steering（panel 在任务收尾后据此决定是否续跑） */
   hasPendingSteering(): boolean {
     return this.pendingSteering.length > 0;
@@ -1123,6 +1176,9 @@ export class TaskLoop {
         this.emit({ type: 'task_end', taskId: this.taskId, reason: 'aborted' });
         return { toolCalls: totalToolCalls, finalAssistantText: lastAssistantText, ok: false, errorCode: ErrorCodes.TASK_LOOP_ABORTED, errorMessage: '用户已中止任务' };
       }
+      // v2.6 · 轮收尾：此刻本轮的 assistant 文本与 tool 结果都已进 history，
+      // 是“可恢复快照”的最低成本时机（面板在此落库，崩溃只会丢当前这一轮）
+      this.notifyTurnEnd(turn);
       if ('assistantText' in outcome && typeof outcome.assistantText === 'string') {
         lastAssistantText = outcome.assistantText;
       }
@@ -1746,15 +1802,34 @@ export class TaskLoop {
     const tool = this.toolRegistry.get(call.name);
     // Mode 白名单二次校验
     if (this.toolFilter && tool && !this.toolFilter(tool)) {
-      const blockedMsg = `Error: 工具 "${call.name}" 在当前 Mode 下不可用，已阻止执行。请切换到合适的 Mode 或改用允许的工具。`;
       return {
         call,
         args,
         phase: 'filtered',
         ok: false,
-        content: blockedMsg,
+        content: `Error: 工具 "${call.name}" 在当前 Mode 下不可用，已阻止执行。请切换到合适的 Mode 或改用允许的工具。`,
         errorCode: ErrorCodes.TOOL_EXEC_UNSAFE_BLOCKED,
       };
+    }
+    // v1.6 · 参数级守卫（成员受限写）：越界写在这里被拒，不进审批门、不落 diff
+    if (this.toolGuard) {
+      let guardReason: string | null = null;
+      try {
+        guardReason = this.toolGuard({ name: call.name, args });
+      } catch (e) {
+        // 写权限边界必须 fail-closed：守卫自身出错时拒绝，而不是静默放行
+        guardReason = `写作用域校验失败，已拒绝执行（${e instanceof Error ? e.message : String(e)}）`;
+      }
+      if (guardReason) {
+        return {
+          call,
+          args,
+          phase: 'filtered',
+          ok: false,
+          content: `Error: ${guardReason}`,
+          errorCode: ErrorCodes.TOOL_EXEC_UNSAFE_BLOCKED,
+        };
+      }
     }
     // 工具侧自愈场景 1：arguments JSON 解析失败
     if (!parsed.ok) {
@@ -2035,6 +2110,14 @@ export class TaskLoop {
       ...(o.errorCode ? { errorCode: o.errorCode } : {}),
       endTime: Date.now(),
     });
+    // v2.6 · 工具落定（含被过滤/解析失败）：成员写锁在这里释放
+    if (this.onToolSettled) {
+      try {
+        this.onToolSettled({ name: o.call.name, args: o.args, ok: o.ok });
+      } catch (e) {
+        log.warn({ err: String(e), tool: o.call.name }, 'TaskLoop: onToolSettled listener threw');
+      }
+    }
     // W15.8 · 工具正常执行完毕，通知 StreamingFileWriter 清理临时文件
     // （工具本身的 writeFile 已写入真实文件，临时文件不再需要）
     void this.streamingWriter?.onToolExecComplete(o.call.id).catch((e) => {

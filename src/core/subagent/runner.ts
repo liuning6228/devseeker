@@ -55,6 +55,15 @@ import { applyNicknameToSubagentPrompt } from '../../infra/nickname.js';
 import { FORK_BOILERPLATE_TAG, buildForkSystemPrompt, isInsideFork } from './fork-agent.js';
 import { canSpawn, normalizeIsolation, type IsolationConfig } from './delegation-config.js';
 import { resolveToolsets, applyBlockedTools, isDelegateBlockedFor, type DelegateContext } from './toolset-resolver.js';
+// v1.6 · 成员受限写：每次编辑类调用都校验作用域
+import {
+  checkReadDeny,
+  checkWriteScope,
+  extractWriteTargets,
+  isWriteTool,
+  toWorkspaceRelPath,
+  WriteLockTable,
+} from '../collab/scope-guard.js';
 import { isWriterSubagentType } from './types.js';
 import { parseBrowserVerifyFor } from '../browser/verify-parse.js';
 import type { Message } from '../../providers/types.js';
@@ -137,6 +146,13 @@ export interface SubagentRunnerDeps {
    * 子代理 → `role:'worker'`，`depth` 为实际层级。
    */
   delegateContext?: DelegateContext;
+  /**
+   * v2.6 · 同文件写锁表（团队成员共享）。
+   *
+   * Q-8=A 是串行调度，锁目前只在「同一轮多个成员写同一文件」时真正起作用；
+   * 接入后由 `toolGuard` 加锁、`onToolSettled` 释放，避免锁表残留。
+   */
+  writeLocks?: WriteLockTable;
 }
 
 export interface RunSubagentOptions {
@@ -163,6 +179,21 @@ export interface RunSubagentOptions {
    * 未传时不注入（行为与旧版一致）。
    */
   agentId?: string;
+
+  /**
+   * v1.6 · 本次允许写入的作用域（文件/目录/glob）。
+   *
+   * 由团队成员的 `scope` 派生；非空时子代理可取回编辑工具，
+   * 但每次写调用都要过 `checkWriteScope`。空/缺省 → 只读。
+   */
+  writeScope?: readonly string[];
+
+  /**
+   * v2.6 · 本次子代理是否为团队成员（启用读面 deny-list 与同文件写锁）。
+   *
+   * 与 `writeScope` 正交：只读成员（scope 为空）同样不该读 `.env` / `.git`。
+   */
+  teamMember?: boolean;
 
   /**
    * Phase 5 Phase D · Fork 上下文快照。
@@ -243,11 +274,18 @@ export async function runSubagent(
   // 白名单含 `'*'` 时表示“除 blocked 外的全量工具”（toolsets:['all'] / preset:'general'）。
   //
   // M3-H：可写能力 = 类型在 WRITER_SUBAGENT_TYPES 且 `subagent.writeEnabled !== false`。
-  // 两个条件任一不满足 → 写工具仍被拦（自定义 agent / toolsets:['writer'] 误用也不会生效）。
-  const writeCapable = isWriterSubagentType(def.type) && deps.writeEnabled !== false;
+  // v1.6：团队成员（自定义 agent）带 `writeScope` 时也可写，但只限作用域内。
+  // 两个条件任一不满足 → 写工具仍被拦（自定义 agent / toolsets:['writer'] 误用 也不会生效）。
+  const scopeWrite = (opts.writeScope?.length ?? 0) > 0;
+  const writeCapable = (isWriterSubagentType(def.type) || scopeWrite) && deps.writeEnabled !== false;
+  // v1.6 · 把本次作用域并进 ctx：否则 `isDelegateBlockedFor` 会在工具层
+  // 把编辑类当“非 Writer 类型”拦掉，toolGuard 永远执行不到。
+  const delegateCtx = scopeWrite && deps.delegateContext
+    ? { ...deps.delegateContext, writeScope: opts.writeScope }
+    : deps.delegateContext;
   const allowsWildcard = def.allowedTools.has('*');
   const toolFilter: TaskLoopToolFilter = (tool) => {
-    if (isDelegateBlockedFor(def.type, tool.name, deps.delegateContext)) return false;
+    if (isDelegateBlockedFor(def.type, tool.name, delegateCtx)) return false;
     if (!writeCapable && isEditTool(tool.name)) return false;
     return allowsWildcard || def.allowedTools.has(tool.name);
   };
@@ -410,6 +448,55 @@ export async function runSubagent(
       // 只读子代理不注入：它们保持自动执行，行为与旧版完全一致。
       ...(writeCapable && deps.approvalGate ? { approvalGate: deps.approvalGate } : {}),
       ...(writeCapable && deps.auditSink ? { auditSink: deps.auditSink } : {}),
+      // v1.6 · 成员受限写：参数级作用域校验（越界直接拒绝，不进审批门）
+      // v2.6 · 团队成员额外挂两件事：读面 deny-list（读 .env/.git 等直接拒）
+      //        与同文件写锁（`onToolSettled` 成对释放，避免锁表残留）。
+      ...(scopeWrite || opts.teamMember
+        ? {
+          toolGuard: ({ name, args }: { name: string; args: Record<string, unknown> }) => {
+            if (opts.teamMember) {
+              const readDenied = checkReadDeny({
+                name,
+                args,
+                ...(deps.workspaceRoot ? { workspaceRoot: deps.workspaceRoot } : {}),
+              });
+              if (readDenied) return readDenied;
+            }
+            const scopeDenied = checkWriteScope({
+              name,
+              args,
+              scope: opts.writeScope,
+              ...(deps.workspaceRoot ? { workspaceRoot: deps.workspaceRoot } : {}),
+            });
+            if (scopeDenied) return scopeDenied;
+            // 锁只在真正要写时申请；同 owner 可重入（同一成员连续写同一文件不互斥）
+            if (opts.teamMember && deps.writeLocks && isWriteTool(name)) {
+              const owner = opts.agentId ?? 'member';
+              for (const target of extractWriteTargets(name, args)) {
+                const rel = toWorkspaceRelPath(target, deps.workspaceRoot);
+                const got = deps.writeLocks.acquire(rel, owner);
+                if (!got.ok) {
+                  return `文件正被 ${got.owner ?? '其他成员'} 写入（同一文件同一时刻只允许一个成员写），请稍后重试或改让主智能体处理`;
+                }
+              }
+            }
+            return null;
+          },
+          ...(opts.teamMember && deps.writeLocks
+            ? {
+              onToolSettled: ({ name, args }: { name: string; args: Record<string, unknown>; ok: boolean }) => {
+                if (!isWriteTool(name)) return;
+                // 只释放**本次调用实际加过的**路径：并行组里同一成员可能同时在写两个文件，
+                // 用 releaseOwner 会把另一个仍在执行中的写锁一起放掉。
+                const owner = opts.agentId ?? 'member';
+                for (const target of extractWriteTargets(name, args)) {
+                  deps.writeLocks!.release(toWorkspaceRelPath(target, deps.workspaceRoot), owner);
+                }
+              },
+            }
+            : {}),
+        }
+        : {}),
       // 子代理能力策略：工具层硬约束"不越出角色范围"。只读类型的写动作在 toolFilter 与
       // 工具层被拦掉（自动执行、不弹审批）；Implement 的编辑工具已放行，落地前必经 approvalGate，
       // bash 仍保持只读（allowBashWrite=false），写代码只能走编辑工具。
@@ -589,11 +676,14 @@ async function runSubagentBackground(
   prompt: string,
 ): Promise<SubagentResult> {
   const { agentId } = runBackgroundAgent(
-    async (): Promise<{ summary: string; toolCalls: number; partial?: boolean }> => {
+    async (bgAgentId): Promise<{ summary: string; toolCalls: number; partial?: boolean }> => {
       // 去掉 background 标记，递归调用自身（同步执行）
       const syncOpts: RunSubagentOptions = {
         ...opts,
         background: false,
+        // v1.6 · 后台子代理也要有身份：否则 send_message 的 from 会回落成 leader，
+        // 成员→Leader 的消息会变成 dm--leader--leader 自聊。
+        agentId: bgAgentId,
       };
       const result = await runSubagent(deps, syncOpts);
       return {

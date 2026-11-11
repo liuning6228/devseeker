@@ -72,10 +72,20 @@ export function isDelegateBlocked(name: string): boolean {
 /**
  * 对白名单应用 DELEGATE_BLOCKED_TOOLS 过滤。
  * 移除永远不可用的工具（大小写不敏感）。
+ *
+ * v1.6 · `allowEdit=true` 时保留编辑类（团队成员带 writeScope），
+ * 具体路径由 `TaskLoopConfig.toolGuard` 校验。
  */
-export function applyBlockedTools(allowed: Set<string>): Set<string> {
+export function applyBlockedTools(
+  allowed: Set<string>,
+  opts: { readonly allowEdit?: boolean } = {},
+): Set<string> {
   const result = new Set<string>();
   for (const t of allowed) {
+    if (opts.allowEdit && isEditTool(t)) {
+      result.add(t);
+      continue;
+    }
     if (!isDelegateBlocked(t)) result.add(t);
   }
   return result;
@@ -100,6 +110,13 @@ export interface DelegateContext {
   /** 派生深度（Leader = 0） */
   readonly depth: number;
   readonly maxDepth: number;
+  /**
+   * v1.6 · 本次允许写入的作用域（团队成员）。
+   *
+   * 非空时编辑类工具在**工具层**放行，具体路径由 `TaskLoopConfig.toolGuard`
+   * 调 `checkWriteScope` 逐个校验（越界拒绝、不进审批门）。
+   */
+  readonly writeScope?: readonly string[];
 }
 
 /**
@@ -139,6 +156,9 @@ export function isDelegateBlockedFor(
   // ③ 原有逻辑（不传 ctx 时完全走这里）
   if (!isDelegateBlocked(name)) return false;
   if (isWriterSubagentType(subagentType) && isEditTool(name)) return false;
+  // v1.6 · 团队成员带 writeScope：编辑类在工具层放行，路径由 toolGuard 校验。
+  // 没有这一条，写工具会在 toolFilter 阶段就被剔掉，toolGuard 永远执行不到。
+  if (ctx?.writeScope && ctx.writeScope.length > 0 && isEditTool(name)) return false;
   return true;
 }
 

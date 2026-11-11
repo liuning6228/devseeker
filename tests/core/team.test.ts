@@ -13,8 +13,11 @@ import {
   canTransition,
   guardCreateSubAgent,
   isExecutablePlan,
+  isMemberPaused,
   isSamePlan,
   markClarified,
+  pauseTeamMembers,
+  resumeTeamMembers,
   MAX_DELEGATION_DEPTH,
   pickPendingMemberIndex,
   planSignature,
@@ -284,5 +287,68 @@ describe('planSignature · v2.3.5 扩充（duty / parallelism 必须进指纹）
     const a = { parallelism: 3, members: [m('A', 'x', 'd1'), m('B', 'y', 'd2')] };
     const b = { parallelism: 3, members: [m('A', 'x', 'd1'), m('B', 'y', 'd2')] };
     expect(isSamePlan(a, b)).toBe(true);
+  });
+});
+
+
+describe('v1.6 · planSignature 纳入写作用域', () => {
+  const m = (scope?: string[]) => ({
+    name: 'A', role: '后端', duty: 'd', reason: 'x',
+    ...(scope ? { scope } : {}),
+  });
+
+  it('scope 变化 → 视为新方案（权限变了）', () => {
+    expect(isSamePlan(
+      { parallelism: 1, members: [m(['src'])] },
+      { parallelism: 1, members: [m(['docs'])] },
+    )).toBe(false);
+  });
+
+  it('scope 相同 → 同一方案', () => {
+    expect(isSamePlan(
+      { parallelism: 1, members: [m(['src'])] },
+      { parallelism: 1, members: [m(['src'])] },
+    )).toBe(true);
+  });
+});
+
+describe('v2.6 · FR-1.4 R2 成员暂停/恢复', () => {
+  const team = (states: Array<'pending' | 'active' | 'paused'>) => ({
+    teamId: 't1',
+    name: 'T',
+    phase: 'executing' as const,
+    leaderId: 'leader-t1',
+    sessionId: 's1',
+    memberIds: states.map((_, i) => `m${i}`),
+    clarifiedOnce: false,
+    members: states.map((state, i) => ({ id: `m${i}`, name: `M${i}`, role: 'r', state })),
+  });
+
+  it('团队→专家：active 转 paused，pending 不动', () => {
+    const r = pauseTeamMembers(team(['active', 'pending', 'active']));
+    expect(r.changed).toBe(2);
+    expect(r.team.members?.map((m) => m.state)).toEqual(['paused', 'pending', 'paused']);
+    // 原快照不被改写（纯函数）
+    expect(team(['active']).members?.[0]?.state).toBe('active');
+  });
+
+  it('已是 paused 的不重复计数', () => {
+    const r = pauseTeamMembers(team(['paused']));
+    expect(r.changed).toBe(0);
+    expect(r.team.members?.[0]?.state).toBe('paused');
+  });
+
+  it('专家→团队：paused 恢复 active，pending 保持', () => {
+    const r = resumeTeamMembers(team(['paused', 'pending', 'active']));
+    expect(r.changed).toBe(1);
+    expect(r.team.members?.map((m) => m.state)).toEqual(['active', 'pending', 'active']);
+  });
+
+  it('isMemberPaused 只对 paused 成员为真', () => {
+    const t = team(['paused', 'active']);
+    expect(isMemberPaused(t, 'm0')).toBe(true);
+    expect(isMemberPaused(t, 'm1')).toBe(false);
+    expect(isMemberPaused(t, 'nope')).toBe(false);
+    expect(isMemberPaused(undefined, 'm0')).toBe(false);
   });
 });

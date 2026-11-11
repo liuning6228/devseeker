@@ -24,6 +24,7 @@
 
 import type { OrgPlan, TeamPhase } from './team.js';
 import type { CollabMode } from '../../shared/protocol.js';
+import { normalizeScopeEntry } from './scope-guard.js';
 
 /** 需求沟通阶段的 system prompt */
 export const REQUIREMENT_SYSTEM = `你是团队的主智能体，当前处于「需求沟通」阶段。
@@ -81,7 +82,9 @@ export function renderTeamPhaseSection(input: {
       return `你是团队的主智能体，当前处于「执行中」阶段。
 
 - 按已批准的组织架构方案分工推进，**不要重复创建已在方案中的角色**；
-- 子智能体只做调研/验证，**写操作由你独占**（子代理拿不到编辑工具）；
+- 成员都是专家：他们可在**方案里分配的写作用域（scope）内**自己改文件，
+  越界写会被运行时拒绝；scope 外的改动（或成员只读时）由你执行；
+- 成员没有终端：需要跑测试/构建时由你统一执行，并把结果回给相关成员；
 - 子代理的请示进你的邮箱，由你裁决（FR-2.5），不要让用户拍板实现细节；
 - 在关键节点（子任务完成 / 阶段切换 / 阻塞已裁决 / 开始与结束）
   调用 report_progress 向用户汇报整体进度。`;
@@ -128,10 +131,21 @@ ${constraints}
       "name": "Agent-1",
       "role": "后端实现",
       "duty": "具体负责什么（一句话）",
-      "reason": "为什么需要这个角色（而不是由你兼任）"
+      "reason": "为什么需要这个角色（而不是由你兼任）",
+      "capabilities": ["agent", "planner", "debugger"],
+      "goal": "本轮目标（一句话）",
+      "initialTask": "获批后的首批任务",
+      "scope": ["src/module-a", "src/module-b/*.ts"]
     }
   ]
 }
+
+## scope（受限写作用域）
+
+\`scope\` 是该成员**允许写入**的路径（相对工作区根的目录或 glob），不写/空数组 = 只读：
+- 只把该成员真正需要改的路径放进去，不要写 \`"**"\` 或 \`"/"\`（等于全工作区写权限）；
+- 越界的写会被运行时拒绝，并由你（主智能体）承担该部分落地；
+- 成员没有终端，需要跑测试时由你执行。
 
 ## 硬约束
 
@@ -146,6 +160,47 @@ ${constraints}
 - 把「调研」和「实现」拆成两个角色 —— 调研是实现的子步骤，串行即可
 - 为每个文件建一个角色 —— 那是分文件，不是分工
 - 设置「协调员」角色 —— 你就是协调者`;
+}
+
+const MEMBER_CAPS = ['agent', 'planner', 'debugger'] as const;
+/**
+ * v1.6 · 解析成员的三角色侧重。
+ *
+ * 非法值一律丢弃（不报错）：方案是模型生成的，宁可退化为“无侧重”，
+ * 也不能因为一个拼写错误让整个方案不可用。
+ */
+export function parseMemberCapabilities(
+  raw: unknown,
+): readonly ('agent' | 'planner' | 'debugger')[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out = new Set<'agent' | 'planner' | 'debugger'>();
+  for (const x of raw) {
+    if (typeof x !== 'string') continue;
+    const v = x.trim().toLowerCase();
+    if ((MEMBER_CAPS as readonly string[]).includes(v)) {
+      out.add(v as 'agent' | 'planner' | 'debugger');
+    }
+  }
+  return out.size > 0 ? [...out] : undefined;
+}
+
+/**
+ * v1.6 · 解析成员的写作用域（文件/目录/glob）。
+ *
+ * 返回去空白去重后的数组；空数组 = 只读。
+ * 不做路径合法性校验：是否越界由运行时 `scope-guard` 按工作区根判定。
+ */
+export function parseMemberScope(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const x of raw) {
+    if (typeof x !== 'string') continue;
+    // v1.6 · 归一（`./src` → `src`）并排序：scope 是集合，顺序不应影响
+    // `planSignature`（否则模型换个顺序就会被当成新方案、版本无限升）
+    const v = normalizeScopeEntry(x);
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out.sort();
 }
 
 /**
@@ -184,14 +239,25 @@ export function parseOrgPlan(
   const members = obj.members
     .filter((m): m is NonNullable<typeof m> => !!m && typeof m.role === 'string')
     .slice(0, ctx.maxSubAgents)
-    .map((m, i) => ({
-      // v2.3.5 · 缺失 name 时按**位置**命名，不能用随机串：
-      // 随机名会让 planSignature 每次都变，导致同一段文本每轮都被当成新方案（版本无限膨胀）。
-      name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : `Agent-${i + 1}`,
-      role: m.role,
-      duty: typeof m.duty === 'string' ? m.duty : '',
-      reason: typeof m.reason === 'string' ? m.reason : '',
-    }));
+    .map((m, i) => {
+      const capabilities = parseMemberCapabilities(m.capabilities);
+      const scope = parseMemberScope(m.scope);
+      return {
+        // v2.3.5 · 缺失 name 时按**位置**命名，不能用随机串：
+        // 随机名会让 planSignature 每次都变，导致同一段文本每轮都被当成新方案（版本无限膨胀）。
+        name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : `Agent-${i + 1}`,
+        role: m.role,
+        duty: typeof m.duty === 'string' ? m.duty : '',
+        reason: typeof m.reason === 'string' ? m.reason : '',
+        // v1.6 · 三角色侧重 / 目标 / 首批任务 / 写作用域
+        ...(capabilities ? { capabilities } : {}),
+        ...(typeof m.goal === 'string' && m.goal.trim() ? { goal: m.goal.trim() } : {}),
+        ...(typeof m.initialTask === 'string' && m.initialTask.trim()
+          ? { initialTask: m.initialTask.trim() }
+          : {}),
+        ...(scope.length > 0 ? { scope } : {}),
+      };
+    });
 
   if (members.length === 0) return null;
 
@@ -228,6 +294,15 @@ export function renderPlanMessage(plan: OrgPlan): string {
     lines.push(`· ${m.name} — ${m.role}`);
     if (m.duty) lines.push(`  职责：${m.duty}`);
     if (m.reason) lines.push(`  需要它的原因：${m.reason}`);
+    // v1.6 · 用户批准的是“含写权限的分工”，必须让 scope 可见
+    if (m.capabilities && m.capabilities.length > 0) {
+      lines.push(`  侧重：${m.capabilities.join(' / ')}（三能力均具备）`);
+    }
+    if (m.scope && m.scope.length > 0) {
+      lines.push(`  可写：${m.scope.join('、')}`);
+    } else {
+      lines.push('  可写：（只读，写操作由主智能体执行）');
+    }
   }
   lines.push('', '回复「可以」我就创建；要调整直接说（例如「不要前端」）。');
   return lines.join('\n');

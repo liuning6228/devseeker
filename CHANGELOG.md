@@ -5,6 +5,438 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-11-10
+
+修复「任务被中断（宿主崩溃 / 断电 / VS Code 被 kill）后无法回到中断前状态继续」：
+根因有三层——消息只在任务收尾落库（整轮丢光）、标记里只有一句输入摘录（不知道做到哪）、
+恢复后的半成品历史会让 Provider 报 400。三层一起修，并给出「从中断点继续」入口。
+
+### 1 · 轮级落库（loop.ts + panel.ts）
+
+- `TaskLoopConfig` 新增 `onTurnEnd(turn)`：在一轮的 assistant 文本与 tool 结果都进 history 之后回调；
+  异常一律吞掉，不影响主循环。
+- panel 侧 `scheduleTurnPersist` 用“dirty + 单飞行”队列写快照：同一时刻最多一个写者，
+  写期间结束的轮次合并成一次补写，保证最后落库的一定是最新快照（旧快照不会盖新快照）。
+- 写盘走 `persistCurrentSession(loop, { quiet: true })`：只 upsert 会话，不刷会话列表、
+  不重算总成本（收尾时仍做一次完整版）。SQLite 自身 200ms debounce 原子写盘，
+  崩溃最多丢当前这一轮。
+
+### 2 · 中断点进度（inflight.ts）
+
+- `InflightTask` 新增可选 `progress`：`lastTurn` / `lastAssistantHead` / `editedFiles` / `toolCalls`，
+  每轮覆盖写 meta 一行（有裁剪上限，不会把标记撑大）。
+- 向后兼容：无进度时不写 `progress` 键，旧标记解析结果与历史断言不变；
+  `parseInflightProgress` 宽松解析，字段坏了就整体丢弃。
+- 提示文案从“需要打开那个会话看看吗”改为带位置的“上次的任务被中断了（第 4 轮，12 次工具调用，
+  改了 3 个文件）：…”。
+
+### 3 · 从中断点继续（panel.ts）
+
+- 启动提示改为三按钮：**从中断点继续** / 只看会话 / 忽略。
+- 「继续」= 先真实加载会话（`currentSession.messages` 即续跑上下文）→ 再发一条
+  `buildResumePrompt()` 生成的 user 消息：原任务、中断轮次、中断前最后一句、已改文件，
+  并要求“先自查工作区状态再继续，不要从头重做”。
+- 团队仍在 `executing` 时追加注记：成员已随进程结束，需要重新派发，不要假设还在跑。
+- 防护：webview 重载（宿主仍在跑）不弹误报；已有任务在跑时不自动续跑；
+  提示框停留期间若已发新任务（标记被覆盖）则跳过，不抢走新任务的恢复点。
+
+### 4 · 恢复期历史修复（history.ts）
+
+- `MessageHistory.restore` 在既有的“未配对 tool_calls 剥离”之外，
+  **同时丢弃无声明者的孤儿 tool 消息**。轮级落库后更容易出现“并行两个调用只落库一条结果”
+  的中间态，此时残留的 tool 消息会让 Provider 返回 400（会话一继续就报错）。
+
+### 5 · 中断记忆补写（panel.ts）
+
+- 用户选择「只看会话 / 忽略」时补写一条任务连续性记忆（目标 / 改动文件 / 最后做到哪），
+  避免下次开新会话时彻底断片；续跑场景不写，避免与正常收尾的沉淀重复。
+
+### 6 · 评审修复（codeview 发现的四个缺陷）
+
+- **任务归属会话**：任务运行中切会话 / 新建 / 清历史都会 abort 当前 loop，而 `finally` 的落库
+  原先以 `currentSession` 为目标——那时它可能已是另一个会话，旧任务的消息会整份写进新会话，
+  两个会话互相污染。新增任务身份（`loopIdentities: WeakMap<loop, {sessionId, taskId}>`）：
+  落库写回任务自己的会话、不改写 `currentSession`、
+  不用当前 `costTracker` / `modeManager` 覆盖归属会话的成本与 planId；归属会话已删除则不复活。
+  同一归属守卫覆盖 `finally` 里的镜像回复、线程沉淀、义务扫描、方案采集与 checkpoint 落盘。
+- **在飞标记按任务归属**：`endInflightTask(loop)` 只在标记仍属于本任务时清除，否则
+  「中断 → 立刻发新任务」的场景会把新任务的中断提示一并删掉。
+- **还原任务头**：续跑那轮的 user 消息是系统指令，标记里的「原任务」改取会话首条 user，
+  避免连续中断后原目标被续跑指令递归覆盖；待写槽位由 `startTask` 覆盖，早期返回不残留。
+- **逻辑任务 id**：在飞标记改按「会话 + 逻辑任务 id」归属。Provider 降级会重建 loop，
+  若沿用 loop 自带 id，子 loop 既清不掉父 loop 留下的标记（正常完成也误报「上次被中断」），
+  又会把自己的轮次写进新任务的恢复点。id 与 loop 一起存在 `WeakMap` 里，fallback 递归透传。
+- **续跑不打掉恢复点**：选「从中断点继续」时不再预先清标记——续跑可能因「已有任务在跑 /
+  无可用 Provider」根本没发车，那标记是唯一入口；发车后由新标记自然覆盖。
+- **不做时间节流**：轮级落库改为每轮必写。节流窗口内完成的轮次既没进 DB、progress 却已跳到
+  后面，崩溃后两者对不上，会让「最多丢一轮」的承诺不成立；补写目标改为当次待写 loop，
+  避免旧 loop 的快照顶掉新任务的轮次。
+- **暂停后续跑也写标记**：`resumeTask()` 走的是 `runWithProvider`（不经 `startTask`），原先不复位
+  「在飞标记」的待写位——从暂停恢复的这次运行中途崩溃就没有恢复入口。现在同样置位，
+  并沿用暂停前的原始任务头（而不是占位文案「[用户暂停后继续]」）。
+
+### 7 · 遗留缺口收口（FR-10.1/10.2、FR-1.4 R2、成员通信与读写边界）
+
+- **暂停有了 UI 与真实积压队列**（FR-10.1 AC-10.1.3 / FR-10.2 R1~R3）：新增 `task_paused`
+  出站消息与 `resume_task` / `terminate_task` 入站消息，webview 顶部渲染暂停横幅
+  （「继续 / 终止」，显示积压条数）。暂停期间用户输入**只入队不发车**（之前会直接开新任务，
+  等于把暂停变成"换句话继续跑"）；「继续」按到达顺序把积压消息并进历史由下一轮消费；
+  「终止」把它们写入会话并标注 `[已降级｜任务已终止，该消息未被消费]`，不丢记录。
+  新增命令 `devSeeker.terminateTask`；切会话/新建/清历史时暂停态按「终止」语义落盘。
+- **成员在团队存续期内始终可达**（FR-2.4 R3/R5）：`continuableRegistry` 只有 5 分钟窗口，
+  长任务里「成员↔成员 / 用户↔成员」的消息稍晚就发不出去。panel 新增按会话归属的
+  `memberResumers`，`send_message` 与线程发言统一经 `findMemberResumer()` 解析；
+  同时修掉子代理 `resume()` 沿用**已 abort 的父任务 signal** 导致追问一开跑就被中止的问题。
+- **团队↔专家不再互相拒绝**（FR-1.4 R2 / AC-1.4.1 / AC-1.4.2）：`TeamMemberRecord.state`
+  扩为 `pending | active | paused`；切到专家/问答时把执行中团队的 active 成员置 `paused`
+  并落库（成员保留、界面显示「已暂停」），切回团队恢复 `active`。原来那条
+  "团队正在执行，切到其它模式前请先停止/结束团队" 的硬拒绝已删除；同时不再把
+  `collabModeOverride` 强行拉回 team（否则等于拒绝降级），暂停成员不接受新消息。
+- **成员读面 deny-list**（设计 §7.2）：写有 scope 兜底、读却完全开放。新增
+  `checkReadDeny()`：`read_file` / `list_dir` / `grep_code` 命中 `.env*`、`*.pem|key|p12|pfx`、
+  `id_rsa|id_ed25519`、`.npmrc` / `.netrc`、`.git/**`、`.devseeker/**` 一律拒绝并回原因给模型。
+- **同文件写锁接线**（设计 §7.2）：`WriteLockTable` 原先零调用点。`TaskLoopConfig` 新增
+  `onToolSettled`（成功/失败/被过滤都会触发），`runner.ts` 的 `toolGuard` 在成员写前
+  `acquire`、落定后 `releaseOwner`；`AgentTool` 新增 `isTeamMember` 让**只读成员**也走
+  读面守卫（此前只有带 scope 的成员才装 toolGuard）。锁表按会话重置，避免旧 owner 挡住新会话。
+- **跨会话共享状态收口**：`pendingLeaderDmMirror` 单槽改队列（多个 DM 窗口各自都能拿到镜像，
+  带会话归属）；`planningAwaitingPlan` 只在仍是当前任务时清除（旧任务收尾曾把它清掉，
+  让新任务那轮的解析失败静默无声）；checkpoint 的 `finalizeTurn` 只在仍是当前任务时执行
+  （旧任务会把新任务 `beginTurn` 后缓存的待回滚文件当自己的写进去）。
+
+### 8 · 第三轮评审修复（需求再梳理 + codeview）
+
+- **BLOCKER · 暂停期积压消息落库**：`pausedContext.queue` 原先是纯内存，宿主重启 = 用户说过的话
+  静默消失，且暂停收尾已清掉在飞标记、连「上次被中断」的入口都没有。现在入队即写会话
+  （前缀 `[暂停中｜未消费]`）；继续时按序并进历史并把队列渲染成真实 user 轮；终止时原地改标
+  `[已降级｜任务已终止，该消息未被消费]`；加载会话时把无人能消费的残留改标
+  `[已降级｜暂停已结束，该消息未被消费]`。`persistCurrentSession` 落库时补回队列条目，
+  避免暂停收尾那次 upsert 把它们抹掉。
+- **SHOULD · 系统提示不再冒充用户消息**：`startTask` 增加 `origin`（`user` / `system`），
+  暂停中只有用户输入入队；`wakeLeaderIfIdle` / 方案派发 / 邮箱兜底 / 中断续跑一律标 `system`，
+  暂停时只提示不排队（DM 消息本身已在邮箱里，恢复后由 SP-1 消费，不会双投递）。
+- **SHOULD · 恢复指令显式化**：继续时追加「按顺序逐条处理并逐条给出结果」的指令，
+  保证 AC-10.2.1「积压 N 条 → 下一轮消费这 N 条」不靠模型自觉。
+- **SHOULD · 图片不再静默丢弃**：带图消息入队时把「N 张图片不随队列重放、请重新发送」写进
+  落库文本（用户回看记录能看到），而不是只弹 5 秒 toast。
+- **SHOULD · 打断语义对齐需求**（FR-10.1 R1/R2/R3）：`pauseTask` 改为**本轮结束后**生效
+  （`onTurnEnd` 边界快照 + abort，正在写的文件会写完）；Composer 与主区域会话面板都提供
+  「⏸ 打断」+ 行内二次确认（「本轮结束后暂停？[确认][取消]」）与「暂停中…」态；
+  原有立即中止按钮改称「■ 停止 / 立即停止」，两种语义不再共用一个 ⏸。
+  暂停时把 loop 里待生效的 steering 一并转入积压队列（否则 abort 会当作用户主动停止而丢弃）。
+- **SHOULD · 派发闸真正拿到目标类型**：`guardSpawn: () => this.guardCollabSpawn()` 丢了
+  `subagentType` 参数，导致 v1.6 的「专家模式拒绝 Implement（可写类型）」与本次新增的
+  「暂停成员不得派发」两道闸都不生效——改为透传 info。
+- **SHOULD · 成员续跑表生命周期**：删除团队时按成员 id 清理 `memberResumers`（否则已删成员
+  仍能响应并消耗 token），并给表加上 128 条上限（每次派发都会产生新 agentId）。
+- **SHOULD · 数量上限口径**：`guardCollabSpawn` 的计数从「只数 active」改为「非 pending」，
+  避免「切专家 → 派满临时子代理 → 切回团队 → 再派满」把 maxSubAgents 抬高一倍。
+- **SHOULD · FR-6.1 R5**：团队降为专家/问答且正停在组织架构 Tab 时，自动切回历史会话并
+  `aria-live` 播报「已切回历史会话」。
+- **NIT**：删掉 `startTask` 里已不可达的「清除暂停上下文」分支、修正 `memberResumers`/`writeLocks`
+  注释错位、去掉 App 里重复的换会话注释、删掉 `pausedContext.images` 死字段。
+
+### 测试
+
+- 新增 `tests/core/loop-turn-end.test.ts`：逐轮回调、回调时 tool 结果已进 history、
+  回调抛错不打断、未提供回调行为不变。
+- 新增 `tests/core/history-restore.test.ts`：尾部未配对剥离、完整配对保留、
+  部分配对的孤儿 tool 消息丢弃、system 锚点。
+- 扩充 `tests/core/inflight-task.test.ts`：进度构造/裁剪、序列化向后兼容、
+  `buildResumePrompt`、提示文案含位置。
+- 扩充 `tests/core/team.test.ts`：成员暂停/恢复纯函数（active→paused、pending 不动、
+  重复暂停不计数、paused→active、`isMemberPaused` 边界）。
+- 扩充 `tests/core/scope-guard.test.ts`：读面 deny-list（密钥/`.git`/`.devseeker` 被拒、
+  普通源码放行、非读路径工具不受影响）。
+- 扩充 `tests/core/loop-turn-end.test.ts`：`onToolSettled` 在成功/失败/被过滤时都会回调、
+  回调抛错不打断主循环。全量 288 文件 / 4180 用例通过（2 skipped）。
+
+## [2.5.0] - 2026-11-10
+
+按需求 v1.6 落地「团队模式 = 多个专家」：成员与 Leader 能力同源（agent/planner/debugger）、
+成员可受限写、成员可与 Leader/同伴通信，同时把专家模式收窄为「单专家、无协作」。
+
+### 1 · 权限矩阵收窄（mode.ts）
+
+- `MODE_CAPABILITIES.expert`：`canDirectMessage` / `canGroup` 由 `true` 改为 **`false`**；
+  `canSpawn` 保持 `true`，依据从 FR-11.1 R4 改为 **FR-1.2 R7（临时只读子代理）**。
+- `DELEGATE_BLOCKED_TOOLS` 补 `group_create` / `group_send`：改为「默认拦、由模式放行」，
+  否则专家模式（无协作）也能建群。
+- panel 新增两道门：`guardCollabSend` 的 `canUseCommTool` 检查（运行时）与
+  主 loop `toolFilter` 的 `isCommToolAllowed`（执行前），关闭协作时直接放行（C8）。
+
+### 2 · 成员专家化（member-agent.ts）
+
+- `MEMBER_AGENT_TOOLS` 从只读 8 件套扩展为**三角色工具集**：
+  执行（读 + 编辑工具）、调试（`get_problems`）、通信（`send_message`）。
+  不提供 `bash` / `get_terminal_output`（图灵完备，无法按 scope 校验）与
+  `update_plan`（绕过 scope，且成员没有 `create_plan`）。
+- `memberAgentSystemPrompt` 改为「三角色能力 + 写作用域 + 沟通方式」，
+  不再写“你只有只读工具”。
+- `MemberAgentSpec` 带 `scope`，供物化与派发时使用。
+
+### 3 · 受限写（scope-guard.ts + runner/loop/agent 接线）
+
+- 新增 `src/core/collab/scope-guard.ts`：
+  `checkWriteScope` / `isPathInScope`（目录前缀 + `*` / `**`）/ `extractWriteTargets` /
+  `WriteLockTable`（同一文件只允许一个 owner，供后续并行使用）。
+- `TaskLoopConfig` 新增 **`toolGuard`**：参数级守卫，在 `toolFilter` 之后、审批门之前执行；
+  越界直接拒绝（不进审批、不落 diff）。
+- `RunSubagentOptions.writeScope`：非空时子代理可取回编辑工具；
+  `writeCapable` 从「仅 Implement」扩展为「Implement **或** 带 scope 的成员」。
+- `AgentTool` 新增 `resolveWriteScope`，panel 按 `subagentType` 的 `-expert<N>`
+  反解成员下标并精确匹配团队前缀，两条派发路径（legacy / new）与 `resume` 追问都注入 scope。
+
+### 4 · 方案字段（team.ts / prompts.ts / panel.ts）
+
+- `OrgPlanMember` 新增 `capabilities?` / `goal?` / `initialTask?` / `scope?`；
+  `TeamMemberRecord` 新增 `scope?` / `goal?`（随 members 序列化持久化）。
+- `parseOrgPlan` 解析四个新字段（非法值丢弃）；新增 `parseMemberCapabilities` / `parseMemberScope`。
+- `planSignature` 纳入 `scope`：改作用域等于改写权限，必须算新方案。
+- 批准方案时把 `scope` / `goal` 写进成员记录。
+
+### 5 · 成员 → Leader 消息通道（FR-2.4 R3/R5）
+
+- `send_message` 新增 **leader 分支**：Leader 没有可 resume 的 runner，
+  不再走 `findRunningAgent`，改走 `onMessageSent` → 线程 + 邮箱。
+- panel `onMessageSent` 对 leader 目标：`enqueueLeaderSteering`（SP-1 消费）+ 
+  `wakeLeaderIfIdle`（空闲时踢一轮，失败不造幽灵会话）；同时把窗口里的发送者显示为成员名。
+
+### Fixed · 评审（v2.5.0 收口）
+
+第一轮评审拓到 2 个 BLOCKER + 4 个应修项，已全部修掉：
+
+- **成员 scope 会绑错人（BLOCKER）**：`resolveMemberWriteScope` 原来用
+  `description.includes(role) || includes(name)`，空 role 时 `includes('')` 恒真、
+  role 互为子串时按数组顺序命中 → A 的作用域发给 B。
+  改为**按 `subagentType` 的 `-expert<N>` 反解成员下标**（与物化顺序一致）；
+  第三轮评审后**删除** description 兜底（它会让任意子代理凭描述命中成员），
+  非成员 agent 一律不授写权限；新增 `memberIndexFromAgentName` + 单测。
+- **bash 完全绕过 scope（BLOCKER）**：`sh -c "echo > f"` / `node -e` / `find -delete`
+  都能无审批写任意文件，`findWorkspaceMutationReason` 的引号剔除注定拦不全。
+  成员工具集**移除 `bash` / `get_terminal_output`**；需要跑测试时把命令写进汇报，
+  由 Leader 执行（Leader 有全量工具）。prompt 同步写明“你没有终端”。
+- **`group_add_member` / `group_rename` 不在能力表**：专家模式仍可改群。
+  补进 `COMM_TOOL_CAPABILITY`（`canGroup`）与 `DELEGATE_BLOCKED_TOOLS`。
+- **`toolGuard` 异常时 fail-open**：写权限边界改为 fail-closed（抛错即拒绝）。
+- **后台子代理没有身份**：`runBackgroundAgent` 把 `bg_*` 传给 `runFn`，
+  `runSubagentBackground` 透传到 `agentId`；`send_message` 新增自聊拒绝（`from === to`），
+  避免 `dm--leader--leader` 幽灵线程。
+- **签名/可见性收口**：`parseMemberScope` 复用 `normalizeScopeEntry` 并排序（`./src` ≡ `src`，
+  顺序不影响 `planSignature`）；`isWriteTool` 复用 `EDIT_TOOL_NAMES`（避免新增编辑工具时静默放行）；
+  协作启用时通信工具不再受 `tools.profile` 限制（默认 `core` 不含 `send_message`）。
+- **专家模式禁用 `create_agent`**：该工具会写 `.devseeker/agents/*/AGENT.md`，
+  不属于“临时只读子代理”，与 §7.2“expert 只保留 agent”对齐（`canUseCommTool` 特判）。
+
+### Fixed · 第三轮评审：需求落地的端到端缺口
+
+前两轮修的是“链路是否接对”，这一轮修的是“链路是否真的会被走到”——
+权限矩阵是真的，但数据源与触发条件没接上，等于受限写/团队协作整体没生效：
+
+- **出方案 schema 不含 `scope`（BLOCKER）**：`handleTeamStartPlanning` 的硬编码 JSON 只有
+  `name/role/duty/reason`，`buildPlanPrompt`（零调用）同样没有；模型永远不输出 scope
+  → `parseMemberScope` 恒空 → 全员只读，`scope-guard` / `toolGuard` / `writeCapable` 全是死代码。
+  两处 schema 补 `capabilities` / `goal` / `initialTask` / `scope`，并写明“不写 = 只读”；
+  方案卡片（`renderPlanMessage`）开始展示 `可写：…` / `（只读）`——用户批准的是含写权限的分工。
+- **执行阶段 prompt 自相矛盾**：`renderTeamPhaseSection('executing')` 仍写“子智能体拿不到编辑工具”，
+  与成员 prompt 的“可写范围”直接冲突 → 改成“成员在 scope 内可写，scope 外由 Leader 执行”，
+  并补充“成员没有终端，测试由 Leader 统一跑”。
+- **scope 反查 fail-open（BLOCKER）**：`teams[0]` 兑底 + `description` 模糊匹配会把别团队/别的成员
+  的 scope 发给任意子代理。改为**必须** `team<key>-expert<N>` 精确命中团队与下标，
+  非成员 agent 一律 `undefined`（删掉兑底）。
+- **团队只在第一轮成立（BLOCKER）**：`collabModeOverride='team'` 在 `startTask.finally` 清空，
+  而 UI 默认 expert → 第二轮起 Leader/成员的 `send_message` 被整体收窄，出现“能派活、能写、不能汇报”。
+  改为：存在 executing 团队时保留 override（`finally` 不清）；重载/切回会话时恢复；
+  团队执行中拒绝把模式降到其它值（FR-1.4 R2 的 paused 尚未实现）；`effectiveCollabMode`
+  在无 executing 团队时忽略残留 override。
+- **专家模式“临时只读”未强制**：`guardSpawn` 带上 `subagentType`，expert 拒绝 `Implement`（可写类型）。
+- **`update_plan` 绕过 scope**：它不在编辑工具名单、成员又没有 `create_plan` → 从成员工具集移除，
+  规划能力改为体现在汇报的任务拆解里。
+- **成员 prompt 过度承诺**：删“与主智能体同级别”“越界并上报主智能体”（实现只回给成员自己）。
+- **`goal` / `initialTask` 无人消费**：`goal` 进成员 systemPrompt，`initialTask` 进派发清单
+  （成员是 fresh 上下文，不写进 prompt 等于没分配）。
+
+### Added · 协作邮箱收尾兜底（与 M7-1 steering 兜底同构）
+
+- 成员发给 Leader 的消息只在轮边界（SP-1）被消费；若这批工具调用正好落在最后一轮，
+  消息会一直 `queued` 到下一次用户输入，用户只看到徽标 +N。
+- `startTask` 收尾新增 `maybeResumeForLeftoverMailbox`：有未读 **P0/P1** 时补一轮
+  “处理收件箱”任务（新一轮 turn 1 的安全点会把消息注入上下文），并提示用户可见的系统文案。
+- 纪律：每个用户轮次**只续一次**（`mailboxResumeUsed`，用户新输入/切会话时重置），
+  防止模型反复发消息拖成无限续跑；用户 Stop、Provider 降级（fallback 接管）、协作关闭都不续；
+  只看 P0/P1——P2/P3 本来就延迟消费。
+- `Mailbox.pendingCountByPriority()` 新增（只数 `queued`，`delivered` 不算）。
+
+### 测试
+
+- 新增 `tests/core/scope-guard.test.ts`（15 条）；
+- `mode-permissions` 新增模式能力门/群工具约束/受限写工具层放行用例；
+  `member-agent` / `prompts` / `team` / `send-message` 同步更新；
+- 本轮新增：`buildPlanPrompt` / `renderPlanMessage` 的 scope 可见性（防 schema 脱钩）、
+  Leader 别名自聊拒绝、成员工具集不含 `bash`/`update_plan`、`goal` 进 prompt、
+  `pendingCountByPriority` 按优先级计数（delivered 不计）；
+- 全量 **286 文件 / 4145 用例**通过（2 skipped）。
+
+## [2.4.2] - 2026-11-10
+
+把窗口缓存从「能用」推到「可长期运行」：补齐字节预算、文件压缩、块读与生命周期。
+同时修掉评审发现的 1 个用户可见 BLOCKER 与 3 个接线缺陷。
+
+### P1 · 字节预算（`ThreadBuffers`）
+
+- 每个窗口从「只限 200 条」改为 **条数 + 字节双约束**（默认 200 条 / 512KB），
+  另加全局 `totalBytes`（8MB）与 `maxThreads`（12）两道护栏；
+- `bytes` 增量维护（`estimateMessageBytes` + `WeakMap` 缓存），`TextEncoder` 按 UTF-8 计量；
+- 淘汰至少保留 1 条：单条消息本身超预算时宁可让窗口略超，也不清空（清空比多占几百 KB 更糟）。
+
+### P2 · 块读 + 阈值压缩（`thread-spill`）
+
+- `readTail()` 改为**从文件尾按 64KB 倒着读**，内存峰值 = 一页 + 一个块，与文件总大小无关；
+  按 Buffer 字节找换行，多字节字符（中文/emoji）跨块不会被截成 U+FFFD。
+- `maybeCompact()`：`stat.size` 超过 `max(2MB, 3×一页)` 时把尾部一页重写到 `*.tmp` 再 `rename`
+  原子替换，文件回落到一页以内；多读几页再按 seq 取最新，避免乱序 append 把新消息压掉。
+- `readTail` 按 seq 去重（淘汰批次可能重复落盘）。
+
+### P3 · 异步写 + per-file 串行队列
+
+- `appendSpill` / `maybeCompact` / `purgeSpill` 全部异步且走同一文件的串行队列，
+  不再用 `*Sync` 阻塞扩展宿主；队列在空闲后自动清理。
+
+### P4 · 生命周期与会话归属
+
+- 删线程 / 删团队 / **删会话** / **清空历史** 都会带走对应缓存（之前只删团队）；
+- 启动时 `gcSpill()`：清崩溃残留的 `*.tmp`，并按 200MB 预算淘汰最久未用的文件（不注册定时器）；
+- `default/` 孤儿目录自动并入最近会话（早期 UI 无会话时的兜底写法）；
+- 缓存归属会话：前端传真实 `sessionId` 优先，只有 `'default'` 才回落到宿主当前会话。
+
+### Fixed · 评审发现的 BLOCKER
+
+- **「加载更早」是死按钮**：`perThreadCap` 原为 200，与每页条数相等，
+  `apply()` 从头部淘汰时正好把刚拉回的更早一页丢掉 → `firstSeq` 不变，再点还是同一页，
+  且每次点击白写 200 条落盘。现在向前翻页（本批最早 seq 小于当前 firstSeq）
+  会**粘性放宽条数上限**（每次 +一页，封顶 5 页），淘汰只发生在封顶之后。
+
+### Fixed · 其余评审项
+
+- **切会话竞态**：`save_thread_spill` 在途消息可能属于已切走的会话，改用前端真实 id；
+  `thread_spill` 回包带 `sessionId`，前端不匹配直接丢弃（否则旧缓存会灌进新会话缓冲）。
+- **purge 未入队**：删除也走 per-file 串行队列，避免在途 append 把刚删的文件重建出来。
+- **Composer 隐藏时高度塌陷**：`display:none` 下 `scrollHeight` 为 0，自适应高度加
+  `offsetParent` 守卫，否则切回主对话时输入框被压成一条线。
+- `pickVictim` 用 `=== undefined` 判断（空串 threadKey 不再误判为“无窗口”）。
+- `leaderIds` / `sidebarSessionId` 改走 ref：它们被 `useEffect(..., [])` 首渲染闭包捕获，
+  直接依赖会永远停在初始值。
+
+### Fixed · 第二轮评审（P1–P5 复审）
+
+第一轮修完后复审又拓到 4 个深层问题，已全部修掉：
+
+- **落盘缓存只写不读（最严重）**：`hydrate()` 用 `if (map.has) return` 短路，而
+  `load_thread_spill` 是异步文件读、`get_thread_messages` 同步先回 → 缓冲一定已存在
+  → **spill 永远不会被采用**（每个淘汰批次都白写盘）。改为按 `seq` 合并，
+  且**内存优先**（落盘只能补前段，不能把 DB 新内容盖回旧版）。
+- **「加载更早」封顶后仍会死**：prepend 触到条数/字节上限后依旧从头部淘汰。
+  现在 prepend 同时放宽字节上限（×5）；若本批完全装不下（firstSeq 没前移）则
+  **放弃本批**并置 `hasMoreBefore=false`，不再重复请求、不再白写落盘。
+- **可见窗口被 LRU 挤掉**：`apply/hydrate` 新增 `protectKey`（当前主区域窗口），
+  后台线程的迟到回包不能再把用户正在看的窗口淘汰掉。
+- **大消息线程反复压缩**：压缩保留集改为同时受条数与字节约束（之前只按 200 条，
+  平均 >10KB/条 时压缩后仍超阈值，每次 append 都重写 2MB+）。
+
+### Fixed · 其余两项
+
+- `thread_messages` 也带 `sessionId`：切会话后迟到的主数据回包同样丢弃，
+  不再只堵 `thread_spill` 一半。
+- `purgeSpill` 加**墓碑**（path → 5min TTL）：删会话后 webview 在途的淘汰批次
+  不会把刚删的目录重建出来；另加运行期预算兜底（每 500 次写入触发一次 `gcSpill`，
+  依旧不注册定时器）。
+
+### Fixed · 第三轮评审（收口）
+
+复审第二轮时又拓到 1 个 BLOCKER 与 5 个收口项：
+
+- **`'default'` 被当成不匹配（BLOCKER）**：前端以 `sessionIdRef` 校验回包，而宿主启动时
+  **故意不恢复 currentSession**，UI 长期停在 `'default'`、宿主回的是“最近会话”
+  → `thread_messages` 与 `thread_spill` 双双被丢，重载后打开任何窗口都是空白，
+  秒开缓存也永不生效。新增纯函数 `acceptThreadPayload()`：`'default'` 作**通配符**放行。
+  这正是“修串台反而把主路径关掉”的典型，已加 3 条单测锁住。
+- **降级不粘（按钮闪烁）**：`hasMoreBefore=false` 只生效一次，线程来一条新消息就变回 true。
+  新增 `blockedBeforeSeq` 粘性标记，只有**一次成功的 prepend** 才解除；
+  被新消息挤出头部导致 firstSeq 前移不算。
+- **hydrate 预算不一致**：已翻过页的窗口（cap > perThreadCap）用 512KB 裁剪会把
+  刚翻出来的历史砍回去。改为与 `apply` 对齐的 5× 字节预算。
+- **压缩可能清空缓存**：尾部是 >4MB 单条时 `readTail` 返回空 → `keep=[]` 会把文件重写成空。
+  改为“读不到完整行就不动原文件”。
+- **GC 绕过队列与墓碑**：启动 GC/预算淘汰的删除也走 per-file 串行队列 + 墓碑，
+  不再与在途 append / rename 打架。
+- **`sessionId` 改为必填**（`ThreadMessagesPayload`）：可选会让新增 producer 忘带时
+  静默绕过校验，又回到“A 的缓存写进 B”。
+
+### Tests（累计）
+
+- `thread-buffers.test.ts` 20 条、`thread-spill.test.ts` 23 条、`thread-route.test.ts` 14 条，
+  全量 **285 文件 / 4107 用例**（2 skipped）。
+
+## [2.4.1] - 2026-11-10
+
+修「点主智能体后回不去主对话」：**Leader 的会话被当成普通窗口，把 Composer 整体顶掉了**。
+
+### 现象
+
+点组织架构里的主智能体（或侧栏的 `dm--user--<leaderId>` 窗口）后：
+
+- 主区域换成会话面板，全局 `Composer` 被条件渲染**卸载**；
+- 协作模式选择（智能问答/专家/团队）、模式选择器（智能体/规划师/调试）、草稿全部消失；
+- 再点回主对话时 `Composer` 是重新挂载的，草稿和展开状态都回不来——
+  用户看到的就是“发送窗口不会还原”。
+
+### 根因
+
+`v2.3.8` 起，`handleOpenAgentChat` 对所有 agent（含 Leader）一律 `ensureThread` 并回推
+`open_thread`；`v2.3.12` 又把“打开窗口”实现成“用 `ThreadPane` 替掉 `MessageList`”。
+两条叠在一起，Leader 这个本来只有一条输出流的角色，被硬造出一个镜像窗口。
+
+### Fixed
+
+- **主智能体 = 主对话**：`handleOpenAgentChat` 识别 Leader 后不再建 DM 线程，
+  只回推 `open_thread { threadKey: '' }`；前端空 key → `closeMainThread()`。
+- 新增纯函数 `isLeaderDmThread(threadKey, leaderIds)`（`thread-route.ts`）作为唯一判据：
+  侧栏点过期 Leader 镜像窗口、`open_thread` 回包、OrgTree 点击都走它。
+- `Composer` 改为 **`display:none` 隐藏而非卸载**：草稿、展开状态、
+  “@ 引用”等内部状态在窗口切换中不丢（这才是“还原”的关键）。
+- `closeMainThread()` 一并复位 `mainThreadView`，下次打开不会沿用上次的「合并」视图。
+- OrgTree 主智能体行：点击时**清空成员筛选**并回主对话，
+  避免筛选项残留让侧栏看起来“东西都不见了”。
+- 侧栏点到 Leader 镜像窗口时给一句提示（“主智能体就是当前主对话，已返回”），
+  否则侧栏高亮被清掉，看起来像点了没反应。
+
+### Fixed · 落盘串台（同时修）
+
+`ThreadBuffers.apply()` 之前把 LRU 淘汰的**整窗**消息和当前窗口的溢出消息混进同一个
+`evicted` 数组，调用方统一用本次 `payload.threadKey` 落盘 → A 窗口的消息被写进 B 的缓存文件，
+A 秒开失效、B 还可能加载出 A 的内容。现在分开返回：
+`evicted`（当前窗口溢出）+ `evictedThreads`（各自带 threadKey），分别落盘。
+
+## [2.4.0] - 2026-11-10
+
+每个窗口一份独立缓冲：**迟到回包不再丢弃，只丢弃渲染**。
+
+### Added
+
+- `webview-ui/src/state/thread-buffers.ts`：按 `threadKey` 分桶 + 按 `seq` 合并；
+  固定容量（200 条/窗口、12 个窗口），超出从头部淘汰，LRU 淘汰整窗但**绝不淘汰当前窗口**。
+- 可见性只影响“是否渲染”：迟到回包属于哪个 `threadKey` 就写进哪份缓冲，
+  切回时先 `paintFromBuffer` 秒开，再发一次请求与 SQLite 对齐。
+- `src/core/collab/thread-spill.ts`：淘汰部分 append 到
+  `.devseeker/cache/thread-buffers/<sessionId>/<safeKey>.jsonl`（JSONL，容忍坏行）；
+  协议新增 `save_thread_spill` / `load_thread_spill` / `thread_spill`。
+  落盘只是“重载后秒开”的缓存，**SQLite 仍是权威副本**。
+
+### 为什么不是“每条都落盘”
+
+webview 没有 fs 权限，落盘要走宿主 IPC；每条一写就是一次 IPC + 一份双写。
+批量淘汰落盘在性价比上更合理，且缓存失败不能影响主链路。
+
 ## [2.3.14] - 2026-11-10
 
 对「聊天窗口切换逻辑」连做两轮评审后的收口修复。第一轮发现 1 BLOCKER + 4 SHOULD FIX，

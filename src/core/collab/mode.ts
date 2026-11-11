@@ -55,9 +55,12 @@ export const MODE_CAPABILITIES: Readonly<Record<CollabMode, ModeCapability>> = {
     // FR-11.1 R4：专家模式允许 create_agent / Agent（受深度约束）。
     // 之前写 false，与设计 §7.2 的 MODE_ALLOW.expert 直接矛盾，
     // 导致专家模式下 Leader 无法派生任何子代理。
+    // v1.6：仅限**临时只读子代理**（FR-1.2 R7），不建群、不互发消息。
     canSpawn: true,
-    canDirectMessage: true,
-    canGroup: true,
+    // v1.6 · FR-11.1/FR-11.2 从专家模式迁移到团队模式：
+    // 专家模式是“单专家处理简单任务”，没有同伴可聊、也没有群可建。
+    canDirectMessage: false,
+    canGroup: false,
   },
   team: {
     runsWorkLoop: true,
@@ -124,6 +127,9 @@ export const COMM_TOOL_CAPABILITY: Readonly<Record<string, BooleanCapability>> =
   send_message: 'canDirectMessage',
   group_create: 'canGroup',
   group_send: 'canGroup',
+  // v1.6 · 群成员/改名也属于“组织结构”职责：专家模式无群，成员不得改群
+  group_add_member: 'canGroup',
+  group_rename: 'canGroup',
   agent: 'canSpawn',
   create_agent: 'canSpawn',
 };
@@ -139,7 +145,11 @@ export function canUseCommTool(
   mode: CollabMode,
   role: AgentRole,
 ): boolean {
-  const cap = COMM_TOOL_CAPABILITY[name.toLowerCase()];
+  const lower = name.toLowerCase();
+  const cap = COMM_TOOL_CAPABILITY[lower];
   if (!cap) return false;
+  // v1.6 · 专家模式只保留 `agent`（临时只读子代理）：
+  // `create_agent` 会写 `.devseeker/agents/*/AGENT.md`，不属于“临时调研”。
+  if (mode === 'expert' && lower === 'create_agent') return false;
   return can(mode, role, cap);
 }

@@ -251,6 +251,20 @@ export type WebviewInboundMessage =
   | { type: 'ready' }
   | { type: 'send_user_input'; text: string; images?: string[] }
   | { type: 'abort' }
+  /**
+   * FR-10.1 AC-10.1.3 / FR-10.2 · 暂停横幅上的两个按钮。
+   *
+   * - `resume_task`：恢复工作并消费积压消息（R1）；
+   * - `terminate_task`：结束任务，未消费消息标记为「已降级」且不丢失（R2）。
+   */
+  | { type: 'resume_task' }
+  | { type: 'terminate_task' }
+  /**
+   * FR-10.1 R1 / AC-10.1.2 · 打断：**本轮结束后**暂停，不硬杀正在执行的工具。
+   *
+   * 与 `abort`（立即停止）是两个动作：Stop 追求马上停手，打断追求"工作区无半成品"。
+   */
+  | { type: 'pause_task' }
   | { type: 'open_settings' }
   | { type: 'new_session' }
   | { type: 'load_session'; sessionId: string }
@@ -458,6 +472,19 @@ export type WebviewInboundMessage =
    * - `group--<gid>` → 写群线程 + 投给 Leader 邮箱（由 Leader 转达）。
    */
   | { type: 'send_thread_message'; threadKey: string; text: string }
+  /**
+   * v2.4.0 · 窗口缓冲落盘（webview 淘汰的内存条目交给宿主写文件）。
+   *
+   * 只用于「重载后秒开」的本地缓存；权威数据仍在 SQLite。
+   */
+  | {
+    type: 'save_thread_spill';
+    sessionId: string;
+    threadKey: string;
+    messages: readonly ThreadMessagePayload[];
+  }
+  /** v2.4.0 · 读回落盘缓存（打开窗口时内存无缓冲才用） */
+  | { type: 'load_thread_spill'; sessionId: string; threadKey: string }
   /** 导出协作记录为 JSONL（FR-9.3） */
   | { type: 'export_collab'; sessionId: string }
   /**
@@ -576,8 +603,11 @@ export interface TeamMemberPayload {
   readonly id: string;
   readonly name: string;
   readonly role: string;
-  /** pending = 方案已列入但尚未创建；active = 已创建 */
-  readonly state: 'pending' | 'active';
+  /**
+   * pending = 方案已列入但尚未创建；active = 已创建；
+   * paused = 因切到专家模式暂停（FR-1.4 R2，切回团队恢复）
+   */
+  readonly state: 'pending' | 'active' | 'paused';
 }
 
 /** 团队快照（宿主 → webview，组织架构视图渲染用） */
@@ -648,8 +678,16 @@ export interface ThreadMessagePayload {
 export interface ThreadMessagesPayload {
   readonly threadKey: string;
   /**
+   * v2.4.2 · 线程所属会话（必填）。
+   *
+   * 前端据此丢弃切会话后迟到的回包：否则旧会话的消息会被合并进
+   * 新会话的缓冲，并按新会话落盘（与 `thread_spill` 同一套校验）。
+   * 无法确定时显式传 `'default'`，由前端通配符规则接管。
+   */
+  readonly sessionId: string;
+  /**
    * `replace` = 首屏 / 重载（清空后渲染）；
-   * `append` = 增量（空洞补拉、加载更早），前端按 `seq` 去重合并。
+   * `append` = 增量（空洞补拉、载入更早），前端按 `seq` 去重合并。
    */
   readonly mode: 'replace' | 'append';
   readonly messages: readonly ThreadMessagePayload[];
@@ -965,6 +1003,13 @@ export interface ToolDiffPayload {
 
 export type WebviewOutboundMessage =
   | { type: 'task_event'; event: TaskEvent }
+  /**
+   * v2.6 · 任务暂停态（FR-10.1 AC-10.1.3 / FR-10.2）。
+   *
+   * 只用于驱动顶部暂停横幅：`paused=false` 表示恢复/终止，UI 收起横幅。
+   * `queued` 是暂停期间积压的用户消息条数（FR-10.2 R3）。
+   */
+  | { type: 'task_paused'; paused: boolean; queued: number }
   | { type: 'provider_status'; payload: ProviderStatusPayload }
   | { type: 'history'; messages: HistoryMessage[]; sessionId?: string }
   | { type: 'cost_summary'; payload: CostSummaryPayload }
@@ -1086,8 +1131,18 @@ export type WebviewOutboundMessage =
   | { type: 'threads_snapshot'; sessionId: string; threads: readonly ThreadSummaryPayload[] }
   /** 某窗口的消息列表（回推 get_thread_messages） */
   | { type: 'thread_messages'; payload: ThreadMessagesPayload }
-  /** v2.3.8 · 要求前端打开某个窗口（建好后主动跳转） */
+  /**
+   * v2.3.8 · 要求前端打开某个窗口（建好后主动跳转）。
+   * v2.4.1 · `threadKey` 为空串表示「主智能体 = 主对话」，前端应回到主对话
+   * （而不是打开一个 `dm--user--<leaderId>` 会话面板）。
+   */
   | { type: 'open_thread'; threadKey: string }
+  /**
+   * v2.4.0 · 落盘缓存回包（内存无缓冲时秒开用）。
+   * v2.4.2 · 带上 `sessionId`：前端据此丢弃切会话后迟到的回包，
+   * 否则旧会话的缓存会被灌进新会话的缓冲。
+   */
+  | { type: 'thread_spill'; threadKey: string; sessionId: string; messages: readonly ThreadMessagePayload[] }
   /** 方案出炉（Leader 输出后推送，前端渲染 org_plan 卡片） */
   /**
    * 方案卡片（v2.3.5 增 state）：

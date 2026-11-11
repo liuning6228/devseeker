@@ -6,9 +6,22 @@ import { getVsCodeApi } from '../vscode-api';
 export interface ComposerProps {
   disabled: boolean;
   isRunning: boolean;
+  /**
+   * v2.4.2 · 当前是否被主区域会话面板遮住（display:none 常驻）。
+   *
+   * 它不影响内容（草稿要保留），只用来在“重新可见”时重算输入框高度：
+   * 隐藏期间 scrollHeight 为 0，若此时来了 prefill，高度会停在旧值。
+   */
+  hidden?: boolean;
   /** W7c · 新签名：可附带 DataURL 图片数组（截图粘贴） */
   onSend: (text: string, images?: string[]) => void;
   onAbort: () => void;
+  /**
+   * FR-10.1 · 打断：**本轮结束后**暂停（不是立即停止）。
+   *
+   * 缺省时不渲染该按钮（会话内输入框等场景保持原样）。
+   */
+  onPause?: () => void;
   /** W12.1 · Inline Edit 草稿推送；nonce 变化时将 text 拼接到输入框末尾 */
   prefill?: { text: string; nonce: number; isInlineEdit?: boolean };
   // ---------- W-UI1 · 内嵌 Agent / 模型下拉 + 上方成本薄条 ----------
@@ -70,8 +83,10 @@ function readFileAsDataURL(file: File): Promise<string> {
 export function Composer({
   disabled,
   isRunning,
+  hidden,
   onSend,
   onAbort,
+  onPause,
   prefill,
   provider,
   onSelectProvider,
@@ -108,6 +123,21 @@ export function Composer({
   const [draftSaved, setDraftSaved] = useState('');
   // Step 6: 模式切换确认弹窗
   const [pendingModeSwitch, setPendingModeSwitch] = useState<{ from: string; to: string } | null>(null);
+  /**
+   * FR-10.1 / UI §7.15 · 打断按钮的两段状态：行内确认 → 「暂停中…」。
+   *
+   * 生效时机是**本轮结束**，所以确认后按钮不能立刻变回空闲；
+   * 由 `isRunning` 变 false（任务收尾/进入暂停）统一复位。
+   */
+  const [pauseConfirming, setPauseConfirming] = useState(false);
+  const [pausing, setPausing] = useState(false);
+  // FR-10.1 · 任务收尾/进入暂停后复位打断按钮（否则下次开跑仍显示「暂停中…」）
+  useEffect(() => {
+    if (!isRunning) {
+      setPauseConfirming(false);
+      setPausing(false);
+    }
+  }, [isRunning]);
   // Step 7: @ 上下文选择器
   const [showContextPicker, setShowContextPicker] = useState(false);
   const [contextQuery, setContextQuery] = useState('');
@@ -153,9 +183,12 @@ export function Composer({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    // v2.4.2 · 主区域打开会话时 Composer 以 display:none 常驻（保住草稿）。
+    // 隐藏状态 scrollHeight 恒为 0，此时写高度会把输入框压成一条线。
+    if (hidden || !el.offsetParent) return;
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 240) + 'px';
-  }, [text]);
+  }, [text, hidden]);
 
   const submit = useCallback(() => {
     const trimmed = text.trim();
@@ -617,18 +650,56 @@ export function Composer({
               /
             </button>
             {isRunning ? (
-              <button
-                type="button"
-                className="composer__stop-btn"
-                onClick={onAbort}
-                title="中断当前任务"
-                aria-label="中断"
-              >
+              <>
+                {onPause && (
+                  pauseConfirming ? (
+                    <span className="composer__pause-confirm" role="group" aria-label="打断确认">
+                      <span>本轮结束后暂停？</span>
+                      <button
+                        type="button"
+                        className="composer__icon-btn"
+                        onClick={() => {
+                          setPauseConfirming(false);
+                          setPausing(true);
+                          onPause();
+                        }}
+                      >
+                        确认
+                      </button>
+                      <button
+                        type="button"
+                        className="composer__icon-btn"
+                        onClick={() => setPauseConfirming(false)}
+                      >
+                        取消
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="composer__icon-btn"
+                      disabled={pausing}
+                      onClick={() => setPauseConfirming(true)}
+                      title={pausing ? '暂停中…（本轮结束后生效）' : '打断（本轮结束后暂停）'}
+                      aria-label="打断（本轮结束后暂停）"
+                    >
+                      ⏸
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  className="composer__stop-btn"
+                  onClick={onAbort}
+                  title="立即停止（不等本轮结束）"
+                  aria-label="立即停止"
+                >
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <rect x="2" y="2" width="20" height="20" rx="3" fill="none" />
                   <rect x="6" y="6" width="12" height="12" rx="1" fill="white" />
                 </svg>
-              </button>
+                </button>
+              </>
             ) : (
               <button
                 type="button"

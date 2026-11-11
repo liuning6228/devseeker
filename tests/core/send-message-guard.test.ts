@@ -30,9 +30,9 @@ function makeTool(overrides: {
   const resumeCalls = overrides.resumeCalls ?? { n: 0 };
   return new SendMessageTool({
     findRunningAgent: (agentId) =>
-      agentId === 'leader'
+      agentId
         ? {
-            description: '主智能体',
+            description: agentId,
             resume: async () => {
               resumeCalls.n += 1;
               return { summary: 'ok', toolCalls: 0 };
@@ -70,7 +70,8 @@ describe('SendMessageTool · guardSend（设计 §7.3）', () => {
       resumeCalls: calls,
     });
 
-    const res = await tool.execute({ to: 'leader', message: 'hi' }, ctx);
+    // v1.6：发给 leader 走邮箱通道（不再 resume），这里测的是“发给子代理”的路径
+    const res = await tool.execute({ to: 'agent-1', message: 'hi' }, ctx);
     expect(res.ok).toBe(true);
     expect(calls.n).toBe(1);
     expect(persisted).toBe(1);
@@ -79,7 +80,7 @@ describe('SendMessageTool · guardSend（设计 §7.3）', () => {
   it('未提供守卫 → 完全放行（关闭态零变化）', async () => {
     const calls = { n: 0 };
     const tool = makeTool({ resumeCalls: calls });
-    const res = await tool.execute({ to: 'leader', message: 'hi' }, ctx);
+    const res = await tool.execute({ to: 'agent-1', message: 'hi' }, ctx);
     expect(res.ok).toBe(true);
     expect(calls.n).toBe(1);
   });

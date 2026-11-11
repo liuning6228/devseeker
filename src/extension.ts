@@ -202,6 +202,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       log.info('command: resumeTask');
       DualMindChatPanel.current?.resumeTask();
     }),
+    // FR-10.2 R2 · 终止暂停中的任务（未消费消息标记为已降级，不丢失）
+    vscode.commands.registerCommand('devSeeker.terminateTask', () => {
+      log.info('command: terminateTask');
+      void DualMindChatPanel.current?.terminateTask();
+    }),
   );
 
   // 注册命令：重新激活已失效的 Tavily/Bocha API Key

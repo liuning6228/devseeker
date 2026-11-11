@@ -54,6 +54,20 @@ export interface OrgPlanMember {
   readonly duty: string;
   /** 为什么需要它（给用户看的理由，避免"凭空多一个人"） */
   readonly reason: string;
+  /**
+   * v1.6 · 三角色侧重（agent/planner/debugger）。
+   * 成员仍具备全部三角色能力，这里只表达方案里的侧重。
+   */
+  readonly capabilities?: readonly ('agent' | 'planner' | 'debugger')[];
+  /** v1.6 · 本轮目标（Leader 分配，写进派发 prompt） */
+  readonly goal?: string;
+  /** v1.6 · 首批任务（方案批准后第一轮派发用） */
+  readonly initialTask?: string;
+  /**
+   * v1.6 · 受限写作用域（文件 / 目录 / glob）。
+   * 空或缺省 = 只读（写操作仍由 Leader 执行）。
+   */
+  readonly scope?: readonly string[];
 }
 
 /** 组织架构方案 */
@@ -162,7 +176,17 @@ export interface TeamMemberRecord {
   readonly id: string;
   readonly name: string;
   readonly role: string;
-  readonly state: 'pending' | 'active';
+  /**
+   * v2.6 · FR-1.4 R2：团队→专家时成员转 `paused`（保留，不删除），切回团队恢复 `active`。
+   *
+   * `pending` 只出现在「方案已批准、子代理还没真正创建」这段；
+   * `paused` 必须能被持久化（member_ids 列序列化整个记录），否则重启后状态丢失。
+   */
+  readonly state: 'pending' | 'active' | 'paused';
+  /** v1.6 · 受限写作用域；缺省 = 只读 */
+  readonly scope?: readonly string[];
+  /** v1.6 · 成员当前目标（Leader 可在派发时更新） */
+  readonly goal?: string;
 }
 
 /** 团队快照（与 `threads` 的 team 维度对齐；持久化由调用方负责） */
@@ -221,7 +245,8 @@ export function revisePlan(team: TeamSnapshot, next: Omit<OrgPlan, 'version' | '
 export function planSignature(plan: Pick<OrgPlan, 'members' | 'parallelism'> | undefined): string {
   if (!plan) return '';
   const members = plan.members
-    .map((m) => `${m.name}\u0000${m.role}\u0000${m.duty}`)
+    // v1.6 · scope 也进签名：改作用域等于改写权限，必须算“新方案”
+    .map((m) => `${m.name}\u0000${m.role}\u0000${m.duty}\u0000${(m.scope ?? []).join(',')}`)
     .join('\u0001');
   return `${plan.parallelism ?? 0}\u0002${members}`;
 }
@@ -278,4 +303,42 @@ export function pickPendingMemberIndex(
   }
   if (idx < 0) idx = members.findIndex((m) => m.state === 'pending');
   return idx;
+}
+
+/**
+ * v2.6 · FR-1.4 R2：团队 → 专家时把成员置为 `paused`（保留而非删除）。
+ *
+ * 只动 `active`：`pending` 表示还没创建，没有可暂停的东西；已经是 `paused` 的不重复改。
+ * 返回新快照与是否有变化（调用方据此决定要不要落库 + 推 UI）。
+ */
+export function pauseTeamMembers(team: TeamSnapshot): { team: TeamSnapshot; changed: number } {
+  const members = team.members ?? [];
+  let changed = 0;
+  const next = members.map((m) => {
+    if (m.state !== 'active') return m;
+    changed += 1;
+    return { ...m, state: 'paused' as const };
+  });
+  return { team: changed > 0 ? { ...team, members: next } : team, changed };
+}
+
+/**
+ * v2.6 · FR-1.4 R2：专家 → 团队时把 `paused` 成员恢复为 `active`（AC-1.4.2）。
+ *
+ * `pending` 不动：那部分成员的创建动作还没发生过，恢复后仍应等 Leader 派发。
+ */
+export function resumeTeamMembers(team: TeamSnapshot): { team: TeamSnapshot; changed: number } {
+  const members = team.members ?? [];
+  let changed = 0;
+  const next = members.map((m) => {
+    if (m.state !== 'paused') return m;
+    changed += 1;
+    return { ...m, state: 'active' as const };
+  });
+  return { team: changed > 0 ? { ...team, members: next } : team, changed };
+}
+
+/** v2.6 · 成员是否因模式切换被暂停（派发 / 发消息入口据此拒绝并给出原因） */
+export function isMemberPaused(team: TeamSnapshot | undefined, agentId: string): boolean {
+  return (team?.members ?? []).some((m) => m.id === agentId && m.state === 'paused');
 }

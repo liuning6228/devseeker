@@ -235,10 +235,14 @@ export function OrgTree({
                 {/* 主智能体：名称 = 团队名（FR-2.8） */}
                 <div
                   onClick={() => {
-                    // v2.3.12 · 原型：点智能体 = 主区域切到它的会话（同时设筛选）
-                    // v2.3.14 · 与成员行一致用 toggle，否则筛选设上后没有取消路径
-                    onSelectAgent?.(selectedAgent === t.name ? null : t.name);
-                    if (onOpenAgentChat) onOpenAgentChat(t.leaderId, t.name);
+                    // v2.4.1 · 主智能体 = 主对话：点它回主对话，并清掉成员筛选，
+                    // 否则筛选残留会让侧栏看起来“东西都不见了”
+                    if (onOpenAgentChat) {
+                      onSelectAgent?.(null);
+                      onOpenAgentChat(t.leaderId, t.name);
+                    } else {
+                      onSelectAgent?.(selectedAgent === t.name ? null : t.name);
+                    }
                   }}
                   style={{
                     display: 'flex', alignItems: 'center', gap: 5,
@@ -249,7 +253,7 @@ export function OrgTree({
                       ? 'var(--vscode-list-activeSelectionBackground, rgba(128,128,128,.25))'
                       : 'transparent',
                   }}
-                  title={`${t.name}（主智能体）${onOpenAgentChat ? ' · 点击打开会话' : ''}`}
+                  title={`${t.name}（主智能体）${onOpenAgentChat ? ' · 点击回主对话' : ''}`}
                 >
                   <span style={{ width: 5, height: 5, borderRadius: 3, background: PHASE_COLOR[t.phase], flexShrink: 0 }} />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -280,7 +284,7 @@ export function OrgTree({
                         ? { border: '1px dashed var(--vscode-panel-border, rgba(128,128,128,.4))', borderRadius: 4, opacity: 0.65, margin: '1px 0 1px 30px', padding: '1px 5px' }
                         : { padding: '1px 0 1px 30px' }),
                     }}
-                    title={`${m.name} · ${m.role}${m.state === 'pending' ? ' · 待创建（不参与调度）' : (onOpenAgentChat ? ' · 点击打开会话' : '')}`}
+                    title={`${m.name} · ${m.role}${m.state === 'pending' ? ' ·  待创建（不参与调度）' : m.state === 'paused' ? ' · 已暂停（切回团队可继续）' : (onOpenAgentChat ? ' · 点击打开会话' : '')}`}
                   >
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {m.name}
@@ -288,6 +292,10 @@ export function OrgTree({
                     <span style={{ fontSize: 9, opacity: 0.55, flexShrink: 0 }}>{m.role}</span>
                     {m.state === 'pending' && (
                       <span style={{ fontSize: 9, opacity: 0.5, flexShrink: 0 }}>待创建</span>
+                    )}
+                    {/* v2.6 · FR-1.4 R2：切到专家模式后成员暂停，切回团队恢复 */}
+                    {m.state === 'paused' && (
+                      <span style={{ fontSize: 9, opacity: 0.6, flexShrink: 0 }}>已暂停</span>
                     )}
                     {/* v2.3.8 · 与人对话的入口（仅已激活的真实 agent） */}
                     {onOpenAgentChat && m.state !== 'pending' && (

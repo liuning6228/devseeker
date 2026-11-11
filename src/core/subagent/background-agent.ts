@@ -38,7 +38,7 @@ export type BackgroundAgentStatus = 'running' | 'paused' | 'completed' | 'failed
  * @param prompt - 任务描述用于 UI 展示
  */
 export function runBackgroundAgent(
-  runFn: () => Promise<{ summary: string; toolCalls: number; partial?: boolean }>,
+  runFn: (agentId: string) => Promise<{ summary: string; toolCalls: number; partial?: boolean }>,
   onEvent: (ev: TaskEvent) => void,
   agentType?: string,
   prompt?: string,
@@ -68,7 +68,7 @@ export function runBackgroundAgent(
   heartbeat.unref?.();
 
   // 异步执行，不 await
-  runFn()
+  runFn(agentId)
     .then((result) => {
       if (status === 'running' || status === 'paused') {
         status = 'completed';

@@ -14,6 +14,7 @@ import {
   type AgentRole,
 } from '../../src/core/collab/mode.js';
 import {
+  applyBlockedTools,
   isDelegateBlockedFor,
   type DelegateContext,
 } from '../../src/core/subagent/toolset-resolver.js';
@@ -43,18 +44,39 @@ describe('MODE_CAPABILITIES 矩阵（3 模式 × 2 角色 × 6 能力 = 36 断�
     }
   });
 
-  it('expert：全能力，Leader 可派生（FR-11.1 R4），worker 不可（防递归）', () => {
+  it('expert：可派临时只读子代理，但无协作（v1.6 / FR-1.2 R7、FR-11.1）', () => {
     expect(can('expert', 'main', 'runsWorkLoop')).toBe(true);
     expect(can('expert', 'main', 'talksToUser')).toBe(true);
-    // v2.1.2：设计 §7.2 的 MODE_ALLOW.expert 含 agent/create_agent
+    // v1.6：FR-11.1 R4 已迁移到团队模式；专家模式的派生依据改为 FR-1.2 R7（临时只读）
     expect(can('expert', 'main', 'canSpawn')).toBe(true);
-    expect(can('expert', 'main', 'canDirectMessage')).toBe(true);
-    expect(can('expert', 'main', 'canGroup')).toBe(true);
+    expect(can('expert', 'main', 'canDirectMessage')).toBe(false);
+    expect(can('expert', 'main', 'canGroup')).toBe(false);
 
     // worker 在任何模式下都不能派生（`can()` 里的第二道闸）
     expect(can('expert', 'worker', 'canSpawn')).toBe(false);
-    expect(can('expert', 'worker', 'canDirectMessage')).toBe(true);
-    expect(can('expert', 'worker', 'canGroup')).toBe(true);
+    expect(can('expert', 'worker', 'canDirectMessage')).toBe(false);
+    expect(can('expert', 'worker', 'canGroup')).toBe(false);
+  });
+
+  it('v1.6 · 模式能力门：专家模式无通信，团队模式成员可互通', () => {
+    // 专家模式：通信/建群全拒，派生仍放行（临时只读子代理）
+    for (const name of ['send_message', 'group_create', 'group_send']) {
+      expect(canUseCommTool(name, 'expert', 'main'), name).toBe(false);
+    }
+    expect(canUseCommTool('agent', 'expert', 'main')).toBe(true);
+    // v1.6：专家模式只保留 agent（临时只读子代理）；create_agent 会写 AGENT.md 模板
+    expect(canUseCommTool('create_agent', 'expert', 'main')).toBe(false);
+
+    // 团队模式：成员可点对点，但不能建群
+    expect(canUseCommTool('send_message', 'team', 'worker')).toBe(true);
+    expect(canUseCommTool('send_message', 'team', 'main')).toBe(true);
+    expect(canUseCommTool('group_create', 'team', 'main')).toBe(true);
+    expect(canUseCommTool('group_create', 'team', 'worker')).toBe(false);
+
+    // 问答模式：全部通信工具拒
+    for (const name of ['send_message', 'group_create', 'group_send', 'agent', 'create_agent']) {
+      expect(canUseCommTool(name, 'qa', 'main'), name).toBe(false);
+    }
   });
 
   it('team：主智能体可面向用户/派生/建群，子智能体不可（FR-2.4）', () => {
@@ -78,10 +100,11 @@ describe('MODE_CAPABILITIES 矩阵（3 模式 × 2 角色 × 6 能力 = 36 断�
     expect(MODE_CAPABILITIES.team.toolProfile).toBe('team');
   });
 
-  it('allowsCommunicationTools：qa 全员 false，其余 true', () => {
+  it('allowsCommunicationTools：qa/expert false，team true', () => {
     for (const role of ROLES) {
       expect(allowsCommunicationTools('qa', role)).toBe(false);
-      expect(allowsCommunicationTools('expert', role)).toBe(true);
+      // v1.6：专家模式 = 单专家，无协作
+      expect(allowsCommunicationTools('expert', role)).toBe(false);
       // team：main 靠 canGroup，worker 靠 canDirectMessage，两者都 true
       expect(allowsCommunicationTools('team', role)).toBe(true);
     }
@@ -100,7 +123,8 @@ describe('通信工具能力映射', () => {
 
   it('canUseCommTool 按模式/角色判定', () => {
     expect(canUseCommTool('send_message', 'qa', 'main')).toBe(false);
-    expect(canUseCommTool('send_message', 'expert', 'worker')).toBe(true);
+    // v1.6：专家模式无协作
+    expect(canUseCommTool('send_message', 'expert', 'worker')).toBe(false);
     expect(canUseCommTool('create_agent', 'team', 'worker')).toBe(false); // 子 agent 不可派生
     expect(canUseCommTool('create_agent', 'team', 'main')).toBe(true);
     // 建群：团队模式只有 Leader 可用
@@ -144,15 +168,16 @@ describe('isDelegateBlockedFor · 模式放行', () => {
     maxDepth = 2,
   ): DelegateContext => ({ mode, role, depth, maxDepth });
 
-  it('专家模式：通信/派生均放行（FR-11.1 R4），但受深度守卫约束', () => {
-    expect(isDelegateBlockedFor('Agent', 'send_message', ctxOf('expert'))).toBe(false);
-    expect(isDelegateBlockedFor('Agent', 'group_create', ctxOf('expert'))).toBe(false);
-    // v2.1.2：设计 §7.2 MODE_ALLOW.expert 含 agent / create_agent，
-    // FR-11.1 R4 也明确「专家模式下允许 create_agent（受深度约束）」
+  it('专家模式：只放行派生（临时只读子代理），通信/建群被拦（v1.6）', () => {
+    // v1.6 · FR-11.1/11.2 已迁移到团队模式：专家模式不再有互通与建群
+    expect(isDelegateBlockedFor('Agent', 'send_message', ctxOf('expert'))).toBe(true);
+    expect(isDelegateBlockedFor('Agent', 'group_create', ctxOf('expert'))).toBe(true);
+    // FR-1.2 R7：专家模式可派临时只读子代理（受深度约束）
     expect(isDelegateBlockedFor('Agent', 'agent', ctxOf('expert'))).toBe(false);
-    expect(isDelegateBlockedFor('Agent', 'create_agent', ctxOf('expert'))).toBe(false);
-    // 深度到顶 → 仍拦
-    expect(isDelegateBlockedFor('Agent', 'create_agent', ctxOf('expert', 'main', 2, 2))).toBe(true);
+    // v1.6：专家模式只保留 agent；create_agent 会写 AGENT.md 模板，一并拦
+    expect(isDelegateBlockedFor('Agent', 'create_agent', ctxOf('expert'))).toBe(true);
+    // 深度到顶 → 团队模式仍拦（用 team 才能单独验证深度守卫）
+    expect(isDelegateBlockedFor('Agent', 'create_agent', ctxOf('team', 'main', 2, 2))).toBe(true);
   });
 
   it('团队模式子 agent：send_message 放行，create_agent 拦', () => {
@@ -198,6 +223,49 @@ describe('isDelegateBlockedFor · 模式放行', () => {
   it('ask_user_question 不在通信放行表内，仍受黑名单约束', () => {
     for (const mode of MODES) {
       expect(isDelegateBlockedFor('Agent', 'ask_user_question', ctxOf(mode, 'main'))).toBe(true);
+    }
+  });
+});
+
+
+describe('v1.6 · 成员受限写：工具层放行 + 白名单保留', () => {
+  const ctx = (writeScope?: readonly string[]) => ({
+    mode: 'team' as const,
+    role: 'worker' as const,
+    depth: 1,
+    maxDepth: 2,
+    ...(writeScope ? { writeScope } : {}),
+  });
+
+  it('带 writeScope 的自定义成员 → 编辑类放行（路径由 toolGuard 校验）', () => {
+    expect(isDelegateBlockedFor('team-abcd-expert1', 'write_file', ctx(['src/core']))).toBe(false);
+    expect(isDelegateBlockedFor('team-abcd-expert1', 'search_replace', ctx(['src/core']))).toBe(false);
+  });
+
+  it('无 writeScope → 编辑类仍硬禁（只读降级）', () => {
+    expect(isDelegateBlockedFor('team-abcd-expert1', 'write_file', ctx())).toBe(true);
+    expect(isDelegateBlockedFor('team-abcd-expert1', 'delete_file', ctx())).toBe(true);
+  });
+
+  it('Implement 类型不受 v1.6 影响', () => {
+    expect(isDelegateBlockedFor('Implement', 'write_file', ctx())).toBe(false);
+  });
+
+  it('applyBlockedTools allowEdit 保留编辑类，否则剔掉', () => {
+    const allowed = new Set(['read_file', 'write_file', 'delete_file']);
+    expect([...applyBlockedTools(allowed, { allowEdit: true })])
+      .toEqual(['read_file', 'write_file', 'delete_file']);
+    expect([...applyBlockedTools(allowed)]).toEqual(['read_file']);
+  });
+});
+
+
+describe('v1.6 · 群成员/改名也受 canGroup 约束', () => {
+  it('专家模式与团队 worker 都不能改群', () => {
+    for (const name of ['group_add_member', 'group_rename']) {
+      expect(canUseCommTool(name, 'expert', 'main'), name).toBe(false);
+      expect(canUseCommTool(name, 'team', 'worker'), name).toBe(false);
+      expect(canUseCommTool(name, 'team', 'main'), name).toBe(true);
     }
   });
 });

@@ -13,6 +13,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   MEMBER_AGENT_TOOLS,
+  memberIndexFromAgentName,
   buildMemberAgentSpecs,
   memberAgentDescription,
   memberAgentName,
@@ -83,11 +84,41 @@ describe('buildMemberAgentSpecs', () => {
     expect(specs.map((s) => s.member.name)).toEqual(['Agent-1', 'Agent-2']);
   });
 
-  it('工具集是只读白名单（不含 bash / write / edit）', () => {
-    for (const t of MEMBER_AGENT_TOOLS) {
-      expect(t).not.toMatch(/bash|write|edit|delete|append|search_replace/i);
+  it('v1.6 · 工具集：三角色 + 通信 + 受限写', () => {
+    // 执行/调试
+    for (const t of ['read_file', 'get_problems']) {
+      expect(MEMBER_AGENT_TOOLS, t).toContain(t);
     }
-    expect(MEMBER_AGENT_TOOLS).toContain('read_file');
+    // v1.6 · 不给 update_plan：会绕过 scope 写 docs/plans，且成员无 create_plan
+    expect(MEMBER_AGENT_TOOLS).not.toContain('update_plan');
+    // v1.6 · 不给 bash：图灵完备，无法按 scope 校验
+    expect(MEMBER_AGENT_TOOLS).not.toContain('bash');
+    // 团队通信（FR-2.4 R3）
+    expect(MEMBER_AGENT_TOOLS).toContain('send_message');
+    // 受限写工具在名单里，但是否放行由 scope 决定
+    for (const t of ['search_replace', 'write_file', 'append_file', 'delete_file']) {
+      expect(MEMBER_AGENT_TOOLS, t).toContain(t);
+    }
+  });
+
+  it('v1.6 · systemPrompt 写明三角色与写作用域', () => {
+    const withScope = memberAgentSystemPrompt({
+      teamName: 'DraftPort',
+      member: { ...MEMBER, scope: ['src/core/**'], capabilities: ['agent', 'debugger'] },
+    });
+    expect(withScope).toContain('src/core/**');
+    expect(withScope).toContain('agent/planner/debugger 均具备');
+    expect(withScope).toContain('send_message');
+
+    // v1.6 · goal 进 prompt（否则方案里的目标字段无人消费）
+    const withGoal = memberAgentSystemPrompt({
+      teamName: 'DraftPort',
+      member: { ...MEMBER, goal: '把支付拆成独立模块' },
+    });
+    expect(withGoal).toContain('把支付拆成独立模块');
+
+    const readOnly = memberAgentSystemPrompt({ teamName: 'DraftPort', member: MEMBER });
+    expect(readOnly).toContain('只读');
   });
 
   it('渲染成 AGENT.md 后 frontmatter 可被解析器读回', () => {
@@ -146,5 +177,24 @@ describe('isLegacyMemberAgentName（v2.3.11 旧命名清扫）', () => {
     expect(isLegacyMemberAgentName('my-reviewer')).toBe(false);
     expect(isLegacyMemberAgentName('team-abc-expert1')).toBe(false);
     expect(isLegacyMemberAgentName('team123-expert1')).toBe(false);
+  });
+});
+
+
+describe('v1.6 · memberIndexFromAgentName（按类型反解成员，避免 scope 串人）', () => {
+  it('team<key>-expert<N> → 0-based 下标', () => {
+    expect(memberIndexFromAgentName('teamz6bjno-expert1')).toBe(0);
+    expect(memberIndexFromAgentName('team1-expert3')).toBe(2);
+  });
+
+  it('非法/内置类型 → undefined', () => {
+    expect(memberIndexFromAgentName('Research')).toBeUndefined();
+    expect(memberIndexFromAgentName('teamx-expert0')).toBeUndefined();
+    expect(memberIndexFromAgentName('')).toBeUndefined();
+  });
+
+  it('成员工具集不含 bash（bash 可绕过 scope，测试命令交给 Leader）', () => {
+    expect(MEMBER_AGENT_TOOLS).not.toContain('bash');
+    expect(MEMBER_AGENT_TOOLS).not.toContain('get_terminal_output');
   });
 });

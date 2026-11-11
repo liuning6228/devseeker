@@ -26,14 +26,38 @@
 
 import type { OrgPlan, OrgPlanMember } from './team.js';
 
-/** 成员用到的只读工具白名单（团队模式下写操作由 Leader 独占） */
+/**
+ * 成员可用的工具白名单（v1.6：三角色 + 通信 + 受限写）。
+ *
+ * 写工具在列表里，但**运行时仍要过 `scope` 校验**：
+ * - `scope` 缺失/为空 → `scope-guard` 拒绝所有写调用（退化为只读）；
+ * - `scope` 命中 → 放行；越界 → 拒绝并上报 Leader。
+ * 这样成员不需要为“能不能写”重新物化一份 AGENT.md，权限跟着方案里的 scope 走。
+ */
 export const MEMBER_AGENT_TOOLS: readonly string[] = [
+  // 执行（读）
   'read_file',
   'list_dir',
   'search_codebase',
   'search_knowledge',
   'get_repo_map',
   'grep_code',
+  // 规划
+  // v1.6 · **不**给 update_plan：它不在编辑工具名单里，会绕过 scope 写 docs/plans，
+  // 而成员又没有 create_plan，实际无文件可改。规划能力体现在汇报里的任务拆解。
+  // 调试
+  'get_problems',
+  // v1.6 · 成员**不**给 bash：bash 是图灵完备的，无法可靠地按 scope 校验，
+  // `sh -c "echo > f"` / `node -e` 都能绕过作用域且不经过审批门。
+  // 需要跑测试/构建时，把命令写进汇报，由 Leader 统一执行（Leader 有全量工具）。
+  // 团队通信（FR-2.4 R3 / FR-11.1）
+  'send_message',
+  // 受限写（运行时按 scope 校验）
+  'search_replace',
+  'write_file',
+  'append_file',
+  'delete_file',
+  // 网络
   'fetch_content',
   'read_url',
 ];
@@ -66,6 +90,23 @@ export function isLegacyMemberAgentName(name: string): boolean {
   return /^team\d{1,2}-expert\d+$/.test(name);
 }
 
+/**
+ * v1.6 · 从 agent 名反解成员下标（0-based）。
+ *
+ * `memberAgentName` 生成 `team<key>-expert<N>`，N 与 `plan.members` 顺序一一对应。
+ * 用它绑定成员比 `description.includes(role)` 可靠：后者在空 role
+ * （`includes('')` 恒真）或 role 互为子串时会把 A 的作用域发给 B。
+ *
+ * @returns 无法解析返回 `undefined`
+ */
+export function memberIndexFromAgentName(agentName: string): number | undefined {
+  const m = /-expert(\d+)$/i.exec(String(agentName ?? '').trim());
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n < 1) return undefined;
+  return n - 1;
+}
+
 /** 该成员作为子代理的一句话描述（Agent 工具的选择依据） */
 export function memberAgentDescription(teamName: string, member: OrgPlanMember): string {
   return `[${teamName}] ${member.name} —— ${member.role}：${member.duty}`;
@@ -85,22 +126,40 @@ export function memberAgentSystemPrompt(input: {
   readonly member: OrgPlanMember;
 }): string {
   const { teamName, member } = input;
+  const caps = member.capabilities && member.capabilities.length > 0
+    ? member.capabilities.join(' / ')
+    : 'agent / planner / debugger（自主切换）';
+  const scope = member.scope && member.scope.length > 0
+    ? member.scope.join('、')
+    : '（未分配写作用域 → 只读）';
   return [
     `你是团队「${teamName}」的成员 **${member.name}**，担任 **${member.role}**。`,
+    '你是本团队的领域专家（受写作域与工具集约束，不是通用助手）。',
     '',
     '## 你的职责',
     member.duty || '（方案未写具体职责，请围绕你的角色给出可执行结论）',
+    ...(member.goal ? ['', '## 本轮目标', member.goal] : []),
     '',
-    '## 工作方式',
-    '- 只做与职责相关的事，不要越界去改别的成员的领域；',
-    '- 你只有只读工具：不要尝试修改工作区（写操作由主智能体独占执行）；',
-    '- 结论优先：先说结论，再给依据（文件路径 / 行号 / 命令输出）；',
-    '- 发现阻塞或需要决策时，把「问题 + 你倾向的方案 + 备选」一次写清；',
-    '- 不要向用户直接提问——你不是与用户对话的窗口，把问题交回主智能体。',
+    `## 你的能力（侧重：${caps}；agent/planner/debugger 均具备）`,
+    '- 执行（agent）：读代码、改代码；',
+    '- 规划（planner）：拆解任务、维护计划；',
+    '- 调试（debugger）：定位问题、读诊断（get_problems / lsp）、给出复现与测试建议。',
+    '你按任务阶段**自主切换**，不需要等主智能体指定。',
+    '',
+    '## 写权限（受限）',
+    `- 可写范围：${scope}`,
+    '- 越界的写操作会被运行时拒绝（原因会回给你），需要时用 send_message 告知主智能体；',
+    '- 作用域为空时你只读：把需要改的内容作为“建议 patch”交给主智能体执行；',
+    '- 删除、重置等破坏性操作先向主智能体报告，不要自己执行；',
+    '- 你**没有终端**：需要跑测试/构建时，把完整命令写进汇报，由主智能体执行。',
+    '',
+    '## 沟通',
+    '- 需要裁决、汇报进展或遇到阻塞时，用 `send_message` 发给 `leader`；',
+    '- 不要向用户直接提问——你不是与用户对话的窗口。',
     '',
     '## 回报格式',
     '1. 结论（一句话）',
-    '2. 依据（可核对的路径/证据）',
+    '2. 改动/依据（可核对的路径 / 行号 / 命令输出）',
     '3. 风险或未决项（没有就写“无”）',
   ].join('\n');
 }
@@ -116,6 +175,8 @@ export interface MemberAgentSpec {
   readonly description: string;
   readonly systemPrompt: string;
   readonly tools: readonly string[];
+  /** v1.6 · 受限写作用域（空 = 只读）；由 AgentTool 在派发时注入子代理 */
+  readonly scope?: readonly string[];
   /** 建议的 maxTurns：给复杂角色多一点轮次，但不无限 */
   readonly maxTurns: number;
 }
@@ -135,6 +196,7 @@ export function buildMemberAgentSpecs(
     description: memberAgentDescription(teamName, member),
     systemPrompt: memberAgentSystemPrompt({ teamName, member }),
     tools: MEMBER_AGENT_TOOLS,
+    ...(member.scope && member.scope.length > 0 ? { scope: member.scope } : {}),
     maxTurns: 20,
   }));
 }

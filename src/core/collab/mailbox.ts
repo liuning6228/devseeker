@@ -208,6 +208,24 @@ export class Mailbox {
   }
 
   /**
+   * v1.6 · 按优先级统计 queued 条目。
+   *
+   * 收尾兜底续跑只看“必须立即处理”的 P0/P1：如果只剩 P2/P3 闲聊，
+   * 为它单开一轮完整任务不值当（P2/P3 本来就会延迟到下个窗口）。
+   */
+  pendingCountByPriority(agentId: string, priorities: readonly DeliveryPriority[]): number {
+    if (priorities.length === 0) return 0;
+    const placeholders = priorities.map(() => '?').join(',');
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM mailboxes
+          WHERE agent_id = ? AND state = 'queued' AND priority IN (${placeholders})`,
+      )
+      .get(agentId, ...priorities) as { n: number } | undefined;
+    return row?.n ?? 0;
+  }
+
+  /**
    * v2.1.9 · 按线程统计待处理条目（UI 徽标用）。
    *
    * 只数 `queued`：`delivered` 已经在安全点被取走（正待注入上下文），

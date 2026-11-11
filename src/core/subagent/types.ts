@@ -235,6 +235,10 @@ export const TOOLSETS: Record<ToolsetName, readonly string[]> = {
 export const DELEGATE_BLOCKED_TOOLS: readonly string[] = [
   ...EDIT_TOOL_NAMES,
   'agent', 'create_agent', 'send_message',
+  // v1.6 · group_* 也改为「默认拦、由模式放行」：
+  // 之前不在黑名单，导致专家模式（无协作）也能建群/群发，与 FR-11.2 矛盾。
+  // 群成员/改名同样属于“组织结构”职责，一并默认拦。
+  'group_create', 'group_send', 'group_add_member', 'group_rename',
   'ask_user_question', 'skill',
   'todo_write', 'switch_mode',
 ];

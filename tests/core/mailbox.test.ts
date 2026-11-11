@@ -54,6 +54,21 @@ describe('Mailbox（P2 投递与安全点）', () => {
     expect(mb.pendingCount('agent-1')).toBe(1);
   });
 
+  it('v1.6 · pendingCountByPriority 只数指定优先级的 queued 条目', () => {
+    const mb = new Mailbox(db, true);
+    mb.enqueue({ ...BASE, messageId: 'p1-a', priority: 'P1', queuedAt: 1 });
+    mb.enqueue({ ...BASE, messageId: 'p1-b', priority: 'P1', queuedAt: 2 });
+    mb.enqueue({ ...BASE, messageId: 'p3', priority: 'P3', queuedAt: 3 });
+    expect(mb.pendingCount('agent-1')).toBe(3);
+    expect(mb.pendingCountByPriority('agent-1', ['P0', 'P1'])).toBe(2);
+    expect(mb.pendingCountByPriority('agent-1', ['P0'])).toBe(0);
+    // 已被安全点取走（delivered）的不再计入：收尾兜底只关心还没被消费的
+    mb.drainAtSafePoint('agent-1', {
+      point: 'turn-boundary', turn: 1, allowPriorities: ['P0', 'P1'], maxItems: 3,
+    });
+    expect(mb.pendingCountByPriority('agent-1', ['P0', 'P1'])).toBe(0);
+  });
+
   it('按优先级排序：P0 先于 P1 先于 P2', () => {
     const mb = new Mailbox(db, true);
     mb.enqueue({ ...BASE, messageId: 'p2', priority: 'P2', queuedAt: 1 });

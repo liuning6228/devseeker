@@ -82,7 +82,33 @@ export interface AgentToolDeps {
    * 协作模式下由 panel 提供：统计当前团队 worker 数与 `maxSubAgents`，
    * 超限则拒派并把理由回给模型。未提供或返回 allowed 时一律放行（关闭态零变化）。
    */
-  guardSpawn?: () => { allowed: boolean; reason?: string };
+  /**
+   * 派发前的数量/模式守卫（FR-12.2 / 设计 §7.5.3）
+   *
+   * v1.6 · 带上 `subagentType`：专家模式需要拒绝 `Implement`（可写类型），
+   * 把“专家只派临时只读子代理”变成硬约束。
+   */
+  guardSpawn?: (info?: { readonly subagentType?: string }) => { allowed: boolean; reason?: string };
+  /**
+   * v1.6 · 解析本次子代理允许写入的作用域（成员受限写）。
+   *
+   * panel 根据 `description` 匹配团队成员并返回其 `scope`；
+   * 未匹配 / 只读成员返回 `undefined`。缺省时行为与旧版一致（子代理只读）。
+   */
+  resolveWriteScope?: (info: {
+    readonly subagentType: string;
+    readonly description: string;
+  }) => readonly string[] | undefined;
+  /**
+   * v2.6 · 本次子代理是否为团队成员。
+   *
+   * 与 `resolveWriteScope` 分开：只读成员（scope 为空）也要启用读面 deny-list
+   * 与同文件写锁。未提供时一律按非成员处理（关闭态零变化）。
+   */
+  isTeamMember?: (info: {
+    readonly subagentType: string;
+    readonly description: string;
+  }) => boolean;
 }
 
 const parameters = {
@@ -169,7 +195,7 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
 
     // v2.1.2 · 数量守卫（FR-12.2 / 设计 §7.5.3）：超上限直接拒派，不进两条执行路径。
     // 之前 `guardCreateSubAgent` 全仓零调用，maxSubAgents 配置完全不生效。
-    const spawnGuard = this.deps.guardSpawn?.();
+    const spawnGuard = this.deps.guardSpawn?.({ subagentType: args.subagent_type.trim() });
     if (spawnGuard && !spawnGuard.allowed) {
       return {
         ok: false,
@@ -238,6 +264,29 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
       return { ok: false, content: `Error: 无法初始化子代理依赖 - ${String(e)}`, errorCode: ErrorCodes.SUBAGENT_FAILED };
     }
 
+    // v1.6 · 成员受限写：按 description 反查该成员的作用域（未匹配/只读 → undefined）
+    let writeScope: readonly string[] | undefined;
+    try {
+      writeScope = this.deps.resolveWriteScope?.({
+        subagentType: invocation.subagent_type,
+        description: invocation.description,
+      });
+    } catch {
+      writeScope = undefined;
+    }
+    const scopeOpt = writeScope && writeScope.length > 0 ? { writeScope } : {};
+    // v2.6 · 团队成员标记（读面 deny-list + 同文件写锁由 runner 负责）
+    let teamMember = false;
+    try {
+      teamMember = this.deps.isTeamMember?.({
+        subagentType: invocation.subagent_type,
+        description: invocation.description,
+      }) === true;
+    } catch {
+      teamMember = false;
+    }
+    const memberOpt = teamMember ? { teamMember: true } : {};
+
     // UI 事件桥：子代理过程 → 卡片（ctx.emitChildEvent 缺省时整体 no-op）
     // def.maxTurns 作为卡片进度/ETA 的步数预算（registry 缺省时不展示）
     const defBudget = registryForRunner?.resolve(invocation.subagent_type);
@@ -260,9 +309,14 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
         resume: async (message: string) => {
           const again = await runSubagent(runnerDeps, {
             invocation: { ...invocation, prompt: message },
-            signal: ctx.signal,
+            // v2.6 · 父任务的 signal 可能早已 abort（上一轮结束/用户停止），
+            // 直接沿用会让「过一会儿再给成员发消息」的第一件事就是被中止。
+            ...(ctx.signal && !ctx.signal.aborted ? { signal: ctx.signal } : {}),
             onEvent: bridge.onEvent,
             agentId: legacyAgentId,
+            // v1.6 · 追问也要保留写作用域，否则第二轮静默变只读
+            ...scopeOpt,
+            ...memberOpt,
           });
           return { summary: again.summary, toolCalls: again.stats?.toolCalls ?? 0 };
         },
@@ -277,6 +331,8 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
         signal: ctx.signal,
         onEvent: bridge.onEvent,
         agentId: legacyAgentId,
+        ...scopeOpt,
+        ...memberOpt,
       });
       bridge.end(true, result.summary, result.stats?.toolCalls ?? 0, result.partial);
       return formatSubagentResult(
@@ -337,10 +393,33 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
       }
     }
 
+    // v1.6 · 先解析成员写作用域：它同时决定“白名单是否保留编辑类”与子代理工具守卫。
+    let newWriteScope: readonly string[] | undefined;
+    try {
+      newWriteScope = this.deps.resolveWriteScope?.({
+        subagentType: args.subagent_type,
+        description: args.description,
+      });
+    } catch {
+      newWriteScope = undefined;
+    }
+    const scopeWrite = (newWriteScope?.length ?? 0) > 0;
+    // v2.6 · 团队成员：读面 deny-list + 同文件写锁（runner 侧装配）
+    let isMember = false;
+    try {
+      isMember = this.deps.isTeamMember?.({
+        subagentType: args.subagent_type,
+        description: args.description,
+      }) === true;
+    } catch {
+      isMember = false;
+    }
+
     // 应用 DELEGATE_BLOCKED_TOOLS（通配符展开 + blocked 过滤由 runner.ts 的 toolFilter 统一处理）
+    // v1.6 · 带写作用域的成员保留编辑类，具体路径由 TaskLoop.toolGuard 校验
     const effectiveTools = allowedTools.has('*')
       ? allowedTools
-      : applyBlockedTools(allowedTools);
+      : applyBlockedTools(allowedTools, { allowEdit: scopeWrite });
 
     // 2. 构建子代理定义（动态，基于 toolsets/preset）
     const agentType = args.preset ?? args.subagent_type;
@@ -418,6 +497,8 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
       onEvent,
       // v2.1.3 · 非后台路径带上稳定 agentId（ToolContext / 邮箱消费都用它）
       ...(isBackground ? {} : { agentId }),
+      ...(newWriteScope && newWriteScope.length > 0 ? { writeScope: newWriteScope } : {}),
+      ...(isMember ? { teamMember: true } : {}),
     };
 
     const runnerDeps: SubagentRunnerDeps = { ...baseDeps, registry: dynamicRegistry };
@@ -431,6 +512,8 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
           resume: async (message: string) => {
             const again = await runSubagent(runnerDeps, {
               ...runOpts,
+              // v2.6 · 同旧路径：父任务结束后 signal 已 abort，追问必须用「当前仍存活」的信号
+              signal: ctx.signal && !ctx.signal.aborted ? ctx.signal : undefined,
               invocation: { ...invocation, prompt: message },
             });
             return { summary: again.summary, toolCalls: again.stats?.toolCalls ?? 0 };

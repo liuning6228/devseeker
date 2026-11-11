@@ -180,6 +180,7 @@ export class MessageHistory {
    * - system 消息若出现在非首位，按原顺序保留（外部负责合法性）
    * - 不去重；调用方保证干净输入
    * - W15.6b: 自动清理不完整的 tool_calls 配对（SSE 断裂残留）
+   * - v2.6: 同时清理“孤儿 tool 消息”（中断快照可能只落库了并行调用中的一条结果）
    */
   restore(messages: Message[]): void {
     // 保留原 system，清其余
@@ -200,6 +201,12 @@ export class MessageHistory {
       }
     }
 
+    // v2.6 · 被保留下来的 assistant.toolCalls 声明。第二条循环据此丢弃孤儿 tool 消息：
+    // 中断快照可能停在“并行两个调用、只落库了一条结果”，此时 assistant.toolCalls 被
+    // 整体剥离，剩下的 tool 消息没有声明者，原样发给 Provider 会 400。
+    const declaredIds = new Set<string>();
+    const kept: Message[] = [];
+
     for (const m of messages) {
       // W15.6b: assistant 有 toolCalls 但部分缺少 tool 回复 → 去掉 toolCalls
       if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
@@ -207,11 +214,18 @@ export class MessageHistory {
         if (unanswered.length > 0) {
           // 有未回复的 tool_call → 移除 toolCalls，只保留文本
           const { toolCalls, ...rest } = m;
-          this.messages.push(rest);
+          kept.push(rest);
           continue;
         }
+        for (const tc of m.toolCalls) declaredIds.add(tc.id);
       }
-      this.messages.push({ ...m });
+      kept.push({ ...m });
+    }
+
+    for (const m of kept) {
+      // v2.6: 没有 assistant 声明的 tool 结果一律丢弃（否则 Provider 报 tool 消息无配对）
+      if (m.role === 'tool' && m.toolCallId && !declaredIds.has(m.toolCallId)) continue;
+      this.messages.push(m);
     }
   }
 

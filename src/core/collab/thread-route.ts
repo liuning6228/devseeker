@@ -63,3 +63,36 @@ export function peerOf(threadKey: string, selfId = 'user'): string | null {
 export function isUserAgentThread(threadKey: string, agentId: string, userId = 'user'): boolean {
   return peerOf(threadKey, userId) === agentId;
 }
+
+/**
+ * v2.4.1 · 这个双人线程是否等价于「主对话」（人 ↔ 主智能体）。
+ *
+ * 为什么必须单独判定：Leader 只有一条输出流（主对话区），
+ * `dm--user--<leaderId>` 只是镜像入口。UI 若把它当普通会话打开，
+ * 会用一个会话面板替掉 Composer —— 协作模式（专家/团队）、模式选择器、
+ * 草稿全部消失，用户看到的就是“切回主智能体后发送窗口没还原”。
+ *
+ * @param leaderIds 所有可能的主智能体 id（`'leader'` + 各团队的 `leaderId`）
+ */
+export function isLeaderDmThread(
+  threadKey: string,
+  leaderIds: ReadonlySet<string>,
+  userId = 'user',
+): boolean {
+  const peer = peerOf(threadKey, userId);
+  return peer !== null && leaderIds.has(peer);
+}
+
+/**
+ * v2.4.2 · 是否接受一条带会话标识的线程回包（消息 / 落盘缓存共用）。
+ *
+ * `'default'` 是**通配符**：表示 UI 还没有会话（宿主启动时不自动恢复
+ * `currentSession`，回包里的会话是“最近会话”）。不放行的话，重载后
+ * 打开任何窗口都会因为会话对不上而被丢弃 —— 面板永久空白。
+ *
+ * 其余情况严格相等：切会话后迟到的旧回包必须丢弃，否则会污染新会话缓冲。
+ */
+export function acceptThreadPayload(expectSessionId: string, payloadSessionId: string): boolean {
+  if (expectSessionId === 'default') return true;
+  return expectSessionId === payloadSessionId;
+}

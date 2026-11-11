@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "2.3.14",
+  "version": "2.6.0",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -73,6 +73,21 @@
       {
         "command": "devSeeker.reindex",
         "title": "Reindex Codebase",
+        "category": "DevSeeker"
+      },
+      {
+        "command": "devSeeker.pauseTask",
+        "title": "Pause Task (本轮结束后暂停)",
+        "category": "DevSeeker"
+      },
+      {
+        "command": "devSeeker.resumeTask",
+        "title": "Resume Task (继续并消费积压消息)",
+        "category": "DevSeeker"
+      },
+      {
+        "command": "devSeeker.terminateTask",
+        "title": "Terminate Paused Task (终止，未消费消息标记已降级)",
         "category": "DevSeeker"
       },
       {

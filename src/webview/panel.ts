@@ -71,14 +71,22 @@ import {
   buildClarifyCandidates,
   canTransition,
   guardCreateSubAgent,
+  isMemberPaused,
   markClarified,
   MAX_DELEGATION_DEPTH,
+  pauseTeamMembers,
   pickPendingMemberIndex,
+  resumeTeamMembers,
   isSamePlan,
   revisePlan,
+  type TeamMemberRecord,
   type TeamSnapshot,
 } from '../core/collab/team.js';
 import { guardSend, OutboundRateCounter } from '../core/collab/send-guard.js';
+// v1.6 · 模式能力门：专家模式无协作，send_message / group_* 一律拒
+import { canUseCommTool, isCommTool } from '../core/collab/mode.js';
+// v1.6 · 专家模式只允许临时只读子代理：需要识别可写类型
+import { isWriterSubagentType } from '../core/subagent/types.js';
 import { AntiOscillation } from '../core/collab/anti-oscillation.js';
 import { ContextBudgeter } from '../core/collab/context-budget.js';
 import { Mailbox } from '../core/collab/mailbox.js';
@@ -103,11 +111,24 @@ import {
   MENTION_TIMEOUT_MS,
 } from '../core/collab/mention-obligation.js';
 import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js';
+import { WriteLockTable } from '../core/collab/scope-guard.js';
 import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../core/collab/prompts.js';
 // v2.3.7 · 团队成员 → 专属子代理定义（每个成员一份 AGENT.md，而不是统一 Research）
-import { buildMemberAgentSpecs, isLegacyMemberAgentName, type MemberAgentSpec } from '../core/collab/member-agent.js';
+import { buildMemberAgentSpecs, isLegacyMemberAgentName, memberAgentName, memberIndexFromAgentName, type MemberAgentSpec } from '../core/collab/member-agent.js';
 // v2.3.8 · 窗口键反解（用户在某窗口发言时决定投给谁）
 import { parseThreadKey, peerOf } from '../core/collab/thread-route.js';
+// v2.4.0 · 窗口缓冲落盘（重载秒开；权威数据仍在 SQLite）
+// v2.4.2 · 异步写 + 块读 + 阈值压缩 + 回收
+import {
+  appendSpill,
+  gcSpill,
+  migrateDefaultSpillDir,
+  purgeSpill,
+  readTail,
+  sessionSpillDir,
+  spillRootDir,
+  threadSpillPath,
+} from '../core/collab/thread-spill.js';
 import { renderAgentMd } from '../core/tools/create_agent.js';
 import { UsageJsonlStore } from '../core/cost/usage-store.js';
 import { createOnce } from '../core/util/once.js';
@@ -218,12 +239,16 @@ import { GraphFileSync, buildGraphIndex } from '../core/index/graph-sync.js';
 import { buildRepoMap } from '../core/index/repo-map.js';
 import { defaultIndexSqlitePath } from '../core/storage/sqlite-db.js';
 import {
+  buildInflightProgress,
   buildInflightTask,
+  buildResumePrompt,
   clearInflightTask,
   inflightPromptMessage,
   readInflightTask,
   shouldPromptInflight,
+  withInflightProgress,
   writeInflightTask,
+  type InflightTask,
 } from '../core/session/inflight.js';
 import { KnowledgeIndex } from '../core/knowledge/index.js';
 import { VSCodeLspBridge, type LspBridge } from '../core/lsp/index.js';
@@ -375,6 +400,24 @@ function makeDedupedWatcherErrorHandler(tag: string) {
 // W3.6 · DEFAULT_SYSTEM_PROMPT 已迁移到 src/core/prompts/layers/identity.ts（L0 层）
 // 原地拼接逻辑由 PromptBuilder 负责，下方 buildSystemPrompt() 仅做数据采集。
 
+/**
+ * FR-10.2 · 暂停期积压消息的落库前缀。
+ *
+ * 暂停态如果只活在内存里，宿主重启就等于用户说过的话凭空消失（且没有任何痕迹）。
+ * 所以入队即写进会话、带可见前缀；继续/终止时再改写为正常消息或「已降级」。
+ */
+const PAUSED_QUEUE_PREFIX = '[暂停中｜未消费]';
+const DEGRADED_MESSAGE_PREFIX = '[已降级｜任务已终止，该消息未被消费]';
+const PAUSED_ORPHAN_PREFIX = '[已降级｜暂停已结束，该消息未被消费]';
+
+/** 把一条积压输入渲染成可落库/可注入的文本（图片不随队列重放，必须显式说明） */
+function queuedMessageText(item: { readonly text: string; readonly images?: readonly string[] }): string {
+  const n = item.images?.length ?? 0;
+  if (n === 0) return item.text;
+  const note = `[暂停期间附带 ${n} 张图片：图片不会随积压队列重放，请在继续后重新发送]`;
+  return item.text ? `${item.text}\n\n${note}` : note;
+}
+
 export class DualMindChatPanel {
   static current: DualMindChatPanel | undefined;
   /** 编辑器内联差异装饰 + 文件级回滚控制器（由 extension.ts 注入） */
@@ -400,6 +443,11 @@ export class DualMindChatPanel {
    * 必然是 team 行为；不覆盖会被 `canSpawn=false` 拦住。
    */
   private collabModeOverride: 'qa' | 'expert' | 'team' | null = null;
+  /**
+   * v1.6 · 收尾兜底续跑标记：每个用户轮次最多为“未读成员消息”续跑一次，
+   * 防止模型反复给 Leader 发消息把任务拖成无限循环。
+   */
+  private mailboxResumeUsed = false;
   /**
    * v2.1.2 · 运行中的协作模式（设计 §8.2 `collab_mode_switch`）。
    *
@@ -428,10 +476,53 @@ export class DualMindChatPanel {
   private progressReportedForTask = false;
   /** v2.3.11 · startTask 已发起但 taskLoop 尚未创建（防并发起两轮） */
   private taskStarting = false;
-  /** v2.3.11 · 本轮应由哪个 DM 窗口回写回复（决定 mirror 是否生效） */
-  private pendingLeaderDmMirror: string | undefined;
+  /**
+   * v2.6 · FR-10.1 R1 · 待生效的「打断」。
+   *
+   * 打断的语义是**本轮结束后暂停**：正在写的文件必须写完，工作区不留半成品
+   * （AC-10.1.1）。所以这里只记下要暂停的 loop，等 `onTurnEnd`（工具结果已进
+   * history 的边界）再真正 abort；直接 abort 会连工具一起中断。
+   */
+  private pauseRequestedForLoop?: TaskLoop;
+  /**
+   * v2.6 · 团队成员的同文件写锁（设计 §7.2）。
+   *
+   * Q-8=A 串行调度下很少真正互斥，但接上后「同一轮两个成员写同一文件」
+   * 会得到明确拒绝原因而不是后写覆盖前写。切会话时清空（旧会话的锁不该生效）。
+   */
+  private readonly writeLocks = new WriteLockTable();
+  /**
+   * v2.6 · 团队成员的可续跑回调（按会话归属）。
+   *
+   * 为什么不只用 `continuableRegistry`：它有 5 分钟窗口且是全局的 —— 团队跑久了，
+   * 「成员↔成员」「用户↔成员」的消息就会因为找不到 resumer 而发不出去，
+   * 这正是「成员通信只支持对方正在运行」的成因。成员在团队存续期内应始终可达。
+   * 容量上限 128（每次派发都会产生新 agentId），删团队时按成员 id 清理。
+   */
+  private readonly memberResumers = new Map<
+    string,
+    {
+      readonly sessionId: string;
+      readonly description: string;
+      readonly resume: (message: string) => Promise<{ summary: string; toolCalls: number }>;
+    }
+  >();
+  /**
+   * v2.3.11 · 本轮应由哪些 DM 窗口回写回复（决定 mirror 是否生效）。
+   *
+   * v2.6 · 单槽改队列并按会话归属：单槽时「先给 A 窗口发一句、再给 B 窗口发一句」
+   * 会直接覆盖 A 的目标，A 永远等不到镜像回复；不带会话还会镜到别的会话去。
+   */
+  private pendingLeaderDmMirrors: Array<{ readonly sessionId: string; readonly threadKey: string }> = [];
   /** v2.1.9 · 上次推送的 Leader 待处理数（-1 = 未推过），用于去重避免每轮刷 */
   private lastInboxTotal = -1;
+  /**
+   * v2.4.2 · 缓存写入计数。每 500 次触发一次预算 GC。
+   *
+   * 为什么不用定时器：契约 C6 不注册常驻定时器；写入计数是天然的事件驱动节流。
+   * 只在启动 GC 的话，长期不重启的窗口永远不会做 200MB 预算淘汰。
+   */
+  private spillWriteCount = 0;
   private get teamStore(): TeamStore | null {
     if (!this.sqliteDb) return null;
     if (!this.teamStoreInstance) this.teamStoreInstance = new TeamStore(this.sqliteDb);
@@ -465,6 +556,48 @@ export class DualMindChatPanel {
    */
   private inflightPending = false;
   /**
+   * v2.6 · 下一次写「在飞标记」时要用的**原始任务头**。
+   *
+   * 续跑时本轮 user 消息是 `buildResumePrompt` 生成的系统指令；若直接当任务头，连续
+   * 中断几次后标记里的“原任务”会变成一串“上一次任务被中断…”，原始目标丢失。故续跑
+   * 时把会话首条 user 消息盖进来。
+   *
+   * 放在同一个“待处理”槽里（`{originHead?}` / null）而不单独存一个字段：这样
+   * `startTask` 提前返回（无 Provider / 图片过大）或下一条新消息发车时都会自然覆盖，
+   * 不会把旧任务的头带到新任务上。
+   */
+  private pendingInflight: { readonly originHead?: string } | null = null;
+  /**
+   * v2.6 · 轮级落库的串行化状态（中断恢复）。
+   *
+   * `onTurnEnd` 是同步回调，而 `saveSession` 是 async：直接用 async 写会在
+   * 多轮并发时互相覆盖（后完成的旧快照会把新快照盖回去）。所以这里用
+   * “dirty + 单飞行”模式：同一时刻最多一个写者，写期间又来的轮次合并成
+   * 一次补写，保证最后落库的一定是最新快照。
+   *
+   * 不做时间节流：sql.js 落盘确实贵（整库 export + 同步写文件），但节流会让
+   * 「中断最多丢一轮」的承诺不成立——节流窗口内完成的轮次既没进 DB，progress
+   * 却已经跳到后面，崩溃后两者对不上。宁可每轮付一次写盘，也不接受丢进度。
+   */
+  private turnPersistRunning = false;
+  private turnPersistDirty = false;
+  /** v2.6 · 本轮次待写的 loop（补写时必须用它，不能沿用闭包里捕获的旧 loop） */
+  private turnPersistPendingLoop?: TaskLoop;
+  /**
+   * v2.6 · 一次逻辑任务的稳定身份（会话 + 任务 id），绑在 loop 上。
+   *
+   * 为什么不在面板上放单字段：旧任务的收尾是异步的，读到时字段可能已被新任务的
+   * `startTask` 覆盖 —— 那就会把旧任务的快照写进新会话。
+   * 为什么还要 taskId：Provider 降级会重建 loop（taskId 随之变化），但"在飞标记"
+   * 属于整个逻辑任务，必须用同一个 id 才能既不误删、也不漏清。
+   */
+  private readonly loopIdentities = new WeakMap<
+    TaskLoop,
+    { readonly sessionId: string; readonly taskId: string }
+  >();
+  /** v2.6 · `startTask` 留给下一个 `runWithProvider` 的任务身份 */
+  private pendingIdentity?: { readonly sessionId: string; readonly taskId: string };
+  /**
    * M5-O1 · 启动窗口期内已注入的代码检索提示次数。
    *
    * codeHints 由 Panel 在构建 system prompt 时生成，而那一步早于
@@ -477,10 +610,18 @@ export class DualMindChatPanel {
   /** 暂停上下文：暂停时保存，继续时消费 */
   private pausedContext: {
     userInput: string;
-    images?: readonly string[];
     priorMessages: Message[];
     providerId: string;
     modelOverride?: string;
+    /** v2.6 · 被暂停任务的原始任务头（续跑时写入在飞标记用，避免写成「[用户暂停后继续]」） */
+    originHead?: string;
+    /**
+     * FR-10.2 R3 · 暂停期间积压的用户输入。
+     *
+     * 暂停态下不再发车（否则等于把“暂停”变成了“换一条消息继续跑”），
+     * 消息只入队；继续时按序并进历史并由下一轮消费（R1），终止时统一标记已降级（R2）。
+     */
+    queue: Array<{ readonly text: string; readonly images?: readonly string[] }>;
   } | null = null;
   /** B-P1-10 · 选区右键「Ask」积累的待注入片段；每次 buildSystemPrompt 读出后由调用方决定是否清空 */
   private pendingSelectedCodes: Array<{
@@ -908,9 +1049,26 @@ export class DualMindChatPanel {
           if (!readCollabConfig().enabled) return;
           this.claimPendingMember(agentId, description);
           continuableRegistry.register(agentId, resume, description, false);
+          // v2.6 · 另存一份会话内的成员续跑表（不随 5 分钟窗口过期）
+          const sid = this.currentSession?.id;
+          if (sid) {
+            this.memberResumers.set(agentId, { sessionId: sid, description, resume });
+            // 每次派发都生成新 agentId，长会话里会无界增长：超上限时淘汰最旧的
+            while (this.memberResumers.size > 128) {
+              const oldest = this.memberResumers.keys().next().value;
+              if (!oldest) break;
+              this.memberResumers.delete(oldest);
+            }
+          }
         },
         // v2.1.2 · 数量守卫（FR-12.2 / §7.5.3）：超 maxSubAgents 拒派
-        guardSpawn: () => this.guardCollabSpawn(),
+        // v2.6 · 必须透传 subagentType：丢参数会让「专家模式拒绝 Implement」
+        // 与「暂停成员不得派发」两道闸都拿不到目标类型，等于永不生效。
+        guardSpawn: (info) => this.guardCollabSpawn(info),
+        // v1.6 · 成员受限写：按 subagentType / description 反查该成员的作用域
+        resolveWriteScope: (info) => this.resolveMemberWriteScope(info),
+        // v2.6 · 团队成员标记：读面 deny-list + 同文件写锁（只读成员同样适用）
+        isTeamMember: (info) => this.resolveTeamMemberRecord(info) !== undefined,
       }),
     );
 
@@ -939,7 +1097,7 @@ export class DualMindChatPanel {
     this.toolRegistry.register(
       new SendMessageTool({
         findRunningAgent: (agentId) => {
-          const entry = continuableRegistry.find(agentId);
+          const entry = this.findMemberResumer(agentId);
           if (entry) {
             return { resume: entry.resume, description: entry.description };
           }
@@ -1027,9 +1185,16 @@ export class DualMindChatPanel {
           const senderIsLeader = senderId === 'leader' || senderId === 'main';
           const threadKey = deriveThreadKey({ kind: 'agent-agent', participantIds: [senderId, to] });
           const now = Date.now();
+          // v1.6 · 窗口里显示成员名，而不是 agent-<hex>
+          const teamForSender = this.teamStore?.list(sessionId).find(
+            (t) => senderIsLeader || (t.members ?? []).some((mm) => mm.id === senderId),
+          );
+          const senderDisplayName = senderIsLeader
+            ? (teamForSender?.name ?? senderId)
+            : ((teamForSender?.members ?? []).find((mm) => mm.id === senderId)?.name ?? senderId);
           const sender = {
             id: senderId,
-            name: senderId,
+            name: senderDisplayName,
             type: 'agent' as const,
             role: senderIsLeader ? ('main' as const) : ('worker' as const),
           };
@@ -1103,6 +1268,12 @@ export class DualMindChatPanel {
 
           // 写完立即刷新侧栏窗口列表，否则用户要等下一次重开面板才看得到
           this.pushThreads(sessionId);
+
+          // v1.6 · 成员 → Leader：写进邮箱（SP-1 唯一消费点）+ 空闲时唤醒一轮（FR-2.4 R5）
+          if (to === 'leader' || to === 'main' || to === '主智能体') {
+            this.enqueueLeaderSteering(sessionId, threadKey, messageId, message, now);
+            this.wakeLeaderIfIdle('团队成员发来一条消息，请在下一轮处理。');
+          }
 
           // v2.1.3 · 防震荡机制⑤：对聊刹车。
           // 只有**纯回执**（no-op）不计数；其余往返一律计数。
@@ -1351,6 +1522,8 @@ export class DualMindChatPanel {
       // 团队读写都打在一个没有表的内存库上 → “团队永远不出现”。
       this.teamStoreInstance = null;
       this.lastInboxTotal = -1;
+      // v2.4.2 · 缓存维护：清压缩残留 / 按预算淘汰 / 把 'default' 孤儿目录并入真实会话
+      this.maintainSpillCache();
       // 继承面板开启前的累计：这些记录当时没有 sink，只能靠合并进 initialTotal 保留。
       const carried = this.costTracker.carryOver({
         base: this.sessionStore.loadTotalCost(),
@@ -2563,7 +2736,14 @@ export class DualMindChatPanel {
       if (!thread) {
         this.post({
           type: 'thread_messages',
-          payload: { threadKey, mode: 'replace', messages: [], totalCount: 0, hasMoreBefore: false },
+          payload: {
+            threadKey,
+            sessionId: this.collabSessionId(),
+            mode: 'replace',
+            messages: [],
+            totalCount: 0,
+            hasMoreBefore: false,
+          },
         });
         return;
       }
@@ -2585,7 +2765,9 @@ export class DualMindChatPanel {
         type: 'thread_messages',
         payload: {
           threadKey,
-          // v2.3.14 · 有游标（afterSeq 增量 / beforeSeq 加载更早）都走 append：
+          // v2.4.2 · 带上归属会话，前端丢弃切会话后迟到的回包
+          sessionId: thread.sessionId,
+          // v2.3.14 · 有游标（afterSeq 增量 / beforeSeq 载入更早）都走 append：
           // 旧实现对 beforeSeq 回 replace，会把缓冲整体换成更早那一页、丢掉新消息。
           mode: (opts.afterSeq !== undefined || opts.beforeSeq !== undefined) ? 'append' : 'replace',
           messages: page.messages.map((m) => ({
@@ -2657,6 +2839,31 @@ export class DualMindChatPanel {
     return resolveCollabSessionId(undefined, latest ?? preferred);
   }
 
+  /**
+   * v2.4.2 · 本地缓冲缓存归属哪个会话。
+   *
+   * 与 `collabSessionId()` 的差别：缓存消息可能来自**已经切走**的会话
+   * （淘汰发生在切会话之前，IPC 在之后才到），所以前端的真实 id 优先；
+   * 只有它还是 `'default'`（UI 无会话时的兑底）才回落到宿主当前会话。
+   */
+  private spillSessionId(preferred?: string): string {
+    if (preferred && preferred !== 'default') return preferred;
+    return this.collabSessionId(preferred);
+  }
+
+  /**
+   * v1.6 · 主 loop 的通信工具模式门。
+   *
+   * 之前 `MODE_CAPABILITIES` 只对子代理与 `guardCollabSend` 生效，
+   * 主智能体在专家模式仍能建群/派生群发；这里按同一张矩阵拦住。
+   * 关闭协作时直接放行（契约 C8：关闭态零变化）。
+   */
+  private isCommToolAllowed(name: string): boolean {
+    if (!isCommTool(name)) return true;
+    if (!readCollabConfig().enabled) return true;
+    return canUseCommTool(name, this.effectiveCollabMode(), 'main');
+  }
+
   /** 推送团队列表快照（组织架构视图数据源） */
   private pushTeams(sessionId: string): void {
     const store = this.teamStore;
@@ -2721,12 +2928,122 @@ export class DualMindChatPanel {
    */
   private effectiveCollabMode(): 'qa' | 'expert' | 'team' {
     const cfg = readCollabConfig();
+    // v1.6 · override 残留兑底：不再有执行中团队时忽略 team override，
+    // 避免团队结束后宿主长期停留在 team 模式。
+    const override = this.collabModeOverride === 'team' && !this.hasExecutingTeam()
+      ? null
+      : this.collabModeOverride;
     return resolveEffectiveCollabMode({
-      override: this.collabModeOverride,
+      override,
       runtime: this.runtimeCollabMode,
       enabled: cfg.enabled,
       configMode: cfg.mode,
     });
+  }
+
+  /**
+   * v1.6 · 当前会话是否有执行中的团队。
+   *
+   * 用于团队执行期间保留 team override（不让模式收窄把协作链路掐断）。
+   * v2.6 · 已不再用它拒绝降级——降级改为把成员转 `paused`（FR-1.4 R2）。
+   */
+  private hasExecutingTeam(): boolean {
+    try {
+      const sid = this.currentSession?.id ?? 'default';
+      return (this.teamStore?.list(sid) ?? []).some((t) => t.phase === 'executing');
+    } catch {
+      return false;
+    }
+  }
+  
+  /**
+   * v2.6 · 是否存在「还有在岗成员」的执行中团队。
+   *
+   * 与 `hasExecutingTeam` 的区别：切到专家模式后团队仍是 executing，但成员全部 `paused`。
+   * 这时再把模式强制回 team 等于把用户的显式选择抹掉（FR-1.4 R2），所以恢复 override
+   * 只应发生在「确实还有 active 成员」时。
+   */
+  private hasRunningTeamMembers(): boolean {
+    try {
+      const sid = this.currentSession?.id ?? 'default';
+      return (this.teamStore?.list(sid) ?? []).some(
+        (t) => t.phase === 'executing' && (t.members ?? []).some((m) => m.state === 'active'),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * v2.6 · 统一解析「可续跑的 agent」：先看全局续跑注册表，再看会话内的成员续跑表。
+   *
+   * 两处都查是为了让团队成员在团队存续期内始终可达（`continuableRegistry`
+   * 只保留 5 分钟，长任务里成员早就过期了）。
+   */
+  private findMemberResumer(agentId: string): {
+    readonly resume: (message: string) => Promise<{ summary: string; toolCalls: number }>;
+    readonly description: string;
+  } | undefined {
+    const entry = continuableRegistry.find(agentId);
+    if (entry) return { resume: entry.resume, description: entry.description };
+    const mine = this.memberResumers.get(agentId);
+    if (mine && mine.sessionId === (this.currentSession?.id ?? 'default')) {
+      return { resume: mine.resume, description: mine.description };
+    }
+    return undefined;
+  }
+
+  /**
+   * v2.6 · FR-1.4 R2：离开团队模式时把成员从 `active` 置为 `paused`（保留记录）。
+   *
+   * 对所有「执行中」的团队生效：一次可能有多个团队在跑（FR-13 多团队），
+   * 用户切走模式意味着它们都该停手。
+   *
+   * @returns 实际改动的成员数（0 = 无需提示）
+   */
+  private pauseActiveMembers(sessionId: string): number {
+    const store = this.teamStore;
+    if (!store) return 0;
+    let changed = 0;
+    try {
+      for (const team of store.list(sessionId)) {
+        if (team.phase !== 'executing') continue;
+        const r = pauseTeamMembers(team);
+        if (r.changed > 0) {
+          store.save(r.team, Date.now());
+          changed += r.changed;
+        }
+      }
+      if (changed > 0) this.pushTeams(sessionId);
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'pauseActiveMembers failed');
+    }
+    return changed;
+  }
+  
+  /**
+   * v2.6 · FR-1.4 R2 / AC-1.4.2：切回团队时把 `paused` 成员恢复为 `active`。
+   *
+   * `pending` 成员不动：它们还没被创建过，恢复后仍等 Leader 派发。
+   */
+  private resumePausedMembers(sessionId: string): number {
+    const store = this.teamStore;
+    if (!store) return 0;
+    let changed = 0;
+    try {
+      for (const team of store.list(sessionId)) {
+        if (team.phase !== 'executing') continue;
+        const r = resumeTeamMembers(team);
+        if (r.changed > 0) {
+          store.save(r.team, Date.now());
+          changed += r.changed;
+        }
+      }
+      if (changed > 0) this.pushTeams(sessionId);
+    } catch (e) {
+      log.warn({ err: String(e), sessionId }, 'resumePausedMembers failed');
+    }
+    return changed;
   }
 
   /**
@@ -2942,12 +3259,31 @@ export class DualMindChatPanel {
    * 只数 `worker`，Leader 不计；已终止但未移除的成员仍计入（防止不断建完再建绕过上限）。
    * 关闭态/非 team 模式一律放行（零变化）。
    */
-  private guardCollabSpawn(): { allowed: boolean; reason?: string } {
+  private guardCollabSpawn(info?: { readonly subagentType?: string }): { allowed: boolean; reason?: string } {
     try {
       if (!readCollabConfig().enabled) return { allowed: true };
       const mode = this.effectiveCollabMode();
       if (mode === 'qa') {
         return { allowed: false, reason: '当前为智能问答模式（只读），如需派发子智能体请切到专家/团队模式' };
+      }
+      // v2.6 · FR-1.4 R2：已暂停的成员不允许再被派发。
+      // 不做这道闸的话，专家模式（canSpawn=true）仍可把 paused 成员重新拉起来干活，
+      // 而它明明显示「已暂停」——状态机形同虚设。
+      if (info?.subagentType) {
+        const rec = this.resolveTeamMemberRecord({ subagentType: info.subagentType, description: '' });
+        if (rec?.state === 'paused') {
+          return {
+            allowed: false,
+            reason: `${rec.name} 已暂停（当前不是团队模式），切回团队模式后可继续派发`,
+          };
+        }
+      }
+      // v1.6 · 专家模式只允许临时**只读**子代理：Implement 会取回编辑工具
+      if (mode === 'expert' && info?.subagentType && isWriterSubagentType(info.subagentType)) {
+        return {
+          allowed: false,
+          reason: '专家模式只允许派临时只读子代理（Implement 可写，请切到团队模式）',
+        };
       }
       const sessionId = this.currentSession?.id ?? 'default';
       const teams = this.teamStore?.list(sessionId) ?? [];
@@ -2956,8 +3292,10 @@ export class DualMindChatPanel {
       // v2.1.6 · 计口径分两种：
       // - 团队模式：只数已开启的成员（`active`）；
       // - 专家模式（通常无团队）：用可继续子代理在册数 —— 否则“数量上限”在专家模式形同虚设。
+      // v2.6 · paused 成员仍在「已创建」之列，必须计入上限：
+      // 只数 active 的话「切专家 → 派满临时子代理 → 切回团队 → 再派满」就能翻倍。
       const currentCount = team
-        ? (team.members ?? []).filter((m) => m.state === 'active').length
+        ? (team.members ?? []).filter((m) => m.state !== 'pending').length
         : continuableRegistry.listActive().length;
       const cfg = readCollabConfig();
       const verdict = guardCreateSubAgent({
@@ -2994,6 +3332,15 @@ export class DualMindChatPanel {
       const team = this.teamStore?.list(sessionId).find((t) => t.phase === 'executing');
       const memberIds = (team?.members ?? []).map((m) => m.id);
       const senderIsLeader = from === 'leader' || from === 'main' || from === '主智能体';
+      // v1.6 · 模式能力门：专家模式 = 单专家、无协作（FR-11.1 R1 / FR-11.2 R1）。
+      // 没有这道门，§MODE_CAPABILITIES 的 canDirectMessage/canGroup 只对子代理生效，
+      // 主智能体在专家模式仍能建群/互发消息，文档与实现就对不上。
+      if (!canUseCommTool('send_message', mode, senderIsLeader ? 'main' : 'worker')) {
+        return {
+          allowed: false,
+          reason: '当前模式不允许智能体间通信（专家模式无协作；如需团队协作请切到团队模式）',
+        };
+      }
       // v2.3.10 · 群聊目标：仍限 Leader，但**不再提前放行** —— 后面的频率/去重/防震荡照样生效
       const isGroupTarget = to.startsWith('group--');
       if (isGroupTarget && !senderIsLeader) {
@@ -3011,6 +3358,15 @@ export class DualMindChatPanel {
       const LEADER_ALIASES = new Set(['leader', 'main', '主智能体']);
       if (team) LEADER_ALIASES.add(team.leaderId);
       const isLeaderRecipient = LEADER_ALIASES.has(to);
+
+      // v2.6 · FR-1.4 R2：被暂停的成员不接收新消息。
+      // 不拦的话，专家模式下仍能 resume 一个「已暂停」的成员，状态机形同虚设。
+      if (isMemberPaused(team, to)) {
+        return {
+          allowed: false,
+          reason: `${to} 已暂停（当前不是团队模式），切回团队模式后可继续派发`,
+        };
+      }
 
       // v2.1.3 · 对聊刹车：挂起中的一对直接拒（避免刷屏，设计 §6.6）
       if (!senderIsLeader || !isLeaderRecipient) {
@@ -3068,6 +3424,60 @@ export class DualMindChatPanel {
     } catch (e) {
       log.warn({ err: String(e) }, 'guardCollabSend failed; allow');
       return { allowed: true };
+    }
+  }
+
+  /**
+   * v1.6 · 反查团队成员的写作用域。
+   *
+   * **首选从 subagentType 反解成员序号**：`memberAgentName` 生成的是
+   * `team<key>-expert<N>`，N 就是 `plan.members` 的下标，与物化顺序一致。
+   * 用 description 模糊匹配会把 A 的 scope 发给 B（空 role 时 includes('') 恒真），
+   * 所以只作为兑底，且要求 name/role 非空、role 长度 ≥ 2。
+   *
+   * 未匹配 / 成员无 scope → `undefined`（只读）。
+   */
+  private resolveMemberWriteScope(info: {
+    readonly subagentType?: string;
+    readonly description?: string;
+  }): readonly string[] | undefined {
+    const hit = this.resolveTeamMemberRecord(info);
+    // v2.6 · 暂停中的成员一律不给写权限（即使派发闸被绕过，也退化为只读）
+    if (!hit || hit.state === 'paused') return undefined;
+    return hit.scope && hit.scope.length > 0 ? hit.scope : undefined;
+  }
+
+  /**
+   * v2.6 · 把一次派发解析成「团队成员记录」（成员身份 + 作用域的唯一真源）。
+   *
+   * 为什么不复用 description 匹配：role 为空串时 `includes('')` 恒真、role 互为子串
+   * 时按数组顺序命中，会把 A 的 scope 发给 B。这里只用 `-expert<N>` 反解下标，
+   * 且要求团队前缀精确命中；任一步不成立就返回 `undefined`（fail-closed）。
+   */
+  private resolveTeamMemberRecord(info: {
+    readonly subagentType?: string;
+    readonly description?: string;
+  }): TeamMemberRecord | undefined {
+    try {
+      const sessionId = this.currentSession?.id ?? 'default';
+      const teams = (this.teamStore?.list(sessionId) ?? []).filter((t) => t.phase === 'executing');
+      if (teams.length === 0) return undefined;
+
+      const subagentType = String(info.subagentType ?? '').trim();
+      const idx = memberIndexFromAgentName(subagentType);
+      if (idx === undefined) return undefined;
+
+      const prefix = /^(team[a-z0-9]+)-expert\d+$/i.exec(subagentType)?.[1]?.toLowerCase();
+      if (!prefix) return undefined;
+
+      // 必须精确命中团队；**不** fallback 到 teams[0]（否则会把别的团队的 scope 发出去）
+      const team = teams.find(
+        (t) => memberAgentName(t.teamId, 1).replace(/-expert1$/i, '').toLowerCase() === prefix,
+      );
+      if (!team) return undefined;
+      return (team.members ?? [])[idx];
+    } catch {
+      return undefined;
     }
   }
 
@@ -3270,16 +3680,25 @@ export class DualMindChatPanel {
         } catch (e) {
           log.warn({ err: String(e), teamId }, 'delete leader thread failed');
         }
+        const rootForSpill = getPrimaryRootPath();
         for (const t of threads.listThreads(sessionId)) {
           if (!t.participants.some((p) => involved.has(p.id))) continue;
           threads.deleteThread(t.threadKey);
           // 沉淀水位与线程同生命周期，否则重建同名团队会继承旧水位
           clearSedimentedSeq(db, t.threadKey);
+          // v2.4.0 · 连同本地缓冲缓存一起删，避免重建同名线程时秒开出旧内容
+          if (rootForSpill) {
+            void purgeSpill(threadSpillPath(rootForSpill, sessionId, t.threadKey))
+              .catch(() => { /* 缓存删除失败不影响业务 */ });
+          }
         }
         clearProgressSnapshot(db, teamId);
       }
 
       this.lastProgress.delete(teamId);
+      // v2.6 · 成员的续跑回调必须随团队删除一起失效：
+      // 否则用户还能在被删成员的窗口里发言，真的会再跑一次子代理（消耗 token）。
+      for (const m of team.members ?? []) this.memberResumers.delete(m.id);
       store.delete(teamId);
       // v2.3.10 · 连带清掉该团队物化出来的成员专家目录（否则工作区残留过期定义）
       this.removeTeamMemberAgents(teamId);
@@ -3287,6 +3706,9 @@ export class DualMindChatPanel {
       this.recordWorkEvent(sessionId, 'phase_change', {
         teamId, from: team.phase, to: 'deleted', name: team.name,
       });
+      // v1.6 · 团队被删后如果已无执行中团队，释放 team override
+      // v2.6 · 改判「是否还有 active 成员」：成员全暂停时不应再把模式强制回 team
+      this.collabModeOverride = this.hasRunningTeamMembers() ? 'team' : null;
       this.pushTeams(sessionId);
       log.info({ sessionId, teamId }, 'team deleted');
     } catch (e) {
@@ -3333,8 +3755,13 @@ export class DualMindChatPanel {
     this.planningAwaitingPlan = true;
     void this.startTask(
       '可以开始组建了。请根据本会话已确认的需求，输出**组织架构方案 JSON**（只输出 JSON，不要解释、不要 markdown 围栏）：\n' +
-      '{"rationale":"分组依据（一句话）","parallelism":2,"members":[{"name":"Agent-1","role":"角色","duty":"职责","reason":"为什么需要它而不是主智能体兼任"}]}\n' +
-      `硬约束：成员数 1–${maxSub}；角色不可重叠；宁可少而精（2 个真并行优于 5 个互相等待）。`,
+      '{"rationale":"分组依据（一句话）","parallelism":2,"members":[{"name":"Agent-1","role":"角色","duty":"职责","reason":"为什么需要它而不是主智能体兼任","capabilities":["agent","planner","debugger"],"goal":"本轮目标","initialTask":"首批任务","scope":["src/module-a","src/module-b/*.ts"]}]}\n' +
+      `硬约束：成员数 1–${maxSub}；角色不可重叠；宁可少而精（2 个真并行优于 5 个互相等待）。\n` +
+      '写作用域 `scope` 是**相对工作区根**的目录或 glob（如 "src/core"、"src/**/*.ts"）；' +
+      '不写或空数组 = 该成员只读（所有写操作由你执行）。只把该成员真正需要改的路径放进去，' +
+      '不要写 "**" 或 "/"（那是全工作区写权限）。',
+      undefined,
+      { origin: 'system' },
     ).catch((e) => {
       log.warn({ err: String(e) }, 'team planning task failed');
     });
@@ -3558,9 +3985,19 @@ export class DualMindChatPanel {
       });
       return;
     }
+
+    // v2.4.1 · 主智能体 = 主对话：**不**建 dm--user--<leaderId> 镜像窗口。
+    // Leader 只有一条输出流（主对话区），把它当普通会话打开会整体替掉 Composer，
+    // 协作模式（专家/团队）、模式选择器、草稿随之消失——用户看到的就是
+    // “切回主智能体后发送窗口没还原”。这里只回一个空 threadKey 让前端回主对话。
+    if (isLeader) {
+      this.post({ type: 'open_thread', threadKey: '' });
+      return;
+    }
+
     const name = agentName
       || (team?.members ?? []).find((m) => m.id === agentId)?.name
-      || (isLeader ? (team?.name ?? '主智能体') : agentId);
+      || agentId;
 
     try {
       const threadKey = deriveThreadKey({
@@ -3576,7 +4013,7 @@ export class DualMindChatPanel {
         mode: this.effectiveCollabMode(),
         participants: [
           { id: 'user', name: '我', type: 'human' },
-          { id: agentId, name, type: 'agent', role: isLeader ? 'main' : 'worker' },
+          { id: agentId, name, type: 'agent', role: 'worker' },
         ],
         now,
       });
@@ -3702,18 +4139,37 @@ export class DualMindChatPanel {
     if (isLeaderId(peer)) {
       this.enqueueLeaderSteering(sid, threadKey, msgId, body, now);
       // v2.3.11 · 只在“本轮由该 DM 窗口发起”时把回复镜像回去，避免每轮灌一遍主对话
-      this.pendingLeaderDmMirror = threadKey;
+      // v2.6 · 用队列：多个窗口先后发言时各自都要拿到镜像
+      if (!this.pendingLeaderDmMirrors.some((x) => x.threadKey === threadKey)) {
+        this.pendingLeaderDmMirrors.push({ sessionId: sid, threadKey });
+      }
       // v2.3.9 · Leader 空闲时邮箱不会被消费，必须踢一轮，否则用户“发了没反应”
       this.wakeLeaderIfIdle('你在对话窗口收到一条用户消息，请处理。');
     } else {
-      const entry = continuableRegistry.find(peer);
+      // v2.6 · FR-1.4 R2：暂停中的成员不接收消息
+      if (isMemberPaused(team, peer)) {
+        this.post({
+          type: 'team_feedback_result',
+          payload: {
+            teamId: team?.teamId ?? '',
+            action: 'hold',
+            reason: '该成员已暂停（当前不是团队模式），切回团队后可继续对话',
+          },
+        });
+        this.pushThreads(sid);
+        this.handleGetThreadMessages(threadKey);
+        this.pushCollabInbox(sid);
+        return;
+      }
+      // v2.6 · 用统一解析：长任务里 registry 的 5 分钟窗口早过了，但成员仍可达
+      const entry = this.findMemberResumer(peer);
       if (!entry) {
         this.post({
           type: 'team_feedback_result',
           payload: {
             teamId: team?.teamId ?? '',
             action: 'hold',
-            reason: '该成员当前不在可续跑状态（本轮已结束或尚未创建），消息已存但不会立即处理',
+            reason: '该成员尚未创建（方案已批准但还没派发过），消息已存但不会立即处理',
           },
         });
       } else {
@@ -3766,40 +4222,41 @@ export class DualMindChatPanel {
     if (!db || !readCollabConfig().enabled) return;
     // v2.3.11 · 只在“本轮由该 DM 窗口发起”时镜像（一次性），
     // 否则主对话每聊一轮就往 DM 窗口灌一条，未读永远清不掉。
-    const expected = this.pendingLeaderDmMirror;
-    this.pendingLeaderDmMirror = undefined;
-    if (!expected) return;
+    // v2.6 · 队列里可能有多个窗口；只取**本会话**的，其余留给它们自己的收尾。
+    const targets = this.pendingLeaderDmMirrors.filter((x) => x.sessionId === sessionId);
+    this.pendingLeaderDmMirrors = this.pendingLeaderDmMirrors.filter((x) => x.sessionId !== sessionId);
+    if (targets.length === 0) return;
     try {
       const threads = new ThreadStore(db);
-      const thread = threads.getThread(expected);
-      if (!thread || thread.sessionId !== sessionId) return;
-      const leader = thread.participants.find((p) => p.role === 'main');
-      if (!leader) return;
-      const threadKey = expected;
-
       const text = this.lastAssistantText(sessionId);
       if (!text || !text.trim()) return;
-      const last = threads.getMessages(threadKey, {
-        afterSeq: Math.max(0, thread.seq - 1),
-        limit: 1,
-      })[0];
-      // 上一条已是 Leader 自己且文本相同才跳过（重复回复同一句仍应落窗）
-      if (last?.sender.id === leader.id && last.content.text === text) return;
+      for (const { threadKey } of targets) {
+        const thread = threads.getThread(threadKey);
+        if (!thread || thread.sessionId !== sessionId) continue;
+        const leader = thread.participants.find((p) => p.role === 'main');
+        if (!leader) continue;
+        const last = threads.getMessages(threadKey, {
+          afterSeq: Math.max(0, thread.seq - 1),
+          limit: 1,
+        })[0];
+        // 上一条已是 Leader 自己且文本相同才跳过（重复回复同一句仍应落窗）
+        if (last?.sender.id === leader.id && last.content.text === text) continue;
 
-      const now = Date.now();
-      threads.appendMessage({
-        threadKey,
-        messageId: `msg-l-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-        ts: now,
-        sender: { id: leader.id, name: leader.name, type: 'agent', role: 'main' },
-        recipientIds: [],
-        kind: 'text',
-        content: { text },
-        delivery: { priority: 'P1', requiresReply: false },
-      });
+        const now = Date.now();
+        threads.appendMessage({
+          threadKey,
+          messageId: `msg-l-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          ts: now,
+          sender: { id: leader.id, name: leader.name, type: 'agent', role: 'main' },
+          recipientIds: [],
+          kind: 'text',
+          content: { text },
+          delivery: { priority: 'P1', requiresReply: false },
+        });
+        // 若该窗口正开着，顺带刷新；没开时前端会忽略
+        this.handleGetThreadMessages(threadKey);
+      }
       this.pushThreads(sessionId);
-      // 若该窗口正开着，顺带刷新；没开时前端会忽略
-      this.handleGetThreadMessages(threadKey);
     } catch (e) {
       log.warn({ err: String(e), sessionId }, 'mirrorAssistantReplyToLeaderThread failed');
     }
@@ -3824,7 +4281,7 @@ export class DualMindChatPanel {
       return;
     }
     this.taskStarting = true;
-    void this.startTask(nudge)
+    void this.startTask(nudge, undefined, { origin: 'system' })
       .catch((e) => {
         log.warn({ err: String(e) }, 'wakeLeaderIfIdle: startTask failed');
       })
@@ -3994,6 +4451,9 @@ export class DualMindChatPanel {
           name: m.name,
           role: m.role,
           state: 'pending' as const,
+          // v1.6 · 受限写：作用域跟着方案走（缺省 = 只读）
+          ...(m.scope && m.scope.length > 0 ? { scope: m.scope } : {}),
+          ...(m.goal ? { goal: m.goal } : {}),
         })),
       };
       store.save(approvePlan(withMembers), Date.now());
@@ -4040,7 +4500,14 @@ export class DualMindChatPanel {
       const roster = approved.members.map((m, i) => {
         const spec = byName.get(m.name);
         const type = spec ? spec.agentName : 'Research';
-        return `${i + 1}. subagent_type="${type}"  description="${m.name} — ${m.role}"：${m.duty}`;
+        // v1.6 · 把目标/首批任务/写作用域写进派发清单：成员是 fresh 上下文，
+        // 不写进 prompt 就等于没分配。
+        const hints = [
+          m.goal ? `目标：${m.goal}` : '',
+          m.initialTask ? `首批任务：${m.initialTask}` : '',
+          m.scope && m.scope.length > 0 ? `可写：${m.scope.join('、')}` : '只读',
+        ].filter(Boolean).join('；');
+        return `${i + 1}. subagent_type="${type}"  description="${m.name} — ${m.role}"：${m.duty}${hints ? `（${hints}）` : ''}`;
       }).join('\n');
       void this.startTask(
         `方案 v${approved.version} 已批准。请用 Agent 工具在同一轮并行派发 ${approved.members.length} 个团队成员：\n` +
@@ -4050,11 +4517,14 @@ export class DualMindChatPanel {
         '- `description` 必须写成 `<成员名> — <角色>`（例：“支付拆分 — 后端工程师”）：系统靠它把成员从「计划中」绑定到真实 agent。\n' +
         '- `prompt` 写明本轮要交的产物与需要的上下文；子代理看不到本对话，必须自带全部上下文。\n' +
         '- **不要用 `create_agent`**：它只写 AGENT.md 模板，不会派发任何智能体（这一步系统已经替你做完了）。',
+        undefined,
+        { origin: 'system' },
       ).catch((e) => {
         log.warn({ err: String(e) }, 'team create-subagents task failed');
       }).finally(() => {
-        // 只在本轮任务内生效，结束后立刻恢复，避免污染后续对话
-        this.collabModeOverride = null;
+        // v1.6 · 团队仍在执行时**不能**清空 override：否则第二轮起
+        // effectiveCollabMode() 回到 UI 的 expert，成员通信/汇报被整体收窄。
+        if (!this.hasExecutingTeam()) this.collabModeOverride = null;
       });
       return;
     }
@@ -4384,6 +4854,10 @@ export class DualMindChatPanel {
         this.replayPendingInteractions();
         // 首次打开尝试自动恢复最近 session
         this.tryRestoreLatestSession();
+        // v2.6 · webview 重载后恢复暂停横幅（宿主仍持有暂停上下文）
+        if (this.pausedContext) {
+          this.post({ type: 'task_paused', paused: true, queued: this.pausedContext.queue.length });
+        }
         // v2.1 · 重启恢复：上次任务是否被硬中断（只提示，不自动续跑）
         void this.checkInflightInterruption();
         // v2.1 · @ 义务超时扫描：启动时补一次（不再只靠侧栏拉数据时触发，也不加定时器）
@@ -4393,12 +4867,19 @@ export class DualMindChatPanel {
         break;
 
       case 'send_user_input':
+        // FR-10.2 R3 · 暂停期间不新开任务：消息只入队，等「继续」时一并消费
+        if (this.pausedContext) {
+          this.enqueueWhilePaused(msg.text, msg.images);
+          break;
+        }
         // AC-2.7.5：直接说「可以开始组建了」等同点击按钮。
         // 只在 requirement 阶段生效，避免执行中误触。
         if (this.tryStartPlanningByText(msg.text)) break;
         // v2.3.6 · planning 阶段打字“可以 / 不要前端”等同卡片按钮（之前完全没接）
         if (this.tryHandlePlanFeedbackByText(msg.text)) break;
-        this.startTask(msg.text, msg.images).catch((e) => {
+        // v1.6 · 用户新输入 = 新的轮次：重新允许一次收尾兜底续跑
+        this.mailboxResumeUsed = false;
+        this.startTask(msg.text, msg.images, { origin: 'user' }).catch((e) => {
           const err = toAgentError(e);
           log.error({ code: err.code, msg: err.message }, 'startTask failed');
         });
@@ -4423,6 +4904,23 @@ export class DualMindChatPanel {
         } catch {
           /* ignore */
         }
+        break;
+
+      case 'pause_task':
+        // FR-10.1 R1 · 打断 = 本轮结束后暂停（不硬杀工具）
+        this.pauseTask();
+        break;
+
+      case 'resume_task':
+        this.resumeTask().catch((e) => {
+          log.error({ err: String(e) }, 'resume_task failed');
+        });
+        break;
+
+      case 'terminate_task':
+        this.terminateTask().catch((e) => {
+          log.error({ err: String(e) }, 'terminate_task failed');
+        });
         break;
 
       case 'open_settings':
@@ -4517,6 +5015,56 @@ export class DualMindChatPanel {
         this.handleSendThreadMessage(msg.threadKey, msg.text);
         break;
 
+      case 'save_thread_spill': {
+        // v2.4.0 · webview 淘汰的内存条目落盘（失败静默：缓存不影响主链路）
+        // v2.4.2 · 异步写 + per-file 串行队列；归属会话优先用前端真实 id
+        // （在途消息可能属于已经切走的会话）
+        const root = getPrimaryRootPath();
+        if (root && msg.messages?.length) {
+          const sid = this.spillSessionId(msg.sessionId);
+          const file = threadSpillPath(root, sid, msg.threadKey);
+          void appendSpill(file, msg.messages).catch((e) => {
+            log.warn({ err: String(e), file }, 'appendSpill failed');
+          });
+          // v2.4.2 · 运行期预算兜底：不注册定时器（C6），用写入计数触发
+          this.spillWriteCount++;
+          if (this.spillWriteCount % 500 === 0) {
+            void gcSpill(root).catch(() => { /* 缓存维护失败不影响主链 */ });
+          }
+        }
+        break;
+      }
+      
+      case 'load_thread_spill': {
+        // v2.4.0 · 内存无缓冲时读回落盘缓存，先把最近一页画出来
+        // v2.4.2 · 块读（与文件总大小无关）；回包带 sessionId 供前端校验
+        const root = getPrimaryRootPath();
+        const threadKey = msg.threadKey;
+        const sid = this.spillSessionId(msg.sessionId);
+        const load = root
+          ? readTail(threadSpillPath(root, sid, threadKey))
+          : Promise.resolve([] as unknown[]);
+        void load
+          .then((messages) => {
+            this.post({
+              type: 'thread_spill',
+              threadKey,
+              sessionId: sid,
+              messages: messages as never,
+            });
+          })
+          .catch((e) => {
+            log.warn({ err: String(e), threadKey }, 'readTail failed');
+            this.post({
+              type: 'thread_spill',
+              threadKey,
+              sessionId: sid,
+              messages: [] as never,
+            });
+          });
+        break;
+      }
+
       case 'team_create':
         // v2.3.1 · 写侧先保证有真会话（否则团队会落到 'default' 桶）
         // v2.3.5 · 加上 catch：写失败/存储降级时必须告知用户，不能变成“点了没反应”
@@ -4609,9 +5157,40 @@ export class DualMindChatPanel {
         break;
 
       case 'collab_mode_switch':
-        // v2.1.2 · 协作模式（qa/expert/team）—— 决定 can() 矩阵与发送守卫。
+        // v2.1.2 · 协作模式（qa/expert/team）—— 决定 can() 矩阵与发送守卫 。
         // 与 set_mode 正交：工作模式管工具白名单，协作模式管能力矩阵。
-        this.runtimeCollabMode = msg.mode;
+        // v2.6 · FR-1.4 R2：团队执行中**不再拒绝降级** —— 切到专家时成员转 `paused`
+        // 但保留（AC-1.4.1），切回团队再恢复（AC-1.4.2）。
+        if (msg.mode === 'team') {
+          const resumed = this.resumePausedMembers(this.currentSession?.id ?? 'default');
+          this.runtimeCollabMode = 'team';
+          if (resumed > 0) {
+            this.post({
+              type: 'team_feedback_result',
+              payload: {
+                teamId: '',
+                action: 'hold',
+                reason: `已切回团队模式：${resumed} 个成员恢复为「进行中」`,
+              },
+            });
+          }
+        } else {
+          const paused = this.pauseActiveMembers(this.currentSession?.id ?? 'default');
+          this.runtimeCollabMode = msg.mode;
+          // 用户显式选择必须生效：`collabModeOverride` 是「团队创建/执行」留下的强制覆盖，
+          // 不清掉会把用户选的专家模式又拽回 team（行为上等于“拒绝降级”）。
+          if (this.collabModeOverride === 'team') this.collabModeOverride = null;
+          if (paused > 0) {
+            this.post({
+              type: 'team_feedback_result',
+              payload: {
+                teamId: '',
+                action: 'hold',
+                reason: `已切到 ${msg.mode} 模式：${paused} 个成员已暂停（记录保留），可随时切回团队继续`,
+              },
+            });
+          }
+        }
         log.info({ mode: msg.mode }, 'collab mode switched by user');
         break;
 
@@ -4922,6 +5501,8 @@ export class DualMindChatPanel {
   }
 
   private handleNewSession(): void {
+    // v2.6 · 暂停态属于旧会话：先按「终止」落盘（未消费消息标记已降级）
+    this.dropPausedTaskOnSessionChange();
     // P0 · 记忆自动提炼：旧会话结束前触发 onSessionEnd
     const memManager = this.memoryManager;
     const oldSessionMessages = this.currentSession?.messages;
@@ -4959,18 +5540,52 @@ export class DualMindChatPanel {
    */
   private resetCollabRuntimeState(): void {
     this.antiOscillation.reset();
+    // v2.6 · 成员续跑回调按会话归属，切会话必须清（旧会话的成员不属于新会话）
+    this.memberResumers.clear();
+    // 写锁同理：旧会话残留的 owner 会挡住新会话同名文件
+    this.writeLocks.reset();
     this.outboundCounter.reset();
     this.lastObligationSweepAt = 0;
     this.lastProgress.clear();
     this.progressReportedForTask = false;
     this.lastInboxTotal = -1;
-    this.pendingLeaderDmMirror = undefined;
+    this.pendingLeaderDmMirrors = [];
     this.taskStarting = false;
+    // v1.6 · 模式覆盖是会话内的临时态：切会话/清历史必须复位
+    this.collabModeOverride = null;
+    this.mailboxResumeUsed = false;
+  }
+
+  /**
+   * FR-10.2 R2 · 加载会话时收口「暂停中｜未消费」残留。
+   *
+   * 暂停态是进程内的：宿主重启后这些消息再也不可能被继续消费，留在原地会让模型
+   * 把它们当成普通用户指令（用户以为已经执行过）。统一改标为已降级并落库。
+   */
+  private reconcilePausedQueueOnLoad(session: StoredSession): StoredSession {
+    let changed = 0;
+    const messages = session.messages.map((m) => {
+      if (typeof m.content !== 'string' || !m.content.startsWith(PAUSED_QUEUE_PREFIX)) return m;
+      changed += 1;
+      return { ...m, content: m.content.replace(PAUSED_QUEUE_PREFIX, PAUSED_ORPHAN_PREFIX) };
+    });
+    if (changed === 0) return session;
+    const next: StoredSession = { ...session, messages, updatedAt: Date.now() };
+    void this.sessionStore.saveSession(next).catch((e) => {
+      log.warn({ err: String(e), sessionId: session.id }, 'reconcilePausedQueueOnLoad save failed');
+    });
+    log.info({ sessionId: session.id, count: changed }, 'paused queue reconciled to degraded on load');
+    return next;
   }
 
   private async handleLoadSession(sessionId: string): Promise<void> {
-    const s = this.sessionStore.getSession(sessionId);
-    if (!s) return;
+    const loaded = this.sessionStore.getSession(sessionId);
+    if (!loaded) return;
+    // v2.6 · 暂停态属于旧会话：先按「终止」落盘（未消费消息标记已降级）
+    this.dropPausedTaskOnSessionChange();
+    // FR-10.2 R2 · 宿主重启后没有内存暂停态，会话里残留的「暂停中｜未消费」
+    // 没有任何人能继续消费，必须改标成「已降级」而不是伪装成普通用户消息。
+    const s = this.reconcilePausedQueueOnLoad(loaded);
     // P0 · 记忆自动提炼：切换会话前对旧会话触发 onSessionEnd
     const memManager = this.memoryManager;
     const oldSessionMessages = this.currentSession?.messages;
@@ -5020,6 +5635,10 @@ export class DualMindChatPanel {
     // `history` 是整体替换消息流的，之前捕获时推的卡片会被它冲掉。
     // 所以这里在 history 之后，直接按 DB 里的 team.plan 重推一张。
     this.restorePlanCard(s.id);
+    // v1.6 · 重载/切回有执行中团队的会话时恢复 team override，
+    // 否则第二轮起成员通信/汇报会被 UI 的 expert 模式收窄
+    // v2.6 · 但成员全部暂停（用户主动切到专家）时不恢复，否则等于拒绝降级
+    this.collabModeOverride = this.hasRunningTeamMembers() ? 'team' : null;
     // Phase 3 · 恢复会话时重新推送 diff 数据，让 ChangeSummary 和 inline decorations 重建
     void this.restoreDiffsForSession(s);
 
@@ -5045,10 +5664,42 @@ export class DualMindChatPanel {
     }
   }
 
+  /**
+   * v2.4.2 · 启动时的本地缓冲缓存维护（不注册定时器 —— 契约 C6）。
+   *
+   * 1. `gcSpill`：清压缩残留（崩溃留下的 *.tmp）并按总预算淘汰最久未用；
+   * 2. 把 `default/` 孤儿目录并入真实会话 —— 2.3.1 之前 UI 在无会话时
+   *    用 'default' 兑底，那批缓存不迁移就永远读不到。
+   */
+  private maintainSpillCache(): void {
+    const root = getPrimaryRootPath();
+    if (!root) return;
+    void gcSpill(root)
+      .then(async (res) => {
+        if (res.deletedFiles > 0) log.info(res, 'thread spill gc');
+        let sessionId: string | undefined;
+        try {
+          sessionId = this.currentSession?.id ?? this.sessionStore.listSessions()[0]?.id;
+        } catch {
+          sessionId = this.currentSession?.id;
+        }
+        if (!sessionId) return;
+        const moved = await migrateDefaultSpillDir(root, sessionId);
+        if (moved > 0) log.info({ sessionId, moved }, 'adopted default spill dir');
+      })
+      .catch((e) => log.warn({ err: String(e) }, 'spill cache maintenance failed'));
+  }
+
   private async handleDeleteSession(sessionId: string): Promise<void> {
     await this.sessionStore.deleteSession(sessionId);
     // v2.1 · 级联清理协作数据（v2.0.2 之前只删 sessions，其余五张表变孤儿行）
     this.purgeCollabSessionData(sessionId);
+    // v2.4.2 · 本地缓冲缓存跟着会话走，否则删除会话后目录永久残留
+    const root = getPrimaryRootPath();
+    if (root) {
+      void purgeSpill(sessionSpillDir(root, sessionId))
+        .catch((e) => log.warn({ err: String(e), sessionId }, 'purge spill dir failed'));
+    }
     if (this.currentSession?.id === sessionId) {
       this.handleNewSession();
     } else {
@@ -5090,6 +5741,8 @@ export class DualMindChatPanel {
 
   /** 清空所有会话历史 */
   private handleClearHistory(): void {
+    // v2.6 · 暂停态属于旧会话：先按「终止」落盘（未消费消息标记已降级）
+    this.dropPausedTaskOnSessionChange();
     // 终止当前任务
     this.taskLoop?.abort();
     this.taskLoop = null;
@@ -5124,6 +5777,14 @@ export class DualMindChatPanel {
       }
     } catch (e) {
       log.warn({ err: String(e) }, 'clear collab data failed');
+    }
+    // v2.4.2 · 清历史也要清本地缓冲缓存（否则重开旧窗口会秒开出已删会话的内容）
+    {
+      const root = getPrimaryRootPath();
+      if (root) {
+        void purgeSpill(spillRootDir(root))
+          .catch((e) => log.warn({ err: String(e) }, 'purge spill root failed'));
+      }
     }
     this.post({ type: 'history', messages: [] });
     this.pushSessionList();
@@ -5232,10 +5893,45 @@ export class DualMindChatPanel {
     return parts;
   }
 
-  private async startTask(userInput: string, images?: readonly string[]): Promise<void> {
+  private async startTask(
+    userInput: string,
+    images?: readonly string[],
+    /** v2.6 · 写「在飞标记」时用的原始任务头（续跑时传，普通发车不传） */
+    opts?: {
+      readonly originHead?: string;
+      /**
+       * FR-10.2 R3 · 这次发车的来源。
+       *
+       * `user` = 用户自己在输入框说的话（暂停时入队并落库）；
+       * `system` = 宿主内部 nudge / 方案派发 / 邮箱兜底（暂停时**不入队**：
+       * 它们如果被当成用户消息写进历史，恢复后就会出现用户从没说过的话）。
+       */
+      readonly origin?: 'user' | 'system';
+    },
+  ): Promise<void> {
     // P0-8 · 用户发了新消息 = 明确要求执行，清除任何陈旧的 abort 预约，
     // 避免上一轮遗留的 pendingAbort 误杀本次任务。
     this.pendingAbort = false;
+
+    // FR-10.2 R3 · 暂停中任何「发车」入口都只能入队，不能开新任务。
+    // 除了用户输入，DM 窗口发言（wakeLeaderIfIdle）、方案按钮、收尾续跑都会走到这里；
+    // 之前 startTask 会直接把 pausedContext 清掉，等于把积压消息与恢复入口一起丢掉。
+    if (this.pausedContext) {
+      if ((opts?.origin ?? 'system') === 'user') {
+        this.enqueueWhilePaused(userInput, images);
+      } else {
+        log.info({ len: userInput.length }, 'system-initiated task suppressed while paused');
+        this.post({
+          type: 'team_feedback_result',
+          payload: {
+            teamId: '',
+            action: 'hold',
+            reason: '任务已暂停：系统请求已挂起，请先点「继续」或「终止」',
+          },
+        });
+      }
+      return;
+    }
 
     const registry = getProviderRegistry();
     if (registry.list().length === 0) {
@@ -5272,10 +5968,7 @@ export class DualMindChatPanel {
       this.taskLoop.abort();
     }
 
-    // 清除暂停上下文（用户发了新消息而非点继续）
-    if (this.pausedContext) {
-      this.pausedContext = null;
-    }
+    // （暂停中的新输入已在函数入口被拦下并入队，这里不再需要"清除暂停上下文"）
 
     // W-UI2 · Bug fix：提前 ensure session，确保 tool_exec_start 时 currentSession 已存在
     // 以前 currentSession 在 persistCurrentSession（turn 结束后）才赋值，
@@ -5588,10 +6281,15 @@ export class DualMindChatPanel {
       await this.handlePlanDecision(planDecision, userInput);
     }
 
+    // v2.6 · 本次逻辑任务的身份（会话 + 任务 id）：运行中切会话、降级重建 loop 都不变
+    this.pendingIdentity = this.currentSession
+      ? { sessionId: this.currentSession.id, taskId: newSessionId() }
+      : undefined;
     // 传给 runWithProvider 的是剥离了 image_url 的 priorMessages 和纯文本 content
     const cleanPriorMessages: Message[] = hasImages ? stripImagesFromMessages(priorMessages) : priorMessages;
     // v2.1 · 下一次真正跑起来的任务需要写「在飞标记 + 早期落库」（只写一次）
     this.inflightPending = true;
+    this.pendingInflight = opts?.originHead ? { originHead: opts.originHead } : {};
     // v2.1.7 · 新任务重新计「本轮 Leader 是否上报过进度」
     this.progressReportedForTask = false;
     await this.runWithProvider(provider, effectiveUserInput, cleanPriorMessages, routeReason, effectiveImages, finalUserContent, modelOverride);
@@ -5605,9 +6303,19 @@ export class DualMindChatPanel {
     images?: readonly string[],
     /** B-P2-6 · 预构造好的 user content（含 clampImages 降维后的 DataURL），避免重复跳维 */
     preBuiltContent?: Message['content'],
-    /** W15.5 · 若非 undefined，TaskLoop 生命周期内所有轮次强制走该模型 id（reasoner） */
+    /** W15.5 · 若非 undefined，TaskLoop 生命周期内所有轮次强制走该模型 id （reasoner） */
     modelOverride?: string,
+    /** v2.6 · 任务身份（会话 + 任务 id）：fallback 递归时必须透传已解析的那份 */
+    identity?: { readonly sessionId: string; readonly taskId: string },
   ): Promise<void> {
+    // 本层 loop 的任务身份：后续所有落库 / 收尾 / 标记都以它为准
+    const taskIdentity =
+      identity ??
+      this.pendingIdentity ?? {
+        sessionId: this.currentSession?.id ?? '',
+        taskId: newSessionId(),
+      };
+    this.pendingIdentity = undefined;
     const workspaceRoot = getPrimaryRootPath();
     // W13.3-C · 历史图持续注入：
     // 轮证据标记
@@ -5725,6 +6433,8 @@ export class DualMindChatPanel {
       ...(readCollabConfig().enabled
         ? { onSafePoint: (turn: number) => this.drainAgentMailbox('leader', turn) }
         : {}),
+      // v2.6 · 轮结束落库：崩溃/断电时最多只丢当前这一轮（否则整轮丢光）
+      onTurnEnd: (turn: number) => this.onLoopTurnEnd(loop, turn),
       maxTurns,
       initialMessages: priorMessages.length > 0 ? priorMessages : undefined,
       // M3.8 · stale_todo 运行时提醒的数据源基线（session 已有待办）
@@ -5738,7 +6448,12 @@ export class DualMindChatPanel {
       // W15.4c · Inline Edit 时限制可用工具；否则走 mode + 档位过滤
       toolFilter: isInlineEdit
         ? (tool) => INLINE_EDIT_ALLOWED_TOOLS.has(tool.name)
-        : (tool) => isToolAllowedInMode(tool, this.modeManager.getCurrent(), toolsProfile),
+        : (tool) => (
+          // v1.6 · 协作启用时通信工具不受 tools.profile 限制：
+          // 默认 profile='core' 不含 send_message / group_*，否则团队模式根本发不出消息
+          isToolAllowedInMode(tool, this.modeManager.getCurrent(), toolsProfile)
+          || (readCollabConfig().enabled && isCommTool(tool.name))
+        ) && this.isCommToolAllowed(tool.name),
       // W8 · Context Management：根据当前 provider 的 contextWindow 动态压缩
       // M1-C · outputReserve 从 agent.maxTokens 推导；M5-A2 · 再按窗口夹取
       // （否则 8K 窗口 + 16K maxTokens 会算出负预算，让压缩永不触发）
@@ -5917,6 +6632,8 @@ export class DualMindChatPanel {
       }),
     });
     this.taskLoop = loop;
+    // v2.6 · 任务身份跟 loop 走（`taskIdentity` 在本层入口已解析）
+    this.loopIdentities.set(loop, taskIdentity);
     // v2.1 · 先写「在飞标记」+ 把本轮用户输入先落库：
     // 收尾落库（persistCurrentSession）只在 finally 执行，宿主被 kill 时本轮全部丢 失。
     this.beginInflightTask(loop, preBuiltContent ?? userInput);
@@ -6035,6 +6752,7 @@ export class DualMindChatPanel {
                 images,
                 undefined,
                 modelOverride,
+                taskIdentity,
               );
               return;
             }
@@ -6064,6 +6782,7 @@ export class DualMindChatPanel {
               images,
               undefined,
               fallbackOverride,
+              taskIdentity,
             );
             return;
           }
@@ -6097,6 +6816,7 @@ export class DualMindChatPanel {
                 images,
                 undefined,
                 fallbackOverride,
+                taskIdentity,
               );
               return;
             }
@@ -6120,6 +6840,7 @@ export class DualMindChatPanel {
                 images,
                 undefined,
                 modelOverride,
+                taskIdentity,
               );
               return;
             }
@@ -6145,6 +6866,7 @@ export class DualMindChatPanel {
                 images,
                 undefined,
                 fallbackOverride,
+                taskIdentity,
               );
               return;
             }
@@ -6192,6 +6914,7 @@ export class DualMindChatPanel {
             images,
             undefined,
             modelOverride,
+            taskIdentity,
           );
           return;
         }
@@ -6221,6 +6944,7 @@ export class DualMindChatPanel {
           images,
           undefined,
           fallbackOverride,
+          taskIdentity,
         );
         return;
       }
@@ -6252,6 +6976,7 @@ export class DualMindChatPanel {
               images,
               undefined,
               fallbackOverride,
+              taskIdentity,
             );
             return;
           }
@@ -6274,6 +6999,7 @@ export class DualMindChatPanel {
               images,
               undefined,
               modelOverride,
+              taskIdentity,
             );
             return;
           }
@@ -6298,6 +7024,7 @@ export class DualMindChatPanel {
               images,
               undefined,
               fallbackOverride,
+              taskIdentity,
             );
             return;
           }
@@ -6329,35 +7056,57 @@ export class DualMindChatPanel {
           );
         }
 
-        if (this.taskLoop === loop) this.taskLoop = null;
+        // v2.6 · 这个 loop 是否仍是被替换前的当前任务。
+        // 旧任务的收尾是异步的：用户 abort 后马上发了新任务时，`taskLoop` 已换人，
+        // 此时旧任务不得再动任何「属于当前任务」的状态（见下面 plan / checkpoint 两处）。
+        const stillCurrentTask = this.taskLoop === loop;
+        if (stillCurrentTask) this.taskLoop = null;
+        // 任务自己结束（含被 abort）时作废待生效的打断：否则下一条消息会被误暂停
+        if (this.pauseRequestedForLoop === loop) {
+          this.pauseRequestedForLoop = undefined;
+          log.info({ taskId: loop.taskId }, 'pause request dropped: task ended before turn boundary');
+        }
+        // v2.6 · 收尾一律以任务归属会话为准：任务被 abort（切会话/新建/清历史）
+        // 后 `currentSession` 已经不是它了，继续用 `currentSession` 会写错会话。
+        const ownerSessionId = this.loopIdentities.get(loop)?.sessionId ?? this.currentSession?.id ?? 'default';
+        const ownerSession =
+          this.currentSession?.id === ownerSessionId
+            ? this.currentSession
+            : this.sessionStore.getSession(ownerSessionId);
         log.info('runWithProvider finally: persisting session');
         await this.persistCurrentSession(loop);
         log.info('runWithProvider finally: session persisted');
         // v2.3.10 · 让“人↔Leader”窗口也能看到回复
-        this.mirrorAssistantReplyToLeaderThread(this.currentSession?.id ?? 'default');
+        this.mirrorAssistantReplyToLeaderThread(ownerSessionId);
         // v2.1 · 落库完成 → 清除在飞标记（下次启动不再提示「上次被中断」）
-        this.endInflightTask();
+        this.endInflightTask(loop);
         // v2.1 · 长程记忆：沉淀一条「任务连续性」记录（目标 / 改动文件 / 未完成项）
-        void this.sedimentTaskContinuity(loop);
+        void this.sedimentTaskContinuity(loop, ownerSessionId);
         // v2.1 · 协作线程沉淀：任务结束即视为静默（idleMs=0），立即结算
-        void this.sedimentCollabThreads(this.currentSession?.id ?? 'default', 0);
+        void this.sedimentCollabThreads(ownerSessionId, 0);
         // v2.1 · @ 义务超时扫描：任务收尾时补一次（覆盖「没人打开侧栏」的场景）
-        this.sweepExpiredObligations(this.currentSession?.id ?? 'default');
+        this.sweepExpiredObligations(ownerSessionId);
         // v2.1.4 · 邮箱清理：收尾时再清一次（事件驱动，无定时器）
         this.gcCollabMailbox();
         // v2.1.7 · 进度兜底（Leader 未上报时告知用户本轮结束）
-        this.finalizeTeamProgress();
+        // v2.6 · 只在归属会话仍是当前会话时兜底：任务被 abort 后用户已切走，
+        // 这里替新会话的团队补一条「本轮结束」属于串台。
+        if (this.currentSession?.id === ownerSessionId) this.finalizeTeamProgress();
         // v2.3.2 · 方案出炉即入库并推卡片（否则用户看不到可批准的卡片）
-        // v2.3.5 · 只有“开始组建”那一轮解析失败才提示，普通问答不再弹错误
-        this.capturePlanFromAssistant(this.currentSession?.id ?? 'default', {
-          announce: this.planningAwaitingPlan,
+        // v2.3.5 · 只有“开始组建”那一轮解析失败才提示，普通问答不再弹错 误
+        // v2.6 · 方案仍按归属会话入库，但「是否提示」和「清标记」只属于当前任务：
+        // 旧任务收尾把标记清掉，会让新任务那轮的解析失败静默无声。
+        this.capturePlanFromAssistant(ownerSessionId, {
+          announce: stillCurrentTask && this.planningAwaitingPlan,
         });
-        this.planningAwaitingPlan = false;
+        if (stillCurrentTask) this.planningAwaitingPlan = false;
         // Checkpoint：任务结束后落盘（即使失败也记，便于回滚半成品）
-        if (coordinator && this.currentSession) {
+        // v2.6 · 只在仍是当前任务时收尾：`coordinator.beginTurn()` 已在新任务开始时
+        // 清空 pending，旧任务此刻再 finalizeTurn 会把新任务缓存的待回滚文件当自己的写进去。
+        if (coordinator && ownerSession && stillCurrentTask) {
           const snapshot = loop.getHistorySnapshot().filter((m) => m.role !== 'system');
           await coordinator.finalizeTurn({
-            sessionId: this.currentSession.id,
+            sessionId: ownerSession.id,
             messages: snapshot,
             label: userInput.slice(0, 40),
           });
@@ -6379,12 +7128,54 @@ export class DualMindChatPanel {
           { count: leftover.length, taskId: loop.taskId },
           '[M7-1] task ended with steering pending; continuing as new task',
         );
-        void this.startTask(leftover.join('\n\n')).catch((e) => {
+        void this.startTask(leftover.join('\n\n'), undefined, { origin: 'user' }).catch((e) => {
           const err = toAgentError(e);
           log.error({ code: err.code, msg: err.message }, 'startTask failed (steering follow-up)');
         });
+      } else {
+        // v1.6 · 协作邮箱收尾兜底（与 M7-1 steering 兜底同构）
+        this.maybeResumeForLeftoverMailbox(loop);
       }
     }
+  }
+
+  /**
+   * v1.6 · 协作邮箱收尾兜底。
+   *
+   * 成员发给 Leader 的消息只在轮边界（SP-1）被消费；如果这批工具调用正好落在
+   * 最后一轮，消息会一直 queued 到下一次用户输入，用户只看到徽标 +N。
+   * 这里补一轮“处理收件箱”的任务：新一轮的 turn 1 边界会把 P0/P1 注入上下文。
+   *
+   * 纪律：
+   * - 只续一次（`mailboxResumeUsed`）：模型可能反复给 Leader 发消息，不设上限会无限续跑；
+   * - 用户 Stop 不续（那正是他要的效果）；Provider 降级由 fallback 接管，不续；
+   * - 只看 P0/P1：P2/P3 本来就延迟消费，不值得为它单开一轮完整任务。
+   */
+  private maybeResumeForLeftoverMailbox(loop: TaskLoop): void {
+    if (this.mailboxResumeUsed) return;
+    if (!readCollabConfig().enabled) return;
+    if (loop.isAbortedByUser()) return;
+    const db = this.sqliteDb;
+    if (!db) return;
+    let pending = 0;
+    try {
+      pending = new Mailbox(db, true).pendingCountByPriority('leader', ['P0', 'P1']);
+    } catch (e) {
+      log.warn({ err: String(e) }, 'pendingCountByPriority failed');
+      return;
+    }
+    if (pending <= 0) return;
+    this.mailboxResumeUsed = true;
+    log.info({ pending }, '[collab] task ended with unconsumed leader mail; resuming once');
+    void this.startTask(
+      `（系统）你还有 ${pending} 条来自团队成员的未读消息（收件箱里）。`
+      + '先读取并逐条处理这些消息，再决定是否继续推进；不要忽略它们。',
+      undefined,
+      { origin: 'system' },
+    ).catch((e) => {
+      const err = toAgentError(e);
+      log.error({ code: err.code, msg: err.message }, 'startTask failed (mailbox follow-up)');
+    });
   }
 
   /**
@@ -6407,15 +7198,22 @@ export class DualMindChatPanel {
   private beginInflightTask(loop: TaskLoop, userContent: Message['content'] | string): void {
     if (!this.inflightPending) return;
     this.inflightPending = false;
+    // 无论后面是否早退都把槽消费掉，避免旧任务头残留到下一条消息
+    const pending = this.pendingInflight;
+    this.pendingInflight = null;
     const db = this.sqliteDb;
     const session = this.currentSession;
     if (!db || !session) return;
 
     try {
+      const originHead = pending?.originHead ?? (typeof userContent === 'string' ? userContent : '');
+      // v2.6 · 标记用**逻辑任务** id（不是 loop.taskId）：Provider 降级会重建 loop，
+      // 若用 loop 自带 id，子 loop 既清不掉父 loop 留下的标记，也会多出一条假中断。
+      const identity = this.loopIdentities.get(loop);
       const task = buildInflightTask({
-        sessionId: session.id,
-        taskId: loop.taskId,
-        userInput: typeof userContent === 'string' ? userContent : '',
+        sessionId: identity?.sessionId ?? session.id,
+        taskId: identity?.taskId ?? loop.taskId,
+        userInput: originHead,
         now: Date.now(),
       });
       if (task) writeInflightTask(db, task);
@@ -6446,10 +7244,23 @@ export class DualMindChatPanel {
    * 调用点在 `persistCurrentSession()` **之后** —— 先确保本次结果真的落库，
    * 再撤销「可能丢数据」的事实标记，顺序反了会让用户在成功后仍看到中断提示。
    */
-  private endInflightTask(): void {
+  private endInflightTask(loop: TaskLoop): void {
     const db = this.sqliteDb;
     if (!db) return;
     try {
+      // v2.6 · 按**逻辑任务** id 比对：Provider 降级重建的 loop 与父 loop 共享同一 id，
+      // 所以降级后正常收尾也能清掉标记（否则会一直误报「上次被中断」）。
+      const mine = this.loopIdentities.get(loop)?.taskId ?? loop.taskId;
+      // 标记可能已经属于后来的任务：任务被 abort 后用户马上又发了一条，
+      // `beginInflightTask` 会写入新标记，这时清掉等于删掉新任务的中断提示。
+      const current = readInflightTask(db);
+      if (current && current.taskId && current.taskId !== mine) {
+        log.info(
+          { mine, current: current.taskId },
+          'endInflightTask: marker belongs to a newer task; keep it',
+        );
+        return;
+      }
       clearInflightTask(db);
     } catch (e) {
       log.warn({ err: String(e) }, 'endInflightTask: clear marker failed');
@@ -6467,12 +7278,16 @@ export class DualMindChatPanel {
    * （`overview.ts` 的 `TASK_CONTEXT_CATEGORIES`），而 `panel.ts` 构建 prompt 时
    * 本来就会调它并传给 `builder.taskContext`。
    */
-  private async sedimentTaskContinuity(loop: TaskLoop): Promise<void> {
+  private async sedimentTaskContinuity(loop: TaskLoop, ownerSessionId?: string): Promise<void> {
     try {
       const cfg = vscode.workspace.getConfiguration('devSeeker');
       if (cfg.get<boolean>('memory.taskContinuity', true) !== true) return;
 
-      const session = this.currentSession;
+      // v2.6 · 用任务归属会话的标题：任务被 abort 后 `currentSession` 可能已换人
+      const session =
+        !ownerSessionId || this.currentSession?.id === ownerSessionId
+          ? this.currentSession
+          : this.sessionStore.getSession(ownerSessionId);
       const memManager = this.getMemoryManager();
       if (!session || !memManager) return;
 
@@ -6534,15 +7349,21 @@ export class DualMindChatPanel {
   }
 
   /**
-   * v2.1 · 启动时检查上次任务是否被中断。
+   * v2.6 · 启动时检查上次任务是否被中断。
    *
-   * **只提示，不自动续跑**：与 `tryRestoreLatestSession()` 的既有决策一致
-   * （那里刻意不自动打开会话）。自动续跑会重复副作用、白烧 token，
-   * 而且崩溃前的工具调用结果已经不可追。
+   * v2.1 的版本只提示「打开看看」；v2.6 起提供「从中断点继续」：
+   * 前提是轮级落库（`onTurnEnd`）已经把中断前的历史写进 DB。
+   *
+   * 仍然不自动续跑：续跑会重复副作用 / 白烧 token，必须用户点一下。
    */
   private async checkInflightInterruption(): Promise<void> {
     const db = this.sqliteDb;
     if (!db) return;
+    // webview 重载时扩展宿主仍在跑：任务没断，弹提示是误报
+    if (this.taskLoop?.isRunning()) {
+      log.info('checkInflightInterruption: task still running, skip');
+      return;
+    }
 
     let task: ReturnType<typeof readInflightTask>;
     try {
@@ -6573,46 +7394,276 @@ export class DualMindChatPanel {
     }
 
     try {
-      const VIEW = '查看该会话';
+      const RESUME = '从中断点继续';
+      const VIEW = '只看会话';
       const pick = await vscode.window.showWarningMessage(
         `${this.getNickname()}：${inflightPromptMessage(task)}`,
+        RESUME,
         VIEW,
         '忽略',
       );
-      // 无论用户怎么选，提示过就算完事，避免下次启动重复打扰
+      // 提示框是 await 的，用户可能很久才点：期间若已发了新任务，标记已被
+      // 新一轮覆盖，此时清掉会取走新任务的恢复点。只在“还是同一条标记”时清。
+      let sameMarker = false;
+      try {
+        const cur = readInflightTask(db);
+        sameMarker = !!cur && cur.sessionId === task.sessionId && cur.startedAt === task.startedAt;
+      } catch { /* ignore */ }
+      if (!sameMarker) {
+        log.info({ sessionId: task.sessionId }, 'inflight marker superseded by a newer task; skip');
+        return;
+      }
+      // 用户选了续跑：**先不清标记**。续跑可能因为「已有任务在跑 / 没有可用
+      // Provider / 附件过大」而根本没发车，那时标记是用户唯一的恢复入口；
+      // 真正发车后 `beginInflightTask` 会用新标记覆盖它。
+      if (pick === RESUME) {
+        await this.resumeInterruptedTask(task);
+        return;
+      }
+      // 只看 / 忽略：提示过就算完事，清掉避免下次启动重复打扰
       clearInflightTask(db);
       if (pick === VIEW) {
         await this.handleLoadSession(task.sessionId);
+        void this.sedimentInterruptedTask(task);
+      } else if (pick === '忽略') {
+        // v2.6 · 不续跑也要留一条中断记忆：否则用户下次开新会话时没有任何可接续的线索
+        void this.sedimentInterruptedTask(task);
       }
     } catch (e) {
       log.warn({ err: String(e) }, 'checkInflightInterruption: prompt failed');
     }
   }
 
-  private async persistCurrentSession(loop: TaskLoop): Promise<void> {
+  /**
+   * v2.6 · 从中断点继续。
+   *
+   * 先真实加载会话（`currentSession.messages` 即成续跑上下文），再发一条
+   * 带中断点位置的 user 消息：模型有历史可看、也知道“别从头重做”。
+   * 不自动续跑的场景依旧保留（只弹提示，用户点「只看会话」就是只看）。
+   */
+  private async resumeInterruptedTask(task: InflightTask): Promise<void> {
+    // 已有任务在跑就不再自动续跑：两条 loop 抢同一个会话会互相覆盖快照
+    if (this.taskLoop?.isRunning()) {
+      log.info({ sessionId: task.sessionId }, 'resumeInterruptedTask: another task is running; skip');
+      return;
+    }
+    await this.handleLoadSession(task.sessionId);
+    if (this.currentSession?.id !== task.sessionId) {
+      log.warn({ sessionId: task.sessionId }, 'resumeInterruptedTask: session not loaded, abort');
+      return;
+    }
+    log.info(
+      { sessionId: task.sessionId, turn: task.progress?.lastTurn, files: task.progress?.editedFiles.length },
+      '[v2.6] resuming interrupted task',
+    );
+    this.post({
+      type: 'task_event',
+      event: {
+        type: 'text_delta',
+        taskId: `resume-${task.taskId || task.sessionId}`,
+        text: '（已从上次中断点恢复，正在核对当前状态并继续…）\n\n',
+      },
+    });
+    // 团队成员的 loop 已随进程结束，但 team 仍处 executing（终态不可回退）。
+    // 不写清这一点，Leader 会以为成员还在跑而白等/重复派发。
+    const teamNote = this.hasExecutingTeam()
+      ? '注意：中断前的团队执行已随进程结束，成员不再存活。若要继续协作，请按当前团队方案重新派发成员，不要假设它们还在跑。'
+      : '';
+    // v2.6 · 原任务头取会话首条 user：中断多次也不会把“原任务”写成上一条续跑指令
+    const firstUser = this.currentSession.messages.find((m) => m.role === 'user');
+    const originHead =
+      typeof firstUser?.content === 'string' && firstUser.content.trim()
+        ? firstUser.content.slice(0, 200)
+        : task.userInputHead;
+    await this.startTask(buildResumePrompt({ ...task, userInputHead: originHead }, teamNote), undefined, {
+      originHead,
+      origin: 'system',
+    });
+  }
+
+  /**
+   * v2.6 · 中断时补写一条“任务连续性”记忆。
+   *
+   * 用户选择不续跑（只看/忽略）时，这条记忆是下次唯一的线索：
+   * 目标、改过哪些文件、最后做到哪。写入走旁路，失败不影响任何主流程。
+   */
+  private async sedimentInterruptedTask(task: InflightTask): Promise<void> {
+    try {
+      const cfg = vscode.workspace.getConfiguration('devSeeker');
+      if (cfg.get<boolean>('memory.taskContinuity', true) !== true) return;
+      const memManager = this.getMemoryManager();
+      if (!memManager) return;
+      const session = this.sessionStore.getSession(task.sessionId);
+      if (!session) return;
+      const textOf = (m: Message | undefined): string => {
+        if (!m) return '';
+        if (typeof m.content === 'string') return m.content;
+        if (Array.isArray(m.content)) {
+          return m.content
+            .map((blk) => (blk.type === 'text' && typeof blk.text === 'string' ? blk.text : ''))
+            .join('\n')
+            .trim();
+        }
+        return '';
+      };
+      const firstUser = session.messages.find((m) => m.role === 'user');
+      const lastAssistant = [...session.messages].reverse().find((m) => m.role === 'assistant');
+      const root = getPrimaryRootPath();
+      await writeTaskContinuity(memManager, {
+        sessionTitle: session.title,
+        goal: textOf(firstUser),
+        editedFiles: [...(task.progress?.editedFiles ?? [])],
+        finalAssistantText: textOf(lastAssistant) || task.progress?.lastAssistantHead || '',
+        messageCount: session.messages.length,
+        ...(root ? { workspaceRoot: root } : {}),
+      });
+    } catch (e) {
+      // 记忆沉淀是旁路：失败不影响启动流程
+      log.warn({ err: String(e) }, 'sedimentInterruptedTask failed');
+    }
+  }
+
+  /**
+   * v2.6 · 轮结束：更新中断点进度 + 异步落库本轮快照。
+   *
+   * 必须是同步、不 await 的回调：写盘走 `scheduleTurnPersist` 的单飞行队列，
+   * 主循环不等 I/O。
+   */
+  private onLoopTurnEnd(loop: TaskLoop, turn: number): void {
+    this.markInflightProgress(loop, turn);
+    this.scheduleTurnPersist(loop);
+    // FR-10.1 R1 · 打断请求在这里生效：本轮的工具已执行完、结果已进 history，
+    // 此刻 abort 不会留下写了一半的文件（AC-10.1.1）。
+    if (this.pauseRequestedForLoop === loop) {
+      this.enterPausedState(loop);
+    }
+  }
+
+  /**
+   * v2.6 · 把“走到哪了”写回在飞标记（每轮覆盖，只写 meta 一行）。
+   *
+   * 只更新**本次任务**的标记：会话被换掉、标记已被清、或已换成后来的任务时
+   * 直接跳过 —— 否则会把旧任务的轮次/摘录写进新任务的恢复点。
+   */
+  private markInflightProgress(loop: TaskLoop, turn: number): void {
+    const db = this.sqliteDb;
+    // v2.6 · 用任务身份（会话 + 任务 id）：用户可能中途切走，进度仍属于原任务
+    const identity = this.loopIdentities.get(loop);
+    const sessionId = identity?.sessionId ?? this.currentSession?.id;
+    if (!db || !sessionId) return;
+    try {
+      const existing = readInflightTask(db);
+      if (!existing || existing.sessionId !== sessionId) return;
+      if (identity?.taskId && existing.taskId && existing.taskId !== identity.taskId) return;
+      const history = loop.getHistorySnapshot();
+      let assistantText = '';
+      for (let i = history.length - 1; i >= 0; i--) {
+        const m = history[i];
+        if (m.role !== 'assistant') continue;
+        assistantText = typeof m.content === 'string'
+          ? m.content
+          : Array.isArray(m.content)
+            ? m.content
+              .filter((p) => p.type === 'text')
+              .map((p) => (p.type === 'text' ? p.text : ''))
+              .join('\n')
+            : '';
+        break;
+      }
+      writeInflightTask(db, withInflightProgress(existing, buildInflightProgress({
+        lastTurn: turn,
+        assistantText,
+        editedFiles: loop.getEditedFiles(),
+        toolCalls: history.filter((m) => m.role === 'tool').length,
+      })));
+    } catch (e) {
+      log.warn({ err: String(e), turn }, 'markInflightProgress failed; swallow');
+    }
+  }
+
+  /**
+   * v2.6 · 单飞行轮级落库。
+   *
+   * 写期间又结束的轮次只置 dirty，写完后补写一次 —— 最后落库的一定是最新快照，
+   * 不会出现“慢的旧快照盖掉新快照”。
+   *
+   * 待写目标是**每次调用时**的 loop（`turnPersistPendingLoop`），不是闭包里捕获的
+   * 那一个：任务 A 的写者还在飞行时任务 B 开始落库，补写必须写 B 的快照，
+   * 否则 B 的轮次会被 A 的旧快照顶掉。
+   */
+  private scheduleTurnPersist(loop: TaskLoop): void {
+    this.turnPersistPendingLoop = loop;
+    this.turnPersistDirty = true;
+    if (this.turnPersistRunning) return;
+    this.turnPersistRunning = true;
+    void (async () => {
+      try {
+        while (this.turnPersistDirty) {
+          this.turnPersistDirty = false;
+          const target = this.turnPersistPendingLoop;
+          this.turnPersistPendingLoop = undefined;
+          if (!target) continue;
+          await this.persistCurrentSession(target, { quiet: true });
+        }
+      } finally {
+        this.turnPersistRunning = false;
+      }
+    })();
+  }
+
+  private async persistCurrentSession(
+    loop: TaskLoop,
+    opts?: { readonly quiet?: boolean },
+  ): Promise<void> {
     try {
       const snapshot = loop.getHistorySnapshot();
       const now = Date.now();
-      const existing = this.currentSession;
+      // v2.6 · 任务归属守卫：任务运行中用户切会话时 `currentSession` 已经换人，
+      // 此时必须把快照写回任务自己的会话，且不得改写 `currentSession`。
+      const ownerId = this.loopIdentities.get(loop)?.sessionId;
+      const isOwner = !ownerId || this.currentSession?.id === ownerId;
+      const existing = isOwner
+        ? this.currentSession
+        : ownerId
+          ? this.sessionStore.getSession(ownerId)
+          : undefined;
+      // 归属会话已被用户删除：不复活它（否则每次收尾都会凭空长出一个会话）
+      if (ownerId && !isOwner && !existing) {
+        log.info({ ownerId }, 'persistCurrentSession: owner session gone; skip');
+        return;
+      }
       // C2 · 从 modeManager 获取 plan 文件路径，提取 planId
-      const planDocPath = this.modeManager.snapshot().planDoc;
+      // （非归属会话不能用当前模式状态：切会话后 modeManager 也跟着换了）
+      const planDocPath = isOwner ? this.modeManager.snapshot().planDoc : undefined;
       let planId: string | undefined;
       if (planDocPath) {
         const basename = planDocPath.split(/[/\\]/).pop() ?? '';
         planId = basename.endsWith('.md') ? basename.slice(0, -3) : basename;
       }
+      const effectivePlanId = planId ?? existing?.planId;
+      // FR-10.2 R3 · 暂停期入队的消息不在 loop 快照里。暂停收尾的这次 upsert 若只写
+      // 快照，会把它们从 DB 里抹掉（用户说过的话凭空消失）。这里按原顺序补回。
+      const queuedWhilePaused: Message[] = this.pausedContext
+        ? (existing?.messages ?? []).filter(
+            (m) => typeof m.content === 'string' && m.content.startsWith(PAUSED_QUEUE_PREFIX),
+          )
+        : [];
 
       const nextSession: StoredSession = {
-        id: existing?.id ?? newSessionId(),
+        id: existing?.id ?? ownerId ?? newSessionId(),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
         title: existing?.title ?? extractTitleFromMessages(snapshot),
-        messages: snapshot.filter((m) => m.role !== 'system'),
-        sessionCost: this.costTracker.summary().byProvider,
-        ...(planId ? { planId } : {}),
+        messages: [...snapshot.filter((m) => m.role !== 'system'), ...queuedWhilePaused],
+        // 非归属会话保留原成本：切会话时 costTracker 已 reset，照抄会抹掉它
+        sessionCost: isOwner ? this.costTracker.summary().byProvider : (existing?.sessionCost ?? []),
+        ...(effectivePlanId ? { planId: effectivePlanId } : {}),
       };
-      this.currentSession = nextSession;
+      if (isOwner) this.currentSession = nextSession;
       await this.sessionStore.saveSession(nextSession);
+      // v2.6 · 轮级快照（quiet）：只要消息落库，不刷会话列表、不重算总成本
+      // —— 每轮都刷 UI 会让列表在长任务里高频抖动，收尾时还会做一次完整版。
+      if (opts?.quiet) return;
       await this.sessionStore.saveTotalCost(this.costTracker.serializeTotal());
       this.pushSessionList();
     } catch (e) {
@@ -8522,6 +9573,8 @@ export class DualMindChatPanel {
       ...(sessionId ? { checkpointSessionId: sessionId } : {}),
       checkpointMessages: () => this.taskLoop?.getHistorySnapshot() ?? [],
       writeEnabled,
+      // v2.6 · 成员同文件写锁（按会话生命周期重置）
+      writeLocks: this.writeLocks,
     };
   }
 
@@ -8550,24 +9603,120 @@ export class DualMindChatPanel {
     return { tavily, bocha };
   }
 
-  /** 暂停当前正在执行的 Agent 任务（保存上下文，可后续继续） */
+  /**
+   * FR-10.1 R1 · 打断当前任务：**本轮结束后**暂停（不硬杀正在执行的工具）。
+   *
+   * 与 Stop（`abort`，立即中止）区分：打断要求"工作区无半成品"（AC-10.1.1），
+   * 所以这里只登记意图，由 `onLoopTurnEnd` 在轮边界真正落暂停态。
+   * 任务已经不在跑（例如刚好收尾）时直接进暂停态。
+   */
   pauseTask(): void {
     const loop = this.taskLoop;
     if (!loop || !this.activeProviderId) return;
+    // 重复暂停（命令与按钮各点一次）不得把积压队列清空
+    if (this.pausedContext) return;
+    if (!loop.isRunning()) {
+      this.enterPausedState(loop);
+      return;
+    }
+    if (this.pauseRequestedForLoop === loop) return;
+    this.pauseRequestedForLoop = loop;
+    log.info({ taskId: loop.taskId }, 'pause requested; will take effect at turn end');
+  }
+
+  /**
+   * 真正进入暂停态：快照上下文 → 中止当前 loop → 推出暂停横幅。
+   *
+   * 只在轮边界（`onLoopTurnEnd`）或任务已收尾时调用；快照必须取在 abort 之前，
+   * 否则可能拿到被中断后的半截历史。
+   */
+  private enterPausedState(loop: TaskLoop): void {
+    if (this.pausedContext) return;
+    this.pauseRequestedForLoop = undefined;
+    const providerId = this.activeProviderId;
+    if (!providerId) return;
 
     // 保存暂停上下文
+    const priorMessages = loop.getHistorySnapshot();
+    // v2.6 · 暂停同样要保住「运行中追加的指令」：abort 会把它当成用户主动停止而丢弃，
+    // 但用户点的是「本轮结束后暂停」，那些话还没被处理，必须转入积压队列。
+    const queuedSteering = loop.takePendingSteering().map((text) => ({ text }));
+    // 记下原始任务头：续跑时若拿「[用户暂停后继续]」当任务头，
+    // 事后中断恢复的提示里就只剩一句占位话，原始目标丢失。
+    const firstUser = priorMessages.find((m) => m.role === 'user');
     this.pausedContext = {
       userInput: '[用户暂停后继续]',
-      priorMessages: loop.getHistorySnapshot(),
-      providerId: this.activeProviderId,
+      priorMessages,
+      providerId,
       modelOverride: undefined,
+      queue: queuedSteering,
+      ...(typeof firstUser?.content === 'string' && firstUser.content.trim()
+        ? { originHead: firstUser.content.slice(0, 200) }
+        : {}),
     };
 
-    // 中止当前 loop
+    // 中止当前 loop（此刻本轮工具已执行完毕，不会留下半成品文件）
     loop.abort();
     try { this.terminalManager.killAll(); } catch { /* ignore */ }
 
-    log.info({ taskId: loop.taskId }, 'TaskLoop paused by user');
+    // FR-10.1 AC-10.1.3 · 暂停横幅（继续 / 终止）
+    this.post({ type: 'task_paused', paused: true, queued: queuedSteering.length });
+    log.info({ taskId: loop.taskId }, 'TaskLoop paused at turn boundary');
+  }
+
+  /**
+   * FR-10.2 R3 · 暂停期间的新输入：入队，不丢、也不开新任务。
+   *
+   * 恢复时按顺序并进对话历史（R1），终止时统一标记「已降级」（R2）。
+   * 图片不入队：暂停时没有视觉路由，硬塞进去会让恢复那轮整轮失败，
+   * 这里明确提示用户重发，而不是静默丢弃。
+   */
+  private enqueueWhilePaused(text: string, images?: readonly string[]): void {
+    const ctx = this.pausedContext;
+    if (!ctx) return;
+    const trimmed = text.trim();
+    if (!trimmed && (!images || images.length === 0)) return;
+    const item = {
+      text: trimmed,
+      ...(images && images.length > 0 ? { images } : {}),
+    };
+    ctx.queue.push(item);
+    // FR-10.2 R3 · 入队即落库：宿主重启后这条消息仍在会话记录里（不会静默消失）。
+    // 前缀让用户在历史里一眼看出「说了但还没被执行」。
+    void this.persistPausedQueueMessage(queuedMessageText(item));
+    if (images && images.length > 0) {
+      this.post({
+        type: 'team_feedback_result',
+        payload: {
+          teamId: '',
+          action: 'hold',
+          reason: `任务已暂停：消息已入队（${ctx.queue.length} 条）。图片不会随队列重放，请在继续后重新发送`,
+        },
+      });
+    }
+    this.post({ type: 'task_paused', paused: true, queued: ctx.queue.length });
+    log.info({ queued: ctx.queue.length }, 'user input queued while paused');
+  }
+
+  /**
+   * FR-10.2 R3 · 把一条积压消息写进当前会话（前缀 `PAUSED_QUEUE_PREFIX`）。
+   *
+   * 只 upsert，不推 history：暂停期间推 history 会连同主区域窗口一起重置。
+   */
+  private async persistPausedQueueMessage(text: string): Promise<void> {
+    const session = this.currentSession;
+    if (!session) return;
+    const next: StoredSession = {
+      ...session,
+      messages: [...session.messages, { role: 'user', content: `${PAUSED_QUEUE_PREFIX}\n${text}` }],
+      updatedAt: Date.now(),
+    };
+    this.currentSession = next;
+    try {
+      await this.sessionStore.saveSession(next);
+    } catch (e) {
+      log.warn({ err: String(e) }, 'persistPausedQueueMessage failed; queue stays in memory');
+    }
   }
 
   /** 继续暂停的 Agent 任务（用保存的历史创建新 loop 继续对话） */
@@ -8579,11 +9728,16 @@ export class DualMindChatPanel {
 
     const ctx = this.pausedContext;
     this.pausedContext = null;
+    this.pauseRequestedForLoop = undefined;
+    this.post({ type: 'task_paused', paused: false, queued: 0 });
 
     // 查找暂停时的 Provider
     const registry = getProviderRegistry();
     const provider = registry.get(ctx.providerId);
     if (!provider) {
+      // PR-1 · 发车失败必须把暂停上下文还回去：否则积压消息与恢复入口一起丢
+      this.pausedContext = ctx;
+      this.post({ type: 'task_paused', paused: true, queued: ctx.queue.length });
       vscode.window.showErrorMessage(`${this.getNickname()}: 暂停时的 Provider 不可用，请手动发送新指令`);
       return;
     }
@@ -8596,16 +9750,118 @@ export class DualMindChatPanel {
       this.taskLoop = null;
     }
 
+    // FR-10.2 R1 · 积压消息按到达顺序并进历史（单独成 user 轮），恢复那一轮一并消费
+    const queuedMessages: Message[] = ctx.queue.map((q) => ({ role: 'user', content: queuedMessageText(q) }));
+    const priorMessages: Message[] = queuedMessages.length > 0
+      ? [...ctx.priorMessages, ...queuedMessages]
+      : ctx.priorMessages;
+    // 光把消息放进上下文不等于会被处理（模型很可能只回一句"好的，继续"）。
+    // 这里给一条明确指令，AC-10.2.1「积压 5 条 → 下一轮消费这 5 条」才有保证。
+    const resumeInput = queuedMessages.length > 0
+      ? `我在暂停期间留下了 ${queuedMessages.length} 条要求（见上），请按顺序逐条处理，并对每条给出结果；全部处理完再继续原任务。`
+      : ctx.userInput;
+
     // 用保存的历史继续对话
+    // v2.6 · 任务身份同样要交给下一次 runWithProvider（落库/收尾不接受当前会话漂移）
+    this.pendingIdentity = this.currentSession
+      ? { sessionId: this.currentSession.id, taskId: newSessionId() }
+      : undefined;
+    // v2.6 · 续跑同样属于「在飞任务」：不写标记的话，这次运行中途崩溃就没有恢复入口了。
+    // 走的是 runWithProvider（不经 startTask），所以要在这里自己置位。
+    this.inflightPending = true;
+    this.pendingInflight = ctx.originHead ? { originHead: ctx.originHead } : {};
     await this.runWithProvider(
       provider,
-      ctx.userInput,
-      ctx.priorMessages,
+      resumeInput,
+      priorMessages,
       'resume-from-pause',
-      ctx.images,
+      undefined,
       undefined,
       ctx.modelOverride,
     );
+  }
+
+  /**
+   * FR-10.2 R2 · 终止暂停中的任务。
+   *
+   * 「终止」不能只是把上下文扔掉：暂停期间用户说的话必须留在记录里，
+   * 且状态可见（「已降级」）。所以把它们按原顺序写成 user 消息、
+   * 前缀标注未执行，再整份落库 —— 用户回看会话时能清楚看到哪些话没被消费。
+   */
+  async terminateTask(): Promise<void> {
+    const ctx = this.pausedContext;
+    this.pausedContext = null;
+    this.pauseRequestedForLoop = undefined;
+    this.post({ type: 'task_paused', paused: false, queued: 0 });
+    // 任务侧的 loop 可能还挂着（暂停时只 abort 未清引用），一并收掉
+    if (this.taskLoop) {
+      this.taskLoop.abort();
+      this.taskLoop = null;
+    }
+    if (!ctx) return;
+
+    const session = this.currentSession;
+    if (!session || ctx.queue.length === 0) {
+      log.info({ queued: ctx.queue.length }, 'task terminated; no queued messages');
+      return;
+    }
+
+    // 积压消息在入队时已经落库（前缀 PAUSED_QUEUE_PREFIX），这里只改前缀。
+    // 万一落库失败过，再按队列长度补齐缺失的条目，保证一条都不少。
+    let rewritten = 0;
+    const messages: Message[] = session.messages.map((m) => {
+      if (typeof m.content !== 'string' || !m.content.startsWith(PAUSED_QUEUE_PREFIX)) return m;
+      rewritten += 1;
+      return { ...m, content: m.content.replace(PAUSED_QUEUE_PREFIX, DEGRADED_MESSAGE_PREFIX) };
+    });
+    const missing = ctx.queue.slice(rewritten).map((q) => ({
+      role: 'user' as const,
+      content: `${DEGRADED_MESSAGE_PREFIX}\n${queuedMessageText(q)}`,
+    }));
+    this.currentSession = {
+      ...session,
+      messages: [...messages, ...missing],
+      updatedAt: Date.now(),
+    };
+    try {
+      await this.sessionStore.saveSession(this.currentSession);
+      this.pushSessionList();
+      // 会话已经切走时不要再推 history：那会把新会话的消息流覆盖成旧会话的
+      if (this.currentSession?.id === session.id) {
+        this.post({
+          type: 'history',
+          messages: this.currentSession.messages
+            .filter((m) => m.role === 'user' || m.role === 'assistant' || m.role === 'tool')
+            .map((m) => ({
+              role: m.role,
+              content:
+                typeof m.content === 'string'
+                  ? m.content
+                  : Array.isArray(m.content)
+                    ? m.content
+                        .filter((p) => p.type === 'text')
+                        .map((p) => (p.type === 'text' ? p.text : ''))
+                        .join('\n')
+                    : '',
+            })),
+          sessionId: this.currentSession.id,
+        });
+      }
+    } catch (e) {
+      log.warn({ err: String(e) }, 'terminateTask: persist degraded messages failed');
+    }
+    log.info({ queued: ctx.queue.length }, 'task terminated; queued messages marked degraded');
+  }
+
+  /**
+   * v2.6 · 会话切换 / 新建 / 清历史时丢弃暂停态。
+   *
+   * 暂停上下文绑定的是**旧会话**：带着它去新会话点「继续」，积压消息会被写进新会话。
+   * 这里按「终止」语义先落盘（标记已降级），保证用户说过的话不丢。
+   */
+  private dropPausedTaskOnSessionChange(): void {
+    if (!this.pausedContext) return;
+    void this.terminateTask();
   }
 
   /** B-P1-5 · Context 面板使用，暴露当前 Mode（只读） */

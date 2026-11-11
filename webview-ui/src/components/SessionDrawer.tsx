@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useEffect, useRef, useState, useMemo } from 'react';
 import type { SessionSummary, TeamSnapshotPayload, ThreadSummaryPayload } from '../protocol';
 import { OrgTree } from './org/OrgTree.js';
 import { ThreadList } from './org/ThreadList.js';
@@ -90,6 +90,21 @@ export function SessionDrawer({
   /** qa 模式无组织架构视图（FR-6.1.2） */
   const orgTabAvailable = collabMode !== 'qa';
   const effectiveTab: 'org' | 'history' = orgTabAvailable ? tab : 'history';
+  /**
+   * FR-6.1 R5 / AC-6.1.4 · 团队降为专家/问答时若正停在组织架构 Tab，自动切回历史会话并播报。
+   *
+   * 只认「上一模式是团队」的切换：普通模式互切不应该抢走用户停留的 Tab。
+   */
+  const prevCollabModeRef = useRef(collabMode);
+  const [tabAnnounce, setTabAnnounce] = useState('');
+  useEffect(() => {
+    const prev = prevCollabModeRef.current;
+    prevCollabModeRef.current = collabMode;
+    if (prev === 'team' && collabMode !== 'team' && tab === 'org') {
+      setTab('history');
+      setTabAnnounce('已切回历史会话');
+    }
+  }, [collabMode, tab]);
 
   // Step 13: 从 sessions 提取所有标签
   const allTags = useMemo(() => {
@@ -144,6 +159,20 @@ export function SessionDrawer({
 
   return (
     <aside className="session-drawer" aria-label="Sessions">
+      {/* FR-6.1 R5 · 读屏播报（视觉隐藏，仅 aria-live 可见） */}
+      <div
+        aria-live="assertive"
+        style={{
+          position: 'absolute',
+          width: 1,
+          height: 1,
+          overflow: 'hidden',
+          clip: 'rect(0 0 0 0)',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {tabAnnounce}
+      </div>
       {/* 侧栏内部 Tab（FR-6.5）：默认组织架构；qa 模式隐藏组织架构（FR-6.1.2） */}
       <div
         role="tablist"

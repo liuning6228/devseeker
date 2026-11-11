@@ -86,3 +86,71 @@ describe('SendMessageTool · 群不存在（v2.3.9）', () => {
     expect(res.content).toContain('不存在或已归档');
   });
 });
+
+describe('SendMessageTool · 发给主智能体（v1.6）', () => {
+  it('to=leader → 不查 runner，写线程/邮箱，返回 leader_message_sent', async () => {
+    const onMessageSent = vi.fn();
+    const findRunningAgent = vi.fn().mockReturnValue(undefined);
+    const tool = new SendMessageTool({
+      findRunningAgent,
+      guardSend: () => ({ allowed: true }),
+      onMessageSent,
+    });
+
+    // v1.6：成员（agent-1）发给 leader；ctx 里用 leader 会被自聊拒绝
+    const res = await tool.execute(
+      { to: 'leader', message: '需要你裁决接口签名' },
+      { ...ctx, agentId: 'agent-1' },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.content).toContain('leader_message_sent');
+    expect(findRunningAgent).not.toHaveBeenCalled();
+    expect(onMessageSent).toHaveBeenCalledWith({
+      from: 'agent-1',
+      to: 'leader',
+      message: '需要你裁决接口签名',
+    });
+  });
+
+  it('宿主返回 false → 工具报错，不谎报成功', async () => {
+    const findRunningAgent = vi.fn().mockReturnValue(undefined);
+    const tool = new SendMessageTool({
+      findRunningAgent,
+      guardSend: () => ({ allowed: true }),
+      onMessageSent: () => false,
+    });
+
+    const res = await tool.execute({ to: 'main', message: 'x' }, { ...ctx, agentId: 'agent-1' });
+
+    expect(res.ok).toBe(false);
+    expect(findRunningAgent).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('SendMessageTool · 自聊拒绝（v1.6）', () => {
+  it('from 与 to 相同 → 拒绝', async () => {
+    const findRunningAgent = vi.fn().mockReturnValue(undefined);
+    const tool = new SendMessageTool({
+      findRunningAgent,
+      guardSend: () => ({ allowed: true }),
+      onMessageSent: vi.fn(),
+    });
+    const res = await tool.execute({ to: 'leader', message: 'x' }, { ...ctx, agentId: 'leader' });
+    expect(res.ok).toBe(false);
+    expect(res.content).toContain('不能给自己');
+  });
+
+  it('v1.6 · Leader 用别名发给自己（to=main）→ 归一后仍拒绝', async () => {
+    const tool = new SendMessageTool({
+      findRunningAgent: () => undefined,
+      guardSend: () => ({ allowed: true }),
+      onMessageSent: vi.fn(),
+    });
+    // 字面量比较（leader !== main）会放过，归一后 from/to 都是 leader
+    const res = await tool.execute({ to: 'main', message: 'x' }, { ...ctx, agentId: 'leader' });
+    expect(res.ok).toBe(false);
+    expect(res.content).toContain('不需要给自己');
+  });
+});

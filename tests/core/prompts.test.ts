@@ -5,7 +5,14 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../../src/core/collab/prompts.js';
+import {
+  buildPlanPrompt,
+  parseMemberCapabilities,
+  parseMemberScope,
+  parseOrgPlan,
+  renderPlanMessage,
+  renderTeamPhaseSection,
+} from '../../src/core/collab/prompts.js';
 
 const CTX = { teamId: 'alpha', maxSubAgents: 12, now: 1000 };
 
@@ -115,6 +122,22 @@ describe('renderPlanMessage（可导出文本，FR-8）', () => {
   });
 });
 
+describe('v1.6 · 受限写作用域（scope）端到端可见', () => {
+  it('renderPlanMessage 展示每个成员的可写路径；无 scope 时标为只读', () => {
+    const plan = parseOrgPlan(GOOD, CTX)!;
+    const text = renderPlanMessage(plan);
+    expect(text).toContain('可写：');
+    expect(text).toContain('只读');
+  });
+
+  it('buildPlanPrompt 的输出格式包含 scope 键（防 schema 脱钩）', () => {
+    const p = buildPlanPrompt({ teamName: 'T', goal: 'G', constraints: [], maxSubAgents: 4 });
+    // 出方案时模型看不到 scope 字段 → 解析器永远拿不到 scope → 受限写整条链路全是死代码
+    expect(p).toContain('"scope"');
+    expect(p).toContain('受限写作用域');
+  });
+});
+
 describe('renderTeamPhaseSection（v2.1.8 阶段约束注入）', () => {
   it('非团队模式 → 空串（零注入，关闭态零变化）', () => {
     for (const mode of ['qa', 'expert'] as const) {
@@ -140,10 +163,12 @@ describe('renderTeamPhaseSection（v2.1.8 阶段约束注入）', () => {
     expect(s).toContain('禁止创建子智能体');
   });
 
-  it('executing → 写由 Leader 独占 + 提示 report_progress', () => {
+  it('executing → 成员在 scope 内可写 + 提示 report_progress', () => {
     const s = renderTeamPhaseSection({ mode: 'team', phase: 'executing', maxSubAgents: 12 });
     expect(s).toContain('执行中');
-    expect(s).toContain('写操作由你独占');
+    // v1.6 · 成员在自己的 scope 内可写，Leader 只管 scope 外
+    expect(s).toContain('写作用域（scope）内');
+    expect(s).not.toContain('子代理拿不到编辑工具');
     expect(s).toContain('report_progress');
   });
 
@@ -170,5 +195,49 @@ describe('parseOrgPlan · v2.3.5 稳定命名', () => {
     expect(first.members.map((m) => m.name)).toEqual(['Agent-1', 'Agent-2']);
     // 关键：两次解析必须一致，否则每次采集都被当成“新方案”，版本会无限膨胀
     expect(second.members.map((m) => m.name)).toEqual(first.members.map((m) => m.name));
+  });
+});
+
+
+describe('v1.6 · 成员能力/作用域解析', () => {
+  it('parseMemberCapabilities 只保留合法三角色', () => {
+    expect(parseMemberCapabilities(['agent', 'DEBUGGER', ' x ', 'planner']))
+      .toEqual(['agent', 'debugger', 'planner']);
+    expect(parseMemberCapabilities([])).toBeUndefined();
+    expect(parseMemberCapabilities('agent')).toBeUndefined();
+    expect(parseMemberCapabilities([1, null, 'unknown'])).toBeUndefined();
+  });
+
+  it('parseMemberScope 去空白去重', () => {
+    expect(parseMemberScope([' src/a ', 'src/a', '', 3, 'docs'])).toEqual(['docs', 'src/a']);
+    expect(parseMemberScope(undefined)).toEqual([]);
+  });
+
+  it('parseOrgPlan 读回能力/目标/首批任务/作用域', () => {
+    const raw = JSON.stringify({
+      goal: 'g',
+      rationale: 'r',
+      parallelism: 1,
+      members: [{
+        name: 'A', role: '后端', duty: 'd', reason: 'x',
+        capabilities: ['planner'], goal: '拆任务', initialTask: '先看代码', scope: ['src/**'],
+      }],
+    });
+    const plan = parseOrgPlan(raw, { teamId: 't', maxSubAgents: 4, now: 1 })!;
+    expect(plan.members[0]).toMatchObject({
+      capabilities: ['planner'],
+      goal: '拆任务',
+      initialTask: '先看代码',
+      scope: ['src/**'],
+    });
+  });
+});
+
+
+describe('v1.6 · parseMemberScope 归一与排序（避免签名抖动）', () => {
+  it('./src 归一为 src，顺序不影响结果', () => {
+    expect(parseMemberScope(['./src', 'docs'])).toEqual(['docs', 'src']);
+    expect(parseMemberScope(['docs', 'src'])).toEqual(['docs', 'src']);
+    expect(parseMemberScope(['src/', 'src'])).toEqual(['src']);
   });
 });

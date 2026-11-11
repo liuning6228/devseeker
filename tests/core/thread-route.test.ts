@@ -10,7 +10,13 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { isUserAgentThread, parseThreadKey, peerOf } from '../../src/core/collab/thread-route.js';
+import {
+  acceptThreadPayload,
+  isLeaderDmThread,
+  isUserAgentThread,
+  parseThreadKey,
+  peerOf,
+} from '../../src/core/collab/thread-route.js';
 
 describe('parseThreadKey', () => {
   it('dm--user--agent-x → 双人线程', () => {
@@ -57,5 +63,38 @@ describe('peerOf / isUserAgentThread', () => {
   it('isUserAgentThread 精确匹配', () => {
     expect(isUserAgentThread('dm--user--agent-1', 'agent-1')).toBe(true);
     expect(isUserAgentThread('dm--user--agent-1', 'agent-2')).toBe(false);
+  });
+});
+
+describe('isLeaderDmThread（v2.4.1 主智能体 = 主对话）', () => {
+  const leaders = new Set(['leader', 'leader-team-abc']);
+
+  it('人 ↔ 主智能体（两侧顺序都算）→ true', () => {
+    expect(isLeaderDmThread('dm--user--leader-team-abc', leaders)).toBe(true);
+    expect(isLeaderDmThread('dm--leader-team-abc--user', leaders)).toBe(true);
+  });
+
+  it('人 ↔ 子智能体 → false（子智能体应当开独立窗口）', () => {
+    expect(isLeaderDmThread('dm--user--agent-1a2b', leaders)).toBe(false);
+  });
+
+  it('群聊 / 非法键 → false（不能把群聊当成主对话）', () => {
+    expect(isLeaderDmThread('group--g1', leaders)).toBe(false);
+    expect(isLeaderDmThread('', leaders)).toBe(false);
+  });
+});
+
+describe('acceptThreadPayload（v2.4.2 会话校验）', () => {
+  it("UI 还没有会话（'default'）→ 通配放行", () => {
+    expect(acceptThreadPayload('default', 's-real')).toBe(true);
+    expect(acceptThreadPayload('default', 'default')).toBe(true);
+  });
+
+  it('会话一致 → 接受', () => {
+    expect(acceptThreadPayload('s-1', 's-1')).toBe(true);
+  });
+
+  it('切会话后迟到的旧回包 → 丢弃', () => {
+    expect(acceptThreadPayload('s-2', 's-1')).toBe(false);
   });
 });

@@ -24,6 +24,7 @@
  * ```
  */
 
+import { useEffect, useState } from 'react';
 import { ThreadView } from './org/ThreadView.js';
 import { Timeline, type TimelineItem } from './org/Timeline.js';
 import type { ThreadMessagePayload, ThreadSummaryPayload } from '../protocol.js';
@@ -57,17 +58,29 @@ export interface ThreadPaneProps {
   /** v2.3.13 · @ 补全候选（通常是线程参与者，组件内部会过滤掉“我”） */
   readonly mentionCandidates?: readonly string[];
   /** v2.3.13 · 群成员状态点 */
-  readonly memberStates?: Readonly<Record<string, 'active' | 'pending'>>;
-  /** v2.3.14 · 运行中 → 标题栏提供「中断」（原型 renderMain 的 ⏸ 打断）；Composer 被隐藏时唯一入口 */
+  readonly memberStates?: Readonly<Record<string, 'active' | 'pending' | 'paused'>>;
+  /** v2.3.14 · 运行中 → 标题栏提供「打断」；Composer 被隐藏时唯一入口 */
   readonly isRunning?: boolean;
   readonly onAbort?: () => void;
+  /**
+   * FR-10.1 · 打断（**本轮结束后**暂停）。缺省时不渲染该入口。
+   *
+   * Composer 在该视图被 display:none 隐藏，所以这里的 ⏸ 必须与 Composer 同语义：
+   * 先确认、再在本轮结束生效；「立即停止」是另一个按钮（■）。
+   */
+  readonly onPause?: () => void;
 }
 
 export function ThreadPane({
   thread, view, onViewChange, messages, hasMoreBefore, onLoadMore, onSend, onClose,
-  timelineItems, onExport, mentionCandidates, memberStates, isRunning, onAbort,
+  timelineItems, onExport, mentionCandidates, memberStates, isRunning, onAbort, onPause,
 }: ThreadPaneProps): JSX.Element {
   const isAgentOnly = thread.kind === 'agent-agent';
+  const [pauseConfirming, setPauseConfirming] = useState(false);
+  // 任务收尾后复位确认态，避免下一次开跑时直接停在「本轮结束后暂停？」上
+  useEffect(() => {
+    if (!isRunning) setPauseConfirming(false);
+  }, [isRunning]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
@@ -115,18 +128,62 @@ export function ThreadPane({
               </button>
             ))}
           </div>
+          {isRunning && onPause && (
+            pauseConfirming ? (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10 }}>
+                <span style={{ opacity: 0.7 }}>本轮结束后暂停？</span>
+                <button
+                  type="button"
+                  onClick={() => { setPauseConfirming(false); onPause(); }}
+                  style={{
+                    fontSize: 10, padding: '1px 6px', cursor: 'pointer', background: 'transparent',
+                    border: '1px solid var(--vscode-focusBorder, #007fd4)',
+                    borderRadius: 4, color: 'inherit',
+                  }}
+                >
+                  确认
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPauseConfirming(false)}
+                  style={{
+                    fontSize: 10, padding: '1px 6px', cursor: 'pointer', background: 'transparent',
+                    border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
+                    borderRadius: 4, color: 'inherit', opacity: 0.75,
+                  }}
+                >
+                  取消
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setPauseConfirming(true)}
+                title="打断（本轮结束后暂停）"
+                aria-label="打断（本轮结束后暂停）"
+                style={{
+                  fontSize: 10, padding: '1px 6px', cursor: 'pointer', background: 'transparent',
+                  border: '1px solid var(--vscode-panel-border, rgba(128,128,128,.35))',
+                  borderRadius: 4, color: 'inherit', opacity: 0.8,
+                }}
+              >
+                ⏸ 打断
+              </button>
+            )
+          )}
           {isRunning && onAbort && (
             <button
               type="button"
               onClick={onAbort}
-              title="中止本轮（工具执行中会等当前工具结束）"
+              title="立即停止（不等本轮结束）"
+              aria-label="立即停止"
               style={{
                 fontSize: 10, padding: '1px 6px', cursor: 'pointer', background: 'transparent',
                 border: '1px solid var(--vscode-errorForeground, #f14c4c)',
                 borderRadius: 4, color: 'var(--vscode-errorForeground, #f14c4c)',
               }}
             >
-              ⏸ 中断
+              ■ 停止
             </button>
           )}
           {onExport && (

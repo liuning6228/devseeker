@@ -48,7 +48,7 @@ export interface ThreadViewProps {
    * v2.3.13 · 成员状态（群聊成员条的状态点，对齐原型的 `.dot work/think/pause`）。
    * 我们只有 active/pending 两态，其余按 idle 处理。
    */
-  readonly memberStates?: Readonly<Record<string, 'active' | 'pending'>>;
+  readonly memberStates?: Readonly<Record<string, 'active' | 'pending' | 'paused'>>;
   /** v2.3.14 · 主区域里铺满高度（侧栏内联时代的 maxHeight 260 会留下大片空白） */
   readonly fillHeight?: boolean;
   /** v2.3.14 · 渲染一个 disabled 输入框（agent-agent 会话，对齐原型的“看得见但不可用”） */
@@ -220,12 +220,12 @@ export function ThreadView({
           }}
         >
           {participants.map((p) => {
-            // v2.3.13 · 状态点：active=工作、pending=待审批、其余=空闲
+            // v2.3.13 · 状态点：active=工作、pending=待审批、paused=已暂停、其余=空闲
             const st = memberStates?.[p];
             const dot = st === 'active'
               ? 'var(--vscode-testing-iconPassed, #3fb950)'
-              : st === 'pending'
-                ? 'transparent'
+              : st === 'paused'
+                ? 'var(--vscode-editorWarning-foreground, #d29922)'
                 : 'transparent';
             return (
               <span
