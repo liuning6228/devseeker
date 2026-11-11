@@ -291,6 +291,264 @@ export const DashScopeEmbedder = OpenAICompatibleEmbedder;
 /** 向后兼容类型别名（原 DashScopeEmbedderConfig 泛化而来）。 */
 export type DashScopeEmbedderConfig = OpenAICompatibleEmbedderConfig;
 
+// ─────────── QwenEmbedder（DashScope 原生协议，2026-11） ───────────
+
+/**
+ * Qwen MaaS 专用 Embedder（DashScope **原生** embedding 协议）。
+ *
+ * 为什么不复用 `OpenAICompatibleEmbedder`：官方示例里的
+ * `https://cn-beijing.maas.qianwenaiapi.com/api/v1` 是 DashScope 原生路径，
+ * `dashscope.TextEmbedding.call` 实际请求的是
+ * `{base}/services/embeddings/text-embedding/text-embedding`，
+ * 而不是 OpenAI 兼容的 `{base}/embeddings`。
+ *
+ * 请求：
+ *   POST {baseUrl}/services/embeddings/text-embedding/text-embedding
+ *   Body: { model, input: { texts: string[] }, parameters?: { dimension } }
+ * 响应：
+ *   { output: { embeddings: [{ text_index, embedding }] }, usage: { total_tokens }, code?, message? }
+ *
+ * 维度：模型默认维度见 `QWEN_DIM_BY_MODEL`；服务返回的维度与配置不一致时**明确报错**，
+ * 因为在建索引前无法安全改维度（向量库按 dimension 建表）。
+ */
+export const QWEN_DEFAULT_BASE = 'https://cn-beijing.maas.qianwenaiapi.com/api/v1';
+export const QWEN_DEFAULT_MODEL = 'qwen3.7-text-embedding-flash';
+export const QWEN_DEFAULT_DIM = 1024;
+
+/** Qwen 系 embedding 模型的默认维度（未显式配置 embedDimension 时使用） */
+export const QWEN_DIM_BY_MODEL: Record<string, number> = {
+  'qwen3.7-text-embedding-flash': 1024,
+  'text-embedding-v4': 1024,
+  'text-embedding-v3': 1024,
+};
+
+export interface QwenEmbedderConfig {
+  apiKey: string;
+  /** 端点根，默认 `QWEN_DEFAULT_BASE`（DashScope 原生 `/api/v1`） */
+  baseUrl?: string;
+  /** 模型名，默认 `qwen3.7-text-embedding-flash` */
+  model?: string;
+  /** 向量维度；缺省按模型查表，再缺省 1024 */
+  dimension?: number;
+  /** 维度是否来自用户显式配置（决定要不要向服务端传 `parameters.dimension`） */
+  explicitDimension?: boolean;
+  /** 单次请求最大条数；默认 10 */
+  batchSize?: number;
+  /** 超时毫秒；默认 60000 */
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export class QwenEmbedder implements Embedder {
+  readonly dimension: number;
+  readonly modelId: string;
+
+  private readonly apiKey: string;
+  private readonly baseUrl: string;
+  private readonly batchSize: number;
+  private readonly timeoutMs: number;
+  private readonly explicitDimension: boolean;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(cfg: QwenEmbedderConfig) {
+    if (!cfg.apiKey) {
+      throw new AgentError({
+        code: ErrorCodes.INDEX_EMBEDDER_UNAVAILABLE,
+        message: 'Qwen embedding 缺少 apiKey',
+      });
+    }
+    this.apiKey = cfg.apiKey;
+    this.baseUrl = (cfg.baseUrl ?? QWEN_DEFAULT_BASE).replace(/\/$/, '');
+    this.modelId = cfg.model?.trim() || QWEN_DEFAULT_MODEL;
+    this.dimension =
+      cfg.dimension ?? QWEN_DIM_BY_MODEL[this.modelId.toLowerCase()] ?? QWEN_DEFAULT_DIM;
+    this.explicitDimension = cfg.explicitDimension === true;
+    this.batchSize = Math.max(1, cfg.batchSize ?? 10);
+    this.timeoutMs = cfg.timeoutMs ?? 60_000;
+    this.fetchImpl = cfg.fetchImpl ?? globalThis.fetch;
+    if (!this.fetchImpl) {
+      throw new AgentError({
+        code: ErrorCodes.INDEX_EMBEDDER_UNAVAILABLE,
+        message: '运行环境缺少 fetch 实现',
+      });
+    }
+  }
+
+  async embed(inputs: string[], _opts?: EmbedOptions): Promise<EmbedResult> {
+    if (!inputs.length) return { vectors: [] };
+
+    const vectors: number[][] = new Array(inputs.length);
+    let totalTokens = 0;
+
+    for (let i = 0; i < inputs.length; i += this.batchSize) {
+      const batch = inputs.slice(i, i + this.batchSize);
+      let attempt = 0;
+      let lastErr: unknown;
+      let parsed: { items: Array<{ index: number; embedding: number[] }>; totalTokens?: number } | null = null;
+      while (attempt < 2) {
+        try {
+          parsed = await this.callOnce(batch);
+          break;
+        } catch (e) {
+          lastErr = e;
+          const code = (e as AgentError).code;
+          const retryable =
+            code === ErrorCodes.INDEX_EMBEDDER_UNAVAILABLE || code === ErrorCodes.INDEX_EMBED_TIMEOUT;
+          if (!retryable) throw e;
+          attempt += 1;
+          if (attempt >= 2) throw e;
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+      if (!parsed) throw lastErr ?? new Error('qwen embed call failed');
+      for (const item of parsed.items) {
+        if (!Array.isArray(item.embedding)) {
+          throw new AgentError({
+            code: ErrorCodes.INDEX_PARSE_FAIL,
+            message: 'Qwen embedding 响应字段 embedding 非数组',
+          });
+        }
+        vectors[i + item.index] = item.embedding;
+      }
+      if (parsed.totalTokens) totalTokens += parsed.totalTokens;
+    }
+
+    for (let j = 0; j < vectors.length; j++) {
+      if (!vectors[j]) {
+        throw new AgentError({
+          code: ErrorCodes.INDEX_PARSE_FAIL,
+          message: `Qwen embedding 响应缺失 text_index=${j}`,
+        });
+      }
+    }
+
+    // 维度守卫：默认维度是「按模型猜的」，猜错必须立刻叫停而不是写进向量库
+    const got = vectors[0]!.length;
+    if (got !== this.dimension) {
+      throw new AgentError({
+        code: ErrorCodes.INDEX_PARSE_FAIL,
+        message:
+          `Qwen embedding 维度不匹配：服务返回 ${got} 维，当前配置 ${this.dimension} 维。`
+          + `请把 devSeeker.codebaseIndex.embedDimension 设为 ${got} 后重试（设置页「连接测试」可看到实际维度）。`,
+      });
+    }
+
+    return { vectors, totalTokens };
+  }
+
+  private async callOnce(batch: string[]): Promise<{
+    items: Array<{ index: number; embedding: number[] }>;
+    totalTokens?: number;
+  }> {
+    const url = `${this.baseUrl}/services/embeddings/text-embedding/text-embedding`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    let resp: Response;
+    try {
+      resp = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: this.modelId,
+          input: { texts: batch },
+          // 只在用户显式配置维度时才带：部分模型不接受该参数，乱传会 400
+          ...(this.explicitDimension ? { parameters: { dimension: this.dimension } } : {}),
+        }),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      const msg = (e as Error).message || String(e);
+      if (/abort/i.test(msg)) {
+        throw new AgentError({
+          code: ErrorCodes.INDEX_EMBED_TIMEOUT,
+          message: `Qwen embedding 请求超时（${this.timeoutMs}ms）`,
+        });
+      }
+      throw new AgentError({
+        code: ErrorCodes.INDEX_EMBEDDER_UNAVAILABLE,
+        message: `Qwen embedding 网络错误: ${msg}`,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (resp.status === 429) {
+      throw new AgentError({
+        code: ErrorCodes.INDEX_EMBED_RATE_LIMITED,
+        message: 'Qwen embedding 接口限流（HTTP 429）',
+      });
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      throw new AgentError({
+        code: ErrorCodes.PROVIDER_AUTH_INVALID_API_KEY,
+        message: `Qwen embedding 接口鉴权失败（HTTP ${resp.status}）`,
+      });
+    }
+
+    let body: unknown;
+    try {
+      body = await resp.json();
+    } catch (e) {
+      throw new AgentError({
+        code: ErrorCodes.INDEX_PARSE_FAIL,
+        message: `Qwen embedding 响应非合法 JSON: ${(e as Error).message}`,
+      });
+    }
+
+    // DashScope 原生协议：业务错误也可能以 HTTP 200 + code/message 返回
+    const errCode = (body as { code?: unknown }).code;
+    if (typeof errCode === 'string' && errCode) {
+      const message = (body as { message?: unknown }).message;
+      throw new AgentError({
+        code:
+          resp.status === 401 || resp.status === 403
+            ? ErrorCodes.PROVIDER_AUTH_INVALID_API_KEY
+            : ErrorCodes.INDEX_EMBEDDER_UNAVAILABLE,
+        message: `Qwen embedding 接口错误 ${errCode}: ${typeof message === 'string' ? message : ''}`.trim(),
+      });
+    }
+    if (!resp.ok) {
+      const text = typeof body === 'string' ? body : JSON.stringify(body);
+      throw new AgentError({
+        code: resp.status >= 500 ? ErrorCodes.PROVIDER_SERVER_5XX : ErrorCodes.INDEX_EMBEDDER_UNAVAILABLE,
+        message: `Qwen embedding 接口错误 HTTP ${resp.status}: ${text.slice(0, 200)}`,
+      });
+    }
+
+    // 兼容两种常见形状：原生 output.embeddings / 网关透传的 data[]
+    const native = (body as { output?: { embeddings?: unknown } }).output?.embeddings;
+    const list = Array.isArray(native)
+      ? native
+      : Array.isArray((body as { data?: unknown }).data)
+        ? ((body as { data?: unknown[] }).data as unknown[])
+        : null;
+    if (!list) {
+      throw new AgentError({
+        code: ErrorCodes.INDEX_PARSE_FAIL,
+        message: 'Qwen embedding 响应缺少 output.embeddings',
+      });
+    }
+
+    const items = list.map((raw, idx) => {
+      const item = raw as { text_index?: unknown; index?: unknown; embedding?: unknown };
+      const index =
+        typeof item.text_index === 'number'
+          ? item.text_index
+          : typeof item.index === 'number'
+            ? item.index
+            : idx;
+      return { index, embedding: item.embedding as number[] };
+    });
+    const usage = (body as { usage?: { total_tokens?: number } }).usage;
+    return { items, ...(usage?.total_tokens ? { totalTokens: usage.total_tokens } : {}) };
+  }
+}
+
 // ─────────── OllamaEmbedder（M4-Ollama） ───────────
 
 /**

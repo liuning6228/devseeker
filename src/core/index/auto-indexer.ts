@@ -39,7 +39,14 @@ import {
   defaultBm25IndexStorePath,
   type Bm25CodebaseIndexOptions,
 } from './bm25-codebase-index.js';
-import { OpenAICompatibleEmbedder, OllamaEmbedder, OPENAI_DEFAULT_BASE, type Embedder } from './embedder.js';
+import {
+  OpenAICompatibleEmbedder,
+  OllamaEmbedder,
+  QwenEmbedder,
+  OPENAI_DEFAULT_BASE,
+  QWEN_DEFAULT_BASE,
+  type Embedder,
+} from './embedder.js';
 import { WorkerEmbedder } from './worker-embedder.js';
 import { probeLocalOnnx, type LocalOnnxProbe } from './embed-capability.js';
 import { localModelEmbedderParams } from './model-tiers.js';
@@ -452,6 +459,23 @@ async function defaultExists(p: string): Promise<boolean> {
 export const CLOUD_EMBED_MODEL = 'text-embedding-v3';
 export const CLOUD_EMBED_DIMENSION = 1024;
 
+/**
+ * 读取「用户显式配置」的向量维度。
+ *
+ * package.json 里 `embedDimension` 有 `default: 1024`，直接 `get()` 永远拿到 1024，
+ * 会让「按模型查维度表」的分支永不生效（3-small 被强制成 1024 维 → 服务端返回 1536
+ * → 向量库维度校验失败）。这里用 `inspect()` 区分「用户设过」与「吃了默认值」。
+ */
+export function explicitEmbedDimension(
+  config: vscode.WorkspaceConfiguration,
+): number | undefined {
+  // 单测里的极简 config 桩可能没有 inspect：按「未显式配置」处理（get 的默认值不可信）
+  if (typeof config.inspect !== 'function') return undefined;
+  const ins = config.inspect<number>('codebaseIndex.embedDimension');
+  const v = ins?.globalValue ?? ins?.workspaceValue ?? ins?.workspaceFolderValue;
+  return typeof v === 'number' && v > 0 ? v : undefined;
+}
+
 export interface EffectiveEmbedProvider {
   /** 实际生效的 provider（local-bert / dashscope / openai-compatible / ollama / bm25） */
   provider: string;
@@ -544,7 +568,7 @@ export async function defaultBuildEmbedder(
       // （nomic-embed-text / 768 维 / batch 4 / 30s），避免与 dashscope 默认值互污染。
       const baseUrl = config.get<string>('codebaseIndex.embedBaseUrl', '').trim();
       const model = config.get<string>('codebaseIndex.embedModel')?.trim() || undefined;
-      const dimension = config.get<number>('codebaseIndex.embedDimension');
+      const dimension = explicitEmbedDimension(config);
       const batchSize = config.get<number>('codebaseIndex.embedBatchSize');
       const timeoutMs = config.get<number>('codebaseIndex.embedTimeoutMs');
       return new OllamaEmbedder({
@@ -553,6 +577,32 @@ export async function defaultBuildEmbedder(
         dimension: dimension ?? undefined,
         batchSize: batchSize ?? undefined,
         timeoutMs: timeoutMs ?? undefined,
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  // v2.7 · Qwen MaaS（DashScope 原生 embedding 协议，端点形如 https://…/api/v1）
+  if (provider === 'qwen') {
+    const apiKey =
+      config.get<string>('codebaseIndex.embedApiKey', '').trim() ||
+      config.get<string>('qwenVl.apiKey', '').trim();
+    if (!apiKey) return undefined;
+    const embedBaseUrl = config.get<string>('codebaseIndex.embedBaseUrl', '').trim();
+    const model = config.get<string>('codebaseIndex.embedModel')?.trim() || undefined;
+    const explicitDim = explicitEmbedDimension(config);
+    const batchSize = config.get<number>('codebaseIndex.embedBatchSize', 10);
+    const timeoutMs = config.get<number>('codebaseIndex.embedTimeoutMs', 60_000);
+    try {
+      return new QwenEmbedder({
+        apiKey,
+        baseUrl: embedBaseUrl || QWEN_DEFAULT_BASE,
+        model,
+        dimension: explicitDim,
+        explicitDimension: explicitDim !== undefined,
+        batchSize,
+        timeoutMs,
       });
     } catch {
       return undefined;
@@ -573,7 +623,7 @@ export async function defaultBuildEmbedder(
     (provider2 === 'dashscope' ? config.get<string>('qwenVl.baseUrl', '').trim() : OPENAI_DEFAULT_BASE);
   // T1/A · 维度自适应接线（与 panel.buildOpenAICompatibleEmbedder 保持一致）：未配置时传 undefined，
   // 由 OpenAICompatibleEmbedder 内部按模型查 OPENAI_DIM_BY_MODEL，避免写死 1024 导致 3-small 建索引失败
-  const dimension = config.get<number>('codebaseIndex.embedDimension');
+  const dimension = explicitEmbedDimension(config);
   // T1/A · openai-compatible 分支默认 OpenAI 官方 3-small（dashscope 保留 text-embedding-v3）
   const model =
     config.get<string>('codebaseIndex.embedModel')?.trim() ||

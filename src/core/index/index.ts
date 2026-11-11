@@ -23,14 +23,20 @@ export {
   DashScopeEmbedder,
   OpenAICompatibleEmbedder,
   OllamaEmbedder,
+  QwenEmbedder,
   OPENAI_DEFAULT_BASE,
   OPENAI_DIM_BY_MODEL,
+  QWEN_DEFAULT_BASE,
+  QWEN_DEFAULT_DIM,
+  QWEN_DEFAULT_MODEL,
+  QWEN_DIM_BY_MODEL,
   type Embedder,
   type EmbedResult,
   type EmbedOptions,
   type DashScopeEmbedderConfig,
   type OpenAICompatibleEmbedderConfig,
   type OllamaEmbedderConfig,
+  type QwenEmbedderConfig,
 } from './embedder.js';
 export { LocalBertEmbedder, type LocalBertEmbedderConfig } from './local-bert-embedder.js';
 export { WorkerEmbedder, type WorkerEmbedderConfig } from './worker-embedder.js';

@@ -217,7 +217,9 @@ import {
   DashScopeEmbedder,
   OpenAICompatibleEmbedder,
   OllamaEmbedder,
+  QwenEmbedder,
   OPENAI_DEFAULT_BASE,
+  QWEN_DEFAULT_BASE,
   WorkerEmbedder,
   localModelEmbedderParams,
   defaultIndexStorePath,
@@ -230,6 +232,7 @@ import {
 import {
   maybeAutoReindex,
   AUTO_INDEX_MARKER_KEY,
+  explicitEmbedDimension,
   resolveEffectiveEmbedProvider,
 } from '../core/index/auto-indexer.js';
 import { probeLocalOnnx, describeLocalOnnxFallback } from '../core/index/embed-capability.js';
@@ -4610,10 +4613,12 @@ export class DualMindChatPanel {
         return;
       }
       // dashscope / openai-compatible：真实嵌入 1 条验证（12s 兜底超时，避免误等配置的 60s）
-      const embedder = this.buildOpenAICompatibleEmbedder(
-        cfg,
-        provider === 'dashscope' ? 'dashscope' : 'openai-compatible',
-      );
+      const embedder = provider === 'qwen'
+        ? this.buildQwenEmbedder(cfg)
+        : this.buildOpenAICompatibleEmbedder(
+            cfg,
+            provider === 'dashscope' ? 'dashscope' : 'openai-compatible',
+          );
       const probePromise = embedder.embed(['ping']);
       // 竞态安全：12s 兜底超时先 reject 后，原始 promise 仍可能稍后 reject（内部 60s abort/retry），
       // 挂空 catch 抑制 unhandled rejection，探测结果一律以 race 结果为准
@@ -9002,6 +9007,11 @@ export class DualMindChatPanel {
       this._embedderCache = embedder;
       return embedder;
     }
+    if (provider === 'qwen') {
+      const embedder = this.buildQwenEmbedder(config);
+      this._embedderCache = embedder;
+      return embedder;
+    }
     // dashscope / openai-compatible（OpenAI 兼容协议，T1 泛化）
     const embedder = this.buildOpenAICompatibleEmbedder(
       config,
@@ -9024,12 +9034,21 @@ export class DualMindChatPanel {
     const provider = resolveEffectiveEmbedProvider(config, {
       localOnnx: probeLocalOnnx(this.context.extensionPath),
     }).provider;
-    if (provider !== 'dashscope' && provider !== 'ollama' && provider !== 'openai-compatible') return undefined;
+    if (
+      provider !== 'dashscope' &&
+      provider !== 'ollama' &&
+      provider !== 'openai-compatible' &&
+      provider !== 'qwen'
+    ) {
+      return undefined;
+    }
     try {
       const embedder =
         provider === 'ollama'
           ? this.buildOllamaEmbedder(config)
-          : this.buildOpenAICompatibleEmbedder(config, provider as 'dashscope' | 'openai-compatible');
+          : provider === 'qwen'
+            ? this.buildQwenEmbedder(config)
+            : this.buildOpenAICompatibleEmbedder(config, provider as 'dashscope' | 'openai-compatible');
       this._embedderCache = embedder;
       return embedder;
     } catch {
@@ -9041,7 +9060,9 @@ export class DualMindChatPanel {
   private buildOllamaEmbedder(config: vscode.WorkspaceConfiguration): OllamaEmbedder {
     const baseUrl = config.get<string>('codebaseIndex.embedBaseUrl', '').trim();
     const model = config.get<string>('codebaseIndex.embedModel')?.trim() || undefined;
-    const dimension = config.get<number>('codebaseIndex.embedDimension');
+    // v2.7 · 用 inspect() 区分「用户设过」与「吃了 package.json 的 default 1024」，
+    // 否则 OPENAI_DIM_BY_MODEL 的按模型查表永远不生效（3-small 会被强制成 1024 维）
+    const dimension = explicitEmbedDimension(config);
     const batchSize = config.get<number>('codebaseIndex.embedBatchSize');
     const timeoutMs = config.get<number>('codebaseIndex.embedTimeoutMs');
     return new OllamaEmbedder({
@@ -9050,6 +9071,40 @@ export class DualMindChatPanel {
       dimension: dimension ?? undefined,
       batchSize: batchSize ?? undefined,
       timeoutMs: timeoutMs ?? undefined,
+    });
+  }
+
+  /**
+   * 同步构造 Qwen Embedder（DashScope 原生 embedding 协议）。
+   *
+   * 端点默认 `https://cn-beijing.maas.qianwenaiapi.com/api/v1`，模型默认
+   * `qwen3.7-text-embedding-flash`；两者都可用 `codebaseIndex.embedBaseUrl` /
+   * `embedModel` 覆盖，维度用 `embedDimension`（不填按模型表，默认 1024）。
+   */
+  private buildQwenEmbedder(config: vscode.WorkspaceConfiguration): QwenEmbedder {
+    const apiKey =
+      config.get<string>('codebaseIndex.embedApiKey', '').trim() ||
+      config.get<string>('qwenVl.apiKey', '').trim();
+    if (!apiKey) {
+      throw new AgentError({
+        code: ErrorCodes.PROVIDER_AUTH_INVALID_API_KEY,
+        message:
+          '建立代码库索引需要 Embedding API Key。请填入 devSeeker.codebaseIndex.embedApiKey（留空回退 devSeeker.qwenVl.apiKey）。',
+      });
+    }
+    const baseUrl = config.get<string>('codebaseIndex.embedBaseUrl', '').trim();
+    const model = config.get<string>('codebaseIndex.embedModel')?.trim() || undefined;
+    const dimension = explicitEmbedDimension(config);
+    const batchSize = config.get<number>('codebaseIndex.embedBatchSize', 10);
+    const timeoutMs = config.get<number>('codebaseIndex.embedTimeoutMs', 60_000);
+    return new QwenEmbedder({
+      apiKey,
+      baseUrl: baseUrl || QWEN_DEFAULT_BASE,
+      model,
+      dimension,
+      explicitDimension: dimension !== undefined,
+      batchSize,
+      timeoutMs,
     });
   }
 
@@ -9077,7 +9132,9 @@ export class DualMindChatPanel {
     // T1/A · 维度自适应接线（设计文档警告点）：未显式配置 embedDimension 时必须传 undefined，
     // 由 OpenAICompatibleEmbedder 内部按模型查 OPENAI_DIM_BY_MODEL（3-small=1536 / 3-large=3072）；
     // 否则写死 1024 会把 3-small 强制成 1024 维，服务端返回 1536 向量 → store 维度校验直接失败
-    const dimension = config.get<number>('codebaseIndex.embedDimension');
+    // v2.7 · 用 inspect() 区分「用户设过」与「吃了 package.json 的 default 1024」，
+    // 否则 OPENAI_DIM_BY_MODEL 的按模型查表永远不生效（3-small 会被强制成 1024 维）
+    const dimension = explicitEmbedDimension(config);
     // T1/A · openai-compatible 分支未配模型时默认 OpenAI 官方 text-embedding-3-small（dashscope 保留 text-embedding-v3）
     const model =
       config.get<string>('codebaseIndex.embedModel')?.trim() ||

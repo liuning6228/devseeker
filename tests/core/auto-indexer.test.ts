@@ -31,7 +31,7 @@ import {
   type AutoIndexerDeps,
 } from '../../src/core/index/auto-indexer.js';
 import type { Embedder, EmbedResult } from '../../src/core/index/embedder.js';
-import { DashScopeEmbedder, OllamaEmbedder } from '../../src/core/index/embedder.js';
+import { DashScopeEmbedder, OllamaEmbedder, QwenEmbedder } from '../../src/core/index/embedder.js';
 
 /** 最简 fake logger：吞掉所有调用。 */
 const fakeLogger = {
@@ -525,6 +525,13 @@ describe('defaultBuildEmbedder · provider 分派', () => {
     (vscode.workspace as { getConfiguration: unknown }).getConfiguration = () => ({
       get: <T>(k: string, def?: T): T | undefined =>
         (k in values ? values[k] : def) as T | undefined,
+      // v2.7 · 维度默认值语义：只有显式写过的键才算「用户配置」
+      inspect: <T>(k: string) => ({
+        key: k,
+        globalValue: (k in values ? values[k] : undefined) as T | undefined,
+        workspaceValue: undefined,
+        workspaceFolderValue: undefined,
+      }),
     });
   };
 
@@ -555,6 +562,25 @@ describe('defaultBuildEmbedder · provider 分派', () => {
     expect(embedder).toBeInstanceOf(OllamaEmbedder);
     expect(embedder?.dimension).toBe(1024);
     expect(embedder?.modelId).toBe('bge-m3');
+  });
+
+  it('qwen: 默认端点/模型/维度，无 Key 软跳过', async () => {
+    mockConfig({ 'codebaseIndex.embedProvider': 'qwen' });
+    expect(
+      await defaultBuildEmbedder(vscode.workspace.getConfiguration('devSeeker'), '/x'),
+    ).toBeUndefined();
+
+    mockConfig({
+      'codebaseIndex.embedProvider': 'qwen',
+      'codebaseIndex.embedApiKey': 'sk-qwen',
+    });
+    const embedder = await defaultBuildEmbedder(
+      vscode.workspace.getConfiguration('devSeeker'),
+      '/x',
+    );
+    expect(embedder).toBeInstanceOf(QwenEmbedder);
+    expect(embedder?.dimension).toBe(1024);
+    expect(embedder?.modelId).toBe('qwen3.7-text-embedding-flash');
   });
 
   it('dashscope: 无 API Key 软跳过；embedBaseUrl 优先于 qwenVl.baseUrl 回退', async () => {
@@ -596,6 +622,13 @@ describe('resolveEffectiveEmbedProvider · 云端优先', () => {
     (vscode.workspace as { getConfiguration: unknown }).getConfiguration = () => ({
       get: <T>(k: string, def?: T): T | undefined =>
         (k in values ? values[k] : def) as T | undefined,
+      // v2.7 · 维度默认值语义：只有显式写过的键才算「用户配置」
+      inspect: <T>(k: string) => ({
+        key: k,
+        globalValue: (k in values ? values[k] : undefined) as T | undefined,
+        workspaceValue: undefined,
+        workspaceFolderValue: undefined,
+      }),
     });
   };
 

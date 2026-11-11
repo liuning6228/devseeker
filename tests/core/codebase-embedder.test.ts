@@ -12,8 +12,11 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   DashScopeEmbedder,
   OpenAICompatibleEmbedder,
+  QwenEmbedder,
   OPENAI_DIM_BY_MODEL,
   OPENAI_DEFAULT_BASE,
+  QWEN_DEFAULT_BASE,
+  QWEN_DEFAULT_MODEL,
 } from '../../src/core/index/embedder.js';
 import { AgentError, ErrorCodes } from '../../src/core/errors/index.js';
 
@@ -305,5 +308,134 @@ describe('OpenAICompatibleEmbedder 泛化（T1）', () => {
     });
     await e.embed(['a']);
     expect(fetchMock.mock.calls[0][0]).toBe('https://api.openai.com/v1/embeddings');
+  });
+});
+
+
+/**
+ * v2.7 · QwenEmbedder（DashScope 原生 embedding 协议）
+ *
+ * 锁住四件事：端点走 /services/embeddings/...（不是 /embeddings）；
+ * input 用 { texts }；output.embeddings 按 text_index 回填；维度不一致时明确报错。
+ */
+describe('QwenEmbedder', () => {
+  const okBody = (vectors: number[][]) => ({
+    output: { embeddings: vectors.map((embedding, text_index) => ({ text_index, embedding })) },
+    usage: { total_tokens: 7 },
+  });
+
+  it('默认端点与模型：POST {base}/services/embeddings/text-embedding/text-embedding', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(makeResponse(okBody([[1, 2, 3]])));
+    const embedder = new QwenEmbedder({
+      apiKey: 'sk-qwen',
+      dimension: 3,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const r = await embedder.embed(['你好']);
+    expect(r.vectors).toEqual([[1, 2, 3]]);
+    expect(r.totalTokens).toBe(7);
+    expect(embedder.modelId).toBe(QWEN_DEFAULT_MODEL);
+
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(`${QWEN_DEFAULT_BASE}/services/embeddings/text-embedding/text-embedding`);
+    expect((init as RequestInit).headers).toMatchObject({ Authorization: 'Bearer sk-qwen' });
+    const body = JSON.parse(String((init as RequestInit).body));
+    expect(body).toMatchObject({ model: QWEN_DEFAULT_MODEL, input: { texts: ['你好'] } });
+    // 未显式配置维度 → 不带 parameters，避免模型不支持该参数时 400
+    expect(body.parameters).toBeUndefined();
+  });
+
+  it('显式维度才会带上 parameters.dimension', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(makeResponse(okBody([[1, 2]])));
+    const embedder = new QwenEmbedder({
+      apiKey: 'k',
+      dimension: 2,
+      explicitDimension: true,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    await embedder.embed(['x']);
+    const body = JSON.parse(String((fetchMock.mock.calls[0]![1] as RequestInit).body));
+    expect(body.parameters).toEqual({ dimension: 2 });
+  });
+
+  it('按 text_index 回填（服务端可乱序）', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeResponse({
+        output: {
+          embeddings: [
+            { text_index: 1, embedding: [9, 9] },
+            { text_index: 0, embedding: [1, 1] },
+          ],
+        },
+      }),
+    );
+    const embedder = new QwenEmbedder({
+      apiKey: 'k',
+      dimension: 2,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const r = await embedder.embed(['a', 'b']);
+    expect(r.vectors).toEqual([[1, 1], [9, 9]]);
+  });
+
+  it('兼容网关透传的 data[] 形状', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeResponse({ data: [{ index: 0, embedding: [4, 5] }] }),
+    );
+    const embedder = new QwenEmbedder({
+      apiKey: 'k',
+      dimension: 2,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const r = await embedder.embed(['a']);
+    expect(r.vectors).toEqual([[4, 5]]);
+  });
+
+  it('维度不一致 → 明确报错并提示应填的 embedDimension', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(makeResponse(okBody([[1, 2, 3, 4]])));
+    const embedder = new QwenEmbedder({
+      apiKey: 'k',
+      dimension: 2,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    await expect(embedder.embed(['a'])).rejects.toThrow(/维度不匹配.*4 维.*2 维/s);
+  });
+
+  it('HTTP 200 + code/message 的业务错误也要抛出', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeResponse({ code: 'InvalidParameter', message: 'model not found' }),
+    );
+    const embedder = new QwenEmbedder({
+      apiKey: 'k',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    await expect(embedder.embed(['a'])).rejects.toThrow(/InvalidParameter.*model not found/s);
+  });
+
+  it('鉴权失败映射为 PROVIDER_AUTH_INVALID_API_KEY', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(makeResponse({}, 401));
+    const embedder = new QwenEmbedder({
+      apiKey: 'bad',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    await expect(embedder.embed(['a'])).rejects.toMatchObject({
+      code: ErrorCodes.PROVIDER_AUTH_INVALID_API_KEY,
+    });
+  });
+
+  it('按 batchSize 分批并在拼接后保持原顺序', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(makeResponse(okBody([[1], [2]])))
+      .mockResolvedValueOnce(makeResponse(okBody([[3]])));
+    const embedder = new QwenEmbedder({
+      apiKey: 'k',
+      dimension: 1,
+      batchSize: 2,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const r = await embedder.embed(['a', 'b', 'c']);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(r.vectors).toEqual([[1], [2], [3]]);
   });
 });

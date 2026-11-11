@@ -5,6 +5,34 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-11-11
+
+### 1 · 代码库索引支持 Qwen MaaS（DashScope 原生 embedding 协议）
+
+背景：官方示例（`dashscope.TextEmbedding.call` + `base_http_api_url`）走的是 DashScope **原生**路径
+`{base}/services/embeddings/text-embedding/text-embedding`，与已有的 `openai-compatible`
+（`{base}/embeddings`）不是同一个协议，直接把 URL 填进 openai-compatible 会 404。
+
+- 新增 `codebaseIndex.embedProvider = 'qwen'`：请求
+  `POST {baseUrl}/services/embeddings/text-embedding/text-embedding`，body 为
+  `{ model, input: { texts }, parameters? }`；响应按 `output.embeddings[].text_index` 回填，
+  同时兼容网关透传的 `data[].index` 形状。鉴权、429、5xx、超时重试与 openai-compatible 一致。
+- 默认端点 `https://cn-beijing.maas.qianwenaiapi.com/api/v1`、默认模型
+  `qwen3.7-text-embedding-flash`，可用 `embedBaseUrl` / `embedModel` 覆盖；Key 用
+  `embedApiKey`（留空回退 `qwenVl.apiKey`）。
+- 维度：按模型表默认 1024（qwen3.7-text-embedding-flash / text-embedding-v4 / text-embedding-v3）。
+  服务返回维度与配置不一致时**明确报错并给出应填值**，而不是把错误维度写进向量库；
+  设置页「连接测试」会回报实际维度，照着填即可。
+- 修复 `embedDimension` 的「package.json 默认值吞掉按模型查表」缺陷：改用 `inspect()` 只认用户
+  显式配置，openai-compatible 的 `text-embedding-3-small/large` 现在会正确取 1536 / 3072
+  （此前被强制成 1024，服务端返回 1536 时向量库维度校验直接失败）。
+- 设置页：嵌入引擎下拉新增 `qwen（Qwen MaaS 原生协议）`，补齐端点 / 模型 / 维度提示；
+  `probe_embed` 支持 qwen。
+- 测试：`tests/core/codebase-embedder.test.ts` 新增 9 例（端点与请求体、`text_index` 乱序回填、
+  `data[]` 兼容、显式维度才带 `parameters.dimension`、维度不一致报错、业务错误码、401、分批）；
+  `tests/core/auto-indexer.test.ts` 新增 1 例（qwen 分派：无 Key 软跳过、默认端点/模型/维度），
+  并把配置桩补上 `inspect()`（维度语义从「吃默认值」改成「只认显式配置」）。
+
 ## [2.6.0] - 2026-11-10
 
 修复「任务被中断（宿主崩溃 / 断电 / VS Code 被 kill）后无法回到中断前状态继续」：

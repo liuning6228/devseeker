@@ -729,11 +729,58 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
                 >
                   <option value="local-bert">local-bert（本地，默认）</option>
                   <option value="dashscope">dashscope（阿里云百炼）</option>
+                  <option value="qwen">qwen（Qwen MaaS 原生协议）</option>
                   <option value="openai-compatible">openai-compatible（OpenAI 兼容）</option>
                   <option value="ollama">ollama（本地服务）</option>
                   <option value="bm25">bm25（无模型，词法）</option>
                 </select>
               </SettingRow>
+
+              {embedState.provider === 'qwen' && (
+                <>
+                  <p className="text-xs text-vscode-fg/40 border rounded p-2 bg-vscode-sidebar-bg/50">
+                    Qwen MaaS：走 DashScope 原生 embedding 协议（/services/embeddings/text-embedding/text-embedding），默认端点 https://cn-beijing.maas.qianwenaiapi.com/api/v1、默认模型 qwen3.7-text-embedding-flash，需 API Key。维度默认 1024；若「连接测试」提示维度不一致，请把实际维度填到下方「向量维度」。
+                  </p>
+                  <SettingRow label="API Key" description="已保存时留空不改动；清除走右侧按钮">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        className="w-72 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border focus:outline-none focus:ring-1 focus:ring-vscode-focus"
+                        value={embedState.apiKey}
+                        onChange={(e) => updateEmbedField('apiKey', e.target.value)}
+                        placeholder={embedConfig?.embedApiKeySet ? '已保存（输入新值覆盖）' : 'sk-…（留空回退 qwenVl.apiKey）'}
+                      />
+                      {(embedConfig?.embedApiKeySet || embedState.apiKey) && (
+                        <button
+                          className="px-2 py-1 text-xs rounded border border-vscode-input-border bg-vscode-sidebar-bg text-vscode-fg hover:bg-vscode-list-hoverBackground"
+                          onClick={clearEmbedApiKey}
+                          title="清除已保存的 API Key"
+                        >
+                          清除
+                        </button>
+                      )}
+                    </div>
+                  </SettingRow>
+                  <SettingRow label="Base URL" description="留空使用默认 Qwen MaaS 端点（/api/v1）">
+                    <input
+                      type="text"
+                      className="w-72 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border focus:outline-none focus:ring-1 focus:ring-vscode-focus"
+                      value={embedState.baseUrl}
+                      onChange={(e) => updateEmbedField('baseUrl', e.target.value)}
+                      placeholder="https://cn-beijing.maas.qianwenaiapi.com/api/v1"
+                    />
+                  </SettingRow>
+                  <SettingRow label="模型名" description="留空使用默认 qwen3.7-text-embedding-flash">
+                    <input
+                      type="text"
+                      className="w-72 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border focus:outline-none focus:ring-1 focus:ring-vscode-focus"
+                      value={embedState.model}
+                      onChange={(e) => updateEmbedField('model', e.target.value)}
+                      placeholder="qwen3.7-text-embedding-flash"
+                    />
+                  </SettingRow>
+                </>
+              )}
 
               {(embedState.provider === 'dashscope' || embedState.provider === 'openai-compatible') && (
                 <>
@@ -811,7 +858,7 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
                 </>
               )}
 
-              {(embedState.provider === 'dashscope' || embedState.provider === 'openai-compatible' || embedState.provider === 'ollama') && (
+              {(embedState.provider === 'dashscope' || embedState.provider === 'qwen' || embedState.provider === 'openai-compatible' || embedState.provider === 'ollama') && (
                 <>
                   <SettingRow label="向量维度" description="留空使用引擎默认">
                     <input
@@ -819,7 +866,7 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
                       className="w-28 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border focus:outline-none focus:ring-1 focus:ring-vscode-focus"
                       value={embedState.dimension}
                       onChange={(e) => updateEmbedField('dimension', e.target.value)}
-                      placeholder={embedState.provider === 'dashscope' ? '1024' : embedState.provider === 'openai-compatible' ? '1536' : '768'}
+                      placeholder={embedState.provider === 'dashscope' || embedState.provider === 'qwen' ? '1024' : embedState.provider === 'openai-compatible' ? '1536' : '768'}
                     />
                   </SettingRow>
                   <SettingRow label="批大小" description="留空使用引擎默认">
@@ -859,7 +906,7 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
               )}
 
               <div className="mt-3 space-y-1 text-xs text-vscode-fg/40">
-                <div>• 维度：local-bert 384 / dashscope 1024（text-embedding-v3）/ openai-compatible 1536（text-embedding-3-small）/ ollama 768（nomic-embed-text）</div>
+                <div>• 维度：local-bert 384 / dashscope 1024（text-embedding-v3）/ qwen 1024（qwen3.7-text-embedding-flash）/ openai-compatible 1536（text-embedding-3-small）/ ollama 768（nomic-embed-text）</div>
                 <div>• 切换引擎后旧向量自动失效（不会计算错误），约 3 秒后后台自动重建索引</div>
                 <div>• 成本：嵌入按 token 计费、单价远低于对话模型，以各服务商官网为准</div>
                 <div>• 隐私：API Key 仅存本机设置（界面不回显明文）；云端模式依赖代码片段上传所选服务商，local-bert / ollama / bm25 完全离线</div>

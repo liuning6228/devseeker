@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -1108,12 +1108,13 @@
             "enum": [
               "local-bert",
               "dashscope",
+              "qwen",
               "openai-compatible",
               "ollama",
               "bm25"
             ],
             "default": "local-bert",
-            "description": "Embedding 引擎：local-bert（默认，离线，Xenova/multilingual-e5-small，384 维）/ dashscope（需 API Key，text-embedding-v3，1024 维）/ openai-compatible（任意 OpenAI 兼容 /embeddings 端点：OpenAI / MiniMax / 硅基流动 / 火山引擎等，密钥用 embedApiKey，端点用 embedBaseUrl）/ ollama（本地 Ollama 服务，nomic-embed-text，768 维，零成本）/ bm25（零模型 lexical 保底，无需下载模型，冷启动 <1s，适合低配置机器 / CI / 隐私场景）。切换后会重建索引（向量库与 BM25 快照互不干扰）。注意：本平台缺少 onnxruntime 原生库时（典型是 macOS Intel / darwin-x64，上游自 1.26 起不再提供），local-bert 会自动降级为 bm25 并提示一次，无需手动切换。"
+            "description": "Embedding 引擎：local-bert（默认，离线，Xenova/multilingual-e5-small，384 维）/ dashscope（需 API Key，text-embedding-v3，1024 维）/ qwen（Qwen MaaS：DashScope 原生 embedding 协议，默认端点 https://cn-beijing.maas.qianwenaiapi.com/api/v1、默认模型 qwen3.7-text-embedding-flash、1024 维；端点/模型/维度用 embedBaseUrl / embedModel / embedDimension 覆盖）/ openai-compatible（任意 OpenAI 兼容 /embeddings 端点：OpenAI / MiniMax / 硅基流动 / 火山引擎等，密钥用 embedApiKey，端点用 embedBaseUrl）/ ollama（本地 Ollama 服务，nomic-embed-text，768 维，零成本）/ bm25（零模型 lexical 保底，无需下载模型，冷启动 <1s，适合低配置机器 / CI / 隐私场景）。切换后会重建索引（向量库与 BM25 快照互不干扰）。注意：本平台缺少 onnxruntime 原生库时（典型是 macOS Intel / darwin-x64，上游自 1.26 起不再提供），local-bert 会自动降级为 bm25 并提示一次，无需手动切换。"
           },
           "devSeeker.codebaseIndex.localEmbeddingModel": {
             "type": "string",
@@ -1127,37 +1128,37 @@
           },
           "devSeeker.codebaseIndex.embedApiKey": {
             "type": "string",
-            "markdownDescription": "嵌入服务 API Key（可选）。dashscope / openai-compatible 专用，不再强制共用 `devSeeker.qwenVl.apiKey`；**为空时自动回退 `qwenVl.apiKey`**（兼容存量用户）。注意：DeepSeek / Kimi 无公开 embedding API，不适用。",
+            "markdownDescription": "嵌入服务 API Key（可选）。dashscope / qwen / openai-compatible 专用，不再强制共用 `devSeeker.qwenVl.apiKey`；**为空时自动回退 `qwenVl.apiKey`**（兼容存量用户）。注意：DeepSeek / Kimi 无公开 embedding API，不适用。",
             "editPresentation": "multilineText"
           },
           "devSeeker.codebaseIndex.embedBaseUrl": {
             "type": "string",
-            "description": "嵌入服务端点（可选）。dashscope 未配置时回退 devSeeker.qwenVl.baseUrl；openai-compatible 未配置时默认 https://api.openai.com/v1；ollama 默认 http://127.0.0.1:11434。留空使用各自默认。"
+            "description": "嵌入服务端点（可选）。dashscope 未配置时回退 devSeeker.qwenVl.baseUrl；qwen 默认 https://cn-beijing.maas.qianwenaiapi.com/api/v1；openai-compatible 未配置时默认 https://api.openai.com/v1；ollama 默认 http://127.0.0.1:11434。留空使用各自默认。"
           },
           "devSeeker.codebaseIndex.embedModel": {
             "type": "string",
             "default": "text-embedding-v3",
-            "description": "Embedding 模型名。dashscope 默认 text-embedding-v3；openai-compatible 可填 text-embedding-3-small/large 等；ollama 未配置时默认 nomic-embed-text。local-bert provider 忽略该项。"
+            "description": "Embedding 模型名。dashscope 默认 text-embedding-v3；qwen 默认 qwen3.7-text-embedding-flash（也可填 text-embedding-v4 等）；openai-compatible 可填 text-embedding-3-small/large 等；ollama 未配置时默认 nomic-embed-text。local-bert provider 忽略该项。"
           },
           "devSeeker.codebaseIndex.embedDimension": {
             "type": "integer",
             "default": 1024,
             "minimum": 1,
-            "description": "Embedding 向量维度。默认按模型自动选择（text-embedding-v3=1024 / 3-small=1536 / 3-large=3072，local-bert=384）；dashscope/ollama 未配置时分别默认 1024 / 768。切换维度差异会自动失效旧索引并触发重建。"
+            "description": "Embedding 向量维度。默认按模型自动选择（text-embedding-v3=1024 / qwen3.7-text-embedding-flash=1024 / 3-small=1536 / 3-large=3072，local-bert=384）；dashscope/ollama 未配置时分别默认 1024 / 768。切换维度差异会自动失效旧索引并触发重建。"
           },
           "devSeeker.codebaseIndex.embedBatchSize": {
             "type": "integer",
             "default": 10,
             "minimum": 1,
             "maximum": 25,
-            "description": "代码库索引单次调用 embedding 接口的批大小。dashscope 默认 10（服务端 2026-Q1 起上限 10；频繁超时可降到 5）；ollama 默认 4。"
+            "description": "代码库索引单次调用 embedding 接口的批大小。dashscope / qwen 默认 10（服务端 2026-Q1 起上限 10；频繁超时可降到 5）；ollama 默认 4。"
           },
           "devSeeker.codebaseIndex.embedTimeoutMs": {
             "type": "integer",
             "default": 60000,
             "minimum": 5000,
             "maximum": 300000,
-            "description": "单次 embedding HTTP 请求超时时间（毫秒）。dashscope 默认 60s；ollama 默认 30s。网络慢 / DashScope 冷启动频繁超时可调至 90000-120000"
+            "description": "单次 embedding HTTP 请求超时时间（毫秒）。dashscope / qwen 默认 60s；ollama 默认 30s。网络慢 / DashScope 冷启动频繁超时可调至 90000-120000"
           },
           "devSeeker.webResearch.defaultProvider": {
             "type": "string",
