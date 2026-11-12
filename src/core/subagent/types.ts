@@ -241,6 +241,9 @@ export const DELEGATE_BLOCKED_TOOLS: readonly string[] = [
   'group_create', 'group_send', 'group_add_member', 'group_rename',
   'ask_user_question', 'skill',
   'todo_write', 'switch_mode',
+  // 注：`create_plan` / `update_plan` **不能**进这张全局表——内置 planner preset 与
+  // toolsets:['plan'] 依赖它们产出计划，全局拦会把那条链路一起打死。
+  // 「成员不得改计划文档」由 runner 的 MEMBER_ONLY_DENY 单独收口。
 ];
 
 /** Preset 名称（叶子角色快捷方式，全部为只读角色） */

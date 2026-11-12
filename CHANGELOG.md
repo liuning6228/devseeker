@@ -5,6 +5,60 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.2] - 2026-11-12
+
+### 1 · 团队成员 = 专家模式全量工具（需求口径明确化）
+
+问题：用户要求「子 agent 是专家模式所有的功能，这样组成团队才有意义」；此前实现把成员收窄成
+「只读 + 跨仓 grep + 无终端」，4 个成员在跨仓取证任务里 20 轮全部空转
+（`runtime.log` 里 `read_file` 对工作区外路径持续 `TOOL.EXEC.PERMISSION_DENIED`）。
+文档只写「能力同源」而未枚举工具面，是实现漂移的根因；已在 FR-11 把口径写死。
+
+- **`MEMBER_AGENT_TOOLS = ['*']`**：成员与专家模式同源（读 / 检索 / LSP / 终端 / web / 测试），
+  收窄只剩两处：① 编辑类工具受方案 `scope` 约束（scope 空 = 编辑只读，路径由 `scope-guard` 校验）；
+  ② Leader 专属：`agent`/`create_agent`（不派生）、`group_*`（组织结构）、
+  `ask_user_question`/`switch_mode`/`todo_write`/`skill`（用户级控制）、
+  `create_plan`/`update_plan`（计划落盘）。
+- **成员终端可写**（`allowBashWrite=true`）：与主 loop 共用同一份 `approval-policy.yaml`
+  （`safe=auto` / `risky=confirm`）——`cat` 不再弹窗，`npm test` / `git commit` 按项目策略确认。
+  子代理 loop 之前拿不到 overrides/policy（默认表把 safe 也判 confirm），现由
+  `SubagentRunnerDeps.getApprovalPolicy` 透传，面板缓存最近一次加载结果。
+- **计划工具纳入委托黑名单**：`create_plan`/`update_plan` 不经 scope 守卫，放行等于给了一条
+  绕过写作用域的旁路；计划文件归 Leader。
+- **成员工具集由代码拥有**：`getSubagentRegistry` 对 `team*-expertN` 覆盖
+  `allowedTools = MEMBER_AGENT_TOOLS`、`maxTurns ≥ 30`——升级即生效，不需要重新批准方案。
+- **轮次预算 20 → 30**（`MEMBER_AGENT_MAX_TURNS`）。
+- **出方案强制 scope**：`buildPlanPrompt` 与 panel 的 JSON 骨架改为「每位成员都必须写 scope，
+  分析/建议类至少给 `docs/`」，避免再出现「Agent-4 无 scope → 建议书一个字也写不了」。
+- 移除 v2.7.1 的「成员只读终端」限制（`checkMemberShell` 与相关用例）：与「全量工具」冲突。
+  越界风险改由两道机制承担——编辑类走 scope、终端按审批策略；终端写入不受 scope 约束，
+  由 Leader 验收（已在架构文档写明）。
+
+### 2 · 评审修复（3 BLOCKER + 2 SHOULD）
+
+- **审批门/审计与终端写权限判据统一**：原先「门/审计」按 `writeCapable` 注入、`bash` 写权限按
+  `teamMember` 打开——无 scope 成员与 `subagent.writeEnabled=false` 两种配置下，终端写入
+  **完全无审批、无审计**，一键回退开关也失效。现统一为
+  `mayBashWrite = teamMember && writeEnabled`、`writableLike = writeCapable || mayBashWrite`，
+  门/审计/策略三者同源。
+- **计划工具下沉为成员专属拒绝**：把 `create_plan`/`update_plan` 加进全局
+  `DELEGATE_BLOCKED_TOOLS` 会误伤内置 planner preset 与 `toolsets:['plan']`（它们靠
+  `create_plan` 落盘计划）。现改为 `MEMBER_EXCLUSIVE_DENY`（`member-agent.ts`）+ runner
+  的 `opts.teamMember` 分支，只拦成员。
+- **成员专属拒绝补齐可写面**：`create_skill`（写 `.devseeker/skills/**`）、`memory`
+  （增删持久记忆）、`report_progress`（团队进度只能 Leader 上报）一并纳入成员专属拒绝；
+  全局名单保持不变。
+- **Leader 侧文案与成员能力对齐**：`buildPlanPrompt` 与派发骨架原先写「成员只有只读终端、
+  不跑测试」，与成员 prompt/实际权限相反；统一为「与专家模式同源、终端可写、跑测试可由成员做、
+  你负责验收」，并注明 `read_file`/`list_dir` 仍只限工作区内（跨仓取证走终端）。
+
+### 测试
+
+- `tests/core/member-agent.test.ts`：工具集断言改为「`*` + `isDelegateBlockedFor` 收口」，
+  覆盖无 scope / 有 scope 两种可见集合；Leader 专属工具仍走全局黑名单，
+  计划/技能/记忆/进度四项断言「不在全局黑名单、只在成员专属拒绝」。
+- 全量 `vitest run`：288 文件 / 4189 用例通过（2 skipped）；双端 `tsc --noEmit` 0；`npm run build` 通过。
+
 ## [2.7.0] - 2026-11-11
 
 ### 1 · 代码库索引支持 Qwen MaaS（DashScope 原生 embedding 协议）

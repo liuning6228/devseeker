@@ -185,3 +185,4 @@ describe('checkReadDeny', () => {
     expect(checkReadDeny({ name: 'read_file', args: {}, workspaceRoot: root })).toBeNull();
   });
 });
+

@@ -11,8 +11,10 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { isDelegateBlockedFor } from '../../src/core/subagent/toolset-resolver.js';
 import {
   MEMBER_AGENT_TOOLS,
+  MEMBER_EXCLUSIVE_DENY,
   memberIndexFromAgentName,
   buildMemberAgentSpecs,
   memberAgentDescription,
@@ -84,21 +86,25 @@ describe('buildMemberAgentSpecs', () => {
     expect(specs.map((s) => s.member.name)).toEqual(['Agent-1', 'Agent-2']);
   });
 
-  it('v1.6 · 工具集：三角色 + 通信 + 受限写', () => {
-    // 执行/调试
-    for (const t of ['read_file', 'get_problems']) {
-      expect(MEMBER_AGENT_TOOLS, t).toContain(t);
-    }
-    // v1.6 · 不给 update_plan：会绕过 scope 写 docs/plans，且成员无 create_plan
-    expect(MEMBER_AGENT_TOOLS).not.toContain('update_plan');
-    // v1.6 · 不给 bash：图灵完备，无法按 scope 校验
-    expect(MEMBER_AGENT_TOOLS).not.toContain('bash');
-    // 团队通信（FR-2.4 R3）
-    expect(MEMBER_AGENT_TOOLS).toContain('send_message');
-    // 受限写工具在名单里，但是否放行由 scope 决定
-    for (const t of ['search_replace', 'write_file', 'append_file', 'delete_file']) {
-      expect(MEMBER_AGENT_TOOLS, t).toContain(t);
-    }
+  it('v2.7.2 · 工具集与专家模式同源（* 交由委托守卫收口）', () => {
+    expect(MEMBER_AGENT_TOOLS).toEqual(['*']);
+
+    const probe = [
+      'read_file', 'bash', 'lsp', 'search_web',
+      'search_replace', 'write_file',
+      'agent', 'group_create', 'ask_user_question', 'create_plan', 'update_plan',
+    ];
+    const ctx = { mode: 'team' as const, role: 'worker' as const, depth: 1, maxDepth: 3 };
+    const memberVisible = (t: string, c = ctx) =>
+      !isDelegateBlockedFor('teamx-expert1', t, c) && !MEMBER_EXCLUSIVE_DENY.includes(t.toLowerCase());
+
+    // 无 scope：专家级只读能力 + 终端；编辑类、Leader 专属、成员专属拒绝项都不可见
+    expect(probe.filter((n) => memberVisible(n)))
+      .toEqual(['read_file', 'bash', 'lsp', 'search_web']);
+
+    // 有 scope：编辑类放行（路径由 scope-guard 校验）
+    expect(probe.filter((n) => memberVisible(n, { ...ctx, writeScope: ['src'] })))
+      .toEqual(['read_file', 'bash', 'lsp', 'search_web', 'search_replace', 'write_file']);
   });
 
   it('v1.6 · systemPrompt 写明三角色与写作用域', () => {
@@ -132,7 +138,7 @@ describe('buildMemberAgentSpecs', () => {
     expect(md.startsWith('---\n')).toBe(true);
     expect(md).toContain('description:');
     expect(md).toContain('tools:');
-    expect(md).toContain('max_turns: 20');
+    expect(md).toContain('max_turns: 30');
     expect(md).toContain(MEMBER.role);
   });
 });
@@ -193,8 +199,21 @@ describe('v1.6 · memberIndexFromAgentName（按类型反解成员，避免 scop
     expect(memberIndexFromAgentName('')).toBeUndefined();
   });
 
-  it('成员工具集不含 bash（bash 可绕过 scope，测试命令交给 Leader）', () => {
-    expect(MEMBER_AGENT_TOOLS).not.toContain('bash');
-    expect(MEMBER_AGENT_TOOLS).not.toContain('get_terminal_output');
+  it('Leader 专属工具对成员始终不可见（派生 / 建群 / 直问用户 / 计划落盘）', () => {
+    const ctx = { mode: 'team' as const, role: 'worker' as const, depth: 1, maxDepth: 3 };
+    // 全局黑名单：所有子代理都拦
+    for (const t of [
+      'agent', 'create_agent', 'ask_user_question',
+      'group_create', 'group_add_member', 'group_rename',
+      'switch_mode', 'todo_write',
+    ]) {
+      expect(isDelegateBlockedFor('teamx-expert1', t, ctx), t).toBe(true);
+    }
+    // v2.7.2 · 成员专属拒绝项（计划/技能/记忆/进度）：**不能**进全局黑名单，
+    // 否则 planner preset 与 toolsets:['plan'] 会被误伤
+    for (const t of ['create_plan', 'update_plan', 'create_skill', 'memory', 'report_progress']) {
+      expect(MEMBER_EXCLUSIVE_DENY, t).toContain(t);
+      expect(isDelegateBlockedFor('teamx-expert1', t, ctx), t).toBe(false);
+    }
   });
 });

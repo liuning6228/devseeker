@@ -27,40 +27,45 @@
 import type { OrgPlan, OrgPlanMember } from './team.js';
 
 /**
- * 成员可用的工具白名单（v1.6：三角色 + 通信 + 受限写）。
+ * 团队成员的工具白名单（v2.7.2：与**专家模式同源**）。
  *
- * 写工具在列表里，但**运行时仍要过 `scope` 校验**：
- * - `scope` 缺失/为空 → `scope-guard` 拒绝所有写调用（退化为只读）；
- * - `scope` 命中 → 放行；越界 → 拒绝并上报 Leader。
- * 这样成员不需要为“能不能写”重新物化一份 AGENT.md，权限跟着方案里的 scope 走。
+ * 需求原话：「子 agent 是专家模式所有的功能，这样组成团队才有意义」。
+ * 因此这里不再手写一份收窄名单，而是用 `*` 交给统一的委托守卫收口：
+ * - 编辑类（search_replace/write_file/append_file/delete_file）：只有带 `scope` 时放行，
+ *   路径由 `scope-guard` 逐个校验；`scope` 为空 = 编辑只读；
+ * - 终端（bash）/web/lsp/诊断等：与 Leader 同一套（审批策略也同源）；
+ * - 仍属 Leader 专属：`agent`/`create_agent`（不派生）、`group_*`（组织结构）、
+ *   `ask_user_question`/`switch_mode`/`todo_write`/`skill`（用户级控制）、
+ *   `create_plan`/`update_plan`（计划文件归 Leader）。
+ *
+ * 为什么不继续手写枚举：v2.5 收窄成「只读+编辑」、v2.7.1 又补 bash，每次都要
+ * 同时改 4 处（名单/守卫/prompt/AGENT.md）；`*` 让新工具自动对成员生效，
+ * 由 `isDelegateBlockedFor` 单点决定例外。
  */
-export const MEMBER_AGENT_TOOLS: readonly string[] = [
-  // 执行（读）
-  'read_file',
-  'list_dir',
-  'search_codebase',
-  'search_knowledge',
-  'get_repo_map',
-  'grep_code',
-  // 规划
-  // v1.6 · **不**给 update_plan：它不在编辑工具名单里，会绕过 scope 写 docs/plans，
-  // 而成员又没有 create_plan，实际无文件可改。规划能力体现在汇报里的任务拆解。
-  // 调试
-  'get_problems',
-  // v1.6 · 成员**不**给 bash：bash 是图灵完备的，无法可靠地按 scope 校验，
-  // `sh -c "echo > f"` / `node -e` 都能绕过作用域且不经过审批门。
-  // 需要跑测试/构建时，把命令写进汇报，由 Leader 统一执行（Leader 有全量工具）。
-  // 团队通信（FR-2.4 R3 / FR-11.1）
-  'send_message',
-  // 受限写（运行时按 scope 校验）
-  'search_replace',
-  'write_file',
-  'append_file',
-  'delete_file',
-  // 网络
-  'fetch_content',
-  'read_url',
+export const MEMBER_AGENT_TOOLS: readonly string[] = ['*'];
+
+/**
+ * v2.7.2 · **仅成员**不可用的工具（Leader / 内置子代理不受影响）。
+ *
+ * 为什么不能放进全局 `DELEGATE_BLOCKED_TOOLS`：内置 planner preset 与
+ * `toolsets:['plan']` 依赖 `create_plan`/`update_plan` 产出计划，全局拦会误伤它们；
+ * 而这几项对成员确实是越权面（计划落盘、技能落盘、持久记忆、团队进度）。
+ */
+export const MEMBER_EXCLUSIVE_DENY: readonly string[] = [
+  'create_plan',
+  'update_plan',
+  'create_skill',
+  'memory',
+  'report_progress',
 ];
+
+/**
+ * v2.7.1 · 成员的默认轮次预算。
+ *
+ * 20 轮常在一半就耗尽（成员要先跨仓取证、再改文件、再自查）；30 轮是实测可完成
+ * 一次「读上游 diff → 改 2-3 个文件 → 自查」的下限。
+ */
+export const MEMBER_AGENT_MAX_TURNS = 30;
 
 /**
  * 生成稳定的 agent 名（同时是 `.devseeker/agents/<name>/` 目录名）。
@@ -151,7 +156,10 @@ export function memberAgentSystemPrompt(input: {
     '- 越界的写操作会被运行时拒绝（原因会回给你），需要时用 send_message 告知主智能体；',
     '- 作用域为空时你只读：把需要改的内容作为“建议 patch”交给主智能体执行；',
     '- 删除、重置等破坏性操作先向主智能体报告，不要自己执行；',
-    '- 你**没有终端**：需要跑测试/构建时，把完整命令写进汇报，由主智能体执行。',
+    '- 你拥有**与专家模式一致的全量工具**：读文件/检索/LSP/终端/网络/测试皆可，',
+    '- 跨仓取证走终端（`cat` / `git -C <绝对路径> diff`）；`read_file`/`list_dir` 仍只限工作区内。',
+    '- 编辑类工具（改文件）受上面的写作用域约束；越界时把 patch 建议发给主智能体。',
+    '- 终端可跑测试/构建；写代码优先用编辑工具（可审计、可回滚），终端里的改动主智能体会验收。',
     '',
     '## 沟通',
     '- 需要裁决、汇报进展或遇到阻塞时，用 `send_message` 发给 `leader`；',
@@ -197,6 +205,6 @@ export function buildMemberAgentSpecs(
     systemPrompt: memberAgentSystemPrompt({ teamName, member }),
     tools: MEMBER_AGENT_TOOLS,
     ...(member.scope && member.scope.length > 0 ? { scope: member.scope } : {}),
-    maxTurns: 20,
+    maxTurns: MEMBER_AGENT_MAX_TURNS,
   }));
 }

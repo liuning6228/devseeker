@@ -56,6 +56,7 @@ import { FORK_BOILERPLATE_TAG, buildForkSystemPrompt, isInsideFork } from './for
 import { canSpawn, normalizeIsolation, type IsolationConfig } from './delegation-config.js';
 import { resolveToolsets, applyBlockedTools, isDelegateBlockedFor, type DelegateContext } from './toolset-resolver.js';
 // v1.6 · 成员受限写：每次编辑类调用都校验作用域
+import { MEMBER_EXCLUSIVE_DENY } from '../collab/member-agent.js';
 import {
   checkReadDeny,
   checkWriteScope,
@@ -138,6 +139,16 @@ export interface SubagentRunnerDeps {
    * false → 即使 subagent_type=Implement 也退化为只读（一键回退开关）。
    */
   writeEnabled?: boolean;
+  /**
+   * v2.7.2 · 审批策略（与主 loop 同一份 approval-policy.yaml）。
+   *
+   * 成员拥有全量终端（与专家模式同源），risky 命令必须按项目策略走确认；
+   * 不传时 ToolRunner 用默认表（destructive → confirm），safe 命令也会被拦下。
+   */
+  getApprovalPolicy?: () => {
+    overrides: import('../tools/approval-policy-loader.js').ToolOverride[];
+    policyTable?: Partial<import('../tools/approval-policy.js').ApprovalPolicyTable>;
+  };
   /**
    * 协作上下文（P3 新增，**可选**）。
    *
@@ -278,6 +289,11 @@ export async function runSubagent(
   // 两个条件任一不满足 → 写工具仍被拦（自定义 agent / toolsets:['writer'] 误用 也不会生效）。
   const scopeWrite = (opts.writeScope?.length ?? 0) > 0;
   const writeCapable = (isWriterSubagentType(def.type) || scopeWrite) && deps.writeEnabled !== false;
+  // v2.7.2 · 成员的终端写权限与「审批门/审计」必须同一个判据：
+  // 之前门按 writeCapable、bash 按 teamMember，导致「无 scope 的成员」与
+  // `subagent.writeEnabled=false` 两种配置下终端写入完全无门无审计。
+  const mayBashWrite = opts.teamMember === true && deps.writeEnabled !== false;
+  const writableLike = writeCapable || mayBashWrite;
   // v1.6 · 把本次作用域并进 ctx：否则 `isDelegateBlockedFor` 会在工具层
   // 把编辑类当“非 Writer 类型”拦掉，toolGuard 永远执行不到。
   const delegateCtx = scopeWrite && deps.delegateContext
@@ -285,6 +301,12 @@ export async function runSubagent(
     : deps.delegateContext;
   const allowsWildcard = def.allowedTools.has('*');
   const toolFilter: TaskLoopToolFilter = (tool) => {
+    // v2.7.2 · 成员专属收窄（不进全局黑名单，避免误伤 planner preset / toolsets:['plan']）：
+    // - create_plan/update_plan：计划文件归 Leader，且它们不经 scope 守卫；
+    // - create_skill：会写 `.devseeker/skills/**`（成员读 deny-list 内、且作用域外）；
+    // - memory：可增删持久记忆（后续进 system prompt），属会话级资产；
+    // - report_progress：团队进度条只能由 Leader 上报。
+    if (opts.teamMember && MEMBER_EXCLUSIVE_DENY.includes(tool.name.toLowerCase())) return false;
     if (isDelegateBlockedFor(def.type, tool.name, delegateCtx)) return false;
     if (!writeCapable && isEditTool(tool.name)) return false;
     return allowsWildcard || def.allowedTools.has(tool.name);
@@ -446,8 +468,23 @@ export async function runSubagent(
       toolFilter,
       // M3-H · 写类子代理必须走主会话同一审批门 + 审计 sink（否则就是静默写入）。
       // 只读子代理不注入：它们保持自动执行，行为与旧版完全一致。
-      ...(writeCapable && deps.approvalGate ? { approvalGate: deps.approvalGate } : {}),
-      ...(writeCapable && deps.auditSink ? { auditSink: deps.auditSink } : {}),
+      // v2.7.2 · 成员与专家模式同源：bash 可写、审批策略同 Leader。
+      // 之前对成员关掉审批门 → 全量终端下等于无人把关（rm/git push 都能跑）；
+      // 打开但**不传策略**又会让 safe 命令也弹确认（默认表 destructive→confirm）。
+      // 正确做法是两者一起给：审批门 + 项目 policy（safe=auto / risky=confirm）。
+      ...(writableLike && deps.approvalGate ? { approvalGate: deps.approvalGate } : {}),
+      ...(writableLike && deps.getApprovalPolicy
+        ? (() => {
+          const pol = deps.getApprovalPolicy();
+          return {
+            ...(pol.overrides.length > 0 ? { approvalOverrides: pol.overrides } : {}),
+            ...(pol.policyTable && Object.keys(pol.policyTable).length > 0
+              ? { approvalPolicyTable: pol.policyTable }
+              : {}),
+          };
+        })()
+        : {}),
+      ...(writableLike && deps.auditSink ? { auditSink: deps.auditSink } : {}),
       // v1.6 · 成员受限写：参数级作用域校验（越界直接拒绝，不进审批门）
       // v2.6 · 团队成员额外挂两件事：读面 deny-list（读 .env/.git 等直接拒）
       //        与同文件写锁（`onToolSettled` 成对释放，避免锁表残留）。
@@ -502,7 +539,9 @@ export async function runSubagent(
       // bash 仍保持只读（allowBashWrite=false），写代码只能走编辑工具。
       delegate: {
         role: def.type,
-        allowBashWrite: false,
+        // v2.7.2 · 团队成员与专家模式同源：终端可写（写路径不受 scope 约束，
+        // 由 Leader 验收）；其他子代理仍只读。`writeEnabled=false` 时一并退回只读。
+        allowBashWrite: mayBashWrite,
         ...(def.readPathPrefixes && def.readPathPrefixes.length > 0
           ? { readPathPrefixes: def.readPathPrefixes }
           : {}),

@@ -114,7 +114,15 @@ import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js'
 import { WriteLockTable } from '../core/collab/scope-guard.js';
 import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../core/collab/prompts.js';
 // v2.3.7 · 团队成员 → 专属子代理定义（每个成员一份 AGENT.md，而不是统一 Research）
-import { buildMemberAgentSpecs, isLegacyMemberAgentName, memberAgentName, memberIndexFromAgentName, type MemberAgentSpec } from '../core/collab/member-agent.js';
+import {
+  MEMBER_AGENT_MAX_TURNS,
+  MEMBER_AGENT_TOOLS,
+  buildMemberAgentSpecs,
+  isLegacyMemberAgentName,
+  memberAgentName,
+  memberIndexFromAgentName,
+  type MemberAgentSpec,
+} from '../core/collab/member-agent.js';
 // v2.3.8 · 窗口键反解（用户在某窗口发言时决定投给谁）
 import { parseThreadKey, peerOf } from '../core/collab/thread-route.js';
 // v2.4.0 · 窗口缓冲落盘（重载秒开；权威数据仍在 SQLite）
@@ -3761,8 +3769,8 @@ export class DualMindChatPanel {
       '{"rationale":"分组依据（一句话）","parallelism":2,"members":[{"name":"Agent-1","role":"角色","duty":"职责","reason":"为什么需要它而不是主智能体兼任","capabilities":["agent","planner","debugger"],"goal":"本轮目标","initialTask":"首批任务","scope":["src/module-a","src/module-b/*.ts"]}]}\n' +
       `硬约束：成员数 1–${maxSub}；角色不可重叠；宁可少而精（2 个真并行优于 5 个互相等待）。\n` +
       '写作用域 `scope` 是**相对工作区根**的目录或 glob（如 "src/core"、"src/**/*.ts"）；' +
-      '不写或空数组 = 该成员只读（所有写操作由你执行）。只把该成员真正需要改的路径放进去，' +
-      '不要写 "**" 或 "/"（那是全工作区写权限）。',
+      '**每位成员都必须给 scope**：实现类给要改的代码目录，分析/建议类至少给 "docs/"（否则它只读、写不了交付物）；' +
+      '不要写 "**" 或 "/"（那是全工作区写权限）。成员拥有与专家模式同源的全量工具（含可写终端与测试）；跨仓取证用终端，编辑类受 scope 约束、由你验收。',
       undefined,
       { origin: 'system' },
     ).catch((e) => {
@@ -6413,6 +6421,9 @@ export class DualMindChatPanel {
     };
     // 同步加载策略（异步不阻塞 ToolRunner 构造，decideApproval 在 run 时才执行）
     const { overrides, policyTable } = await loadPolicy();
+    // v2.7.2 · 缓存给子代理 loop（成员终端与主 loop 同策略）
+    this.approvalOverridesCache = overrides;
+    this.approvalPolicyTableCache = policyTable;
 
     // CVW · 变更验证门配置（docs/verification-workflow-optimization-plan.md §4.7）
     const verificationConfig = normalizeVerificationConfig({
@@ -7819,7 +7830,19 @@ export class DualMindChatPanel {
     } catch (e) {
       log.warn({ err: String(e) }, 'AgentLoader.load failed');
     }
-    return createSubagentRegistry(loader.list());
+    // v2.7.1 · 团队成员的**工具集由代码拥有**，不跟随磁盘上的 AGENT.md：
+    // 升级后旧团队的文件仍是旧工具列表（例如没有 bash），会让成员继续空转。
+    // 这里对 `team*-expertN` 统一覆盖为当前 MEMBER_AGENT_TOOLS / 轮次预算，
+    // 保证「升级即生效」，不需要用户重新批准方案。
+    const customs = loader.list().map((d) => {
+      if (!/^team[a-z0-9]+-expert\d+$/i.test(d.type)) return d;
+      return {
+        ...d,
+        allowedTools: new Set(MEMBER_AGENT_TOOLS),
+        maxTurns: Math.max(d.maxTurns ?? 0, MEMBER_AGENT_MAX_TURNS),
+      };
+    });
+    return createSubagentRegistry(customs);
   }
 
   /**
@@ -8971,6 +8994,17 @@ export class DualMindChatPanel {
   private _embedderCache?: Embedder;
 
   /**
+   * v2.7.2 · 主 loop 最近一次加载的审批策略，供子代理 loop 复用。
+   *
+   * 成员与专家模式同源（终端可写），必须用**同一份** approval-policy.yaml：
+   * 否则 ToolRunner 退回默认表（destructive→confirm），成员的 `cat` 也会弹确认。
+   */
+  private approvalOverridesCache: import('../core/tools/approval-policy-loader.js').ToolOverride[] = [];
+  private approvalPolicyTableCache:
+    | Partial<import('../core/tools/approval-policy.js').ApprovalPolicyTable>
+    | undefined;
+
+  /**
    * 异步构造 embedder（reindex / 手动检索路径专用）。
    * 根据 `codebaseIndex.embedProvider` 分派：local-bert / dashscope / ollama。
    */
@@ -9632,6 +9666,11 @@ export class DualMindChatPanel {
       writeEnabled,
       // v2.6 · 成员同文件写锁（按会话生命周期重置）
       writeLocks: this.writeLocks,
+      // v2.7.2 · 成员终端与主 loop 同审批策略（safe=auto / risky=confirm）
+      getApprovalPolicy: () => ({
+        overrides: this.approvalOverridesCache,
+        ...(this.approvalPolicyTableCache ? { policyTable: this.approvalPolicyTableCache } : {}),
+      }),
     };
   }
 
