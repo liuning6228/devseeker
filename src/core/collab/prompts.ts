@@ -311,3 +311,25 @@ export function renderPlanMessage(plan: OrgPlan): string {
   lines.push('', '回复「可以」我就创建；要调整直接说（例如「不要前端」）。');
   return lines.join('\n');
 }
+
+/**
+ * v2.7.3 · 群聊派发：Leader 在群里发的任务，转成成员可执行的指令。
+ *
+ * 成员看到的是「一条来自主智能体的群任务」而不是普通聊天，因此要求：
+ * 直接执行、在群窗口回报（群聊消息由宿主回写），不要向用户提问。
+ */
+export function buildGroupDispatchPrompt(input: {
+  readonly groupName: string;
+  readonly leaderName: string;
+  readonly body: string;
+}): string {
+  return [
+    `【群聊任务｜#${input.groupName}】来自主智能体（${input.leaderName}）：`,
+    input.body,
+    '',
+    '要求：',
+    '1. 直接执行上述任务（不要只回复"收到"）；',
+    '2. 完成后把结论/改动摘要发回本群（send_message 的目标写 `group--<群 id>`，或直接回复 leader）；',
+    '3. 需要裁决时发给 `leader`，不要在群里反复讨论。',
+  ].join('\n');
+}

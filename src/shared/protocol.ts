@@ -240,8 +240,15 @@ export type TaskEvent =
       taskId: string;
       /** 主会话中触发本次子代理的 Agent 工具调用 id */
       parentToolCallId: string;
-      /** 子代理类型（Browser / Research / preset 名等，用于展示） */
+      /** 子代理类型（Browser / Research / preset 名 / 团队成员等，用于展示） */
       agentType: string;
+      /**
+       * v2.7.4 · 本次运行的稳定 agentId（`agent-<8hex>`）。
+       *
+       * 团队成员详情视图要按「成员 agentId」归档执行过程；`agentType` 是类型名
+       * （同一成员多次派发相同），不能作为运行实例的键。缺省（旧宿主）时前端回落 agentType。
+       */
+      agentId?: string;
       progress: SubagentProgressEvent;
     };
 
@@ -650,6 +657,11 @@ export interface ThreadSummaryPayload {
   /** 显示标题，如「Alpha ↔ Agent-1」或「#dev」 */
   readonly title: string;
   readonly participantNames: readonly string[];
+  /**
+   * v2.7.4 · 参与者（含 id/role）：成员详情页要靠 `role='worker'` 的 id
+   * 找到该成员这次运行的执行过程（subagent_event.agentId）。旧宿主不传时前端不展示。
+   */
+  readonly participants?: readonly { id: string; name: string; role: 'main' | 'worker' | 'user' }[];
   readonly messageCount: number;
   /** 最后一条正文摘要（≤ 60 字） */
   readonly lastText: string;

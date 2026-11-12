@@ -152,11 +152,12 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
       };
     }
 
-    // v2.3.8 · 群聊：`to` 可以是 `group--<groupId>`。
+    // 群聊：`to` 可以是 `group--<groupId>`。
     //
-    // 群不是一个可 resume 的 agent，所以不走 findRunningAgent；
-    // 只写群线程（由 onMessageSent 扇出到成员）。群员本轮是否响应由 Leader 决定，
-    // 因此这里明确告诉 Leader：“消息已入群，需要跟进请再发指令”。
+    // 群不是一个可 resume 的 agent，所以不走 findRunningAgent；消息写入群线程后，
+    // 宿主（panel）会：
+    //   - Leader 发的消息 → 串行派发给群内每个成员（v2.7.3 群聊派发），
+    //   - 成员发的消息 → 只通知 Leader（不扇出给其他成员，避免群内互刷）。
     const target = args.to.trim();
     if (target.startsWith('group--')) {
       let delivered = true;
@@ -178,7 +179,7 @@ export class SendMessageTool implements ITool<SendMessageArgs, ToolResult> {
         ok: true,
         content: [
           `<group_message_sent to="${escapeAttr(target)}"/>`,
-          '（消息已写入群聊窗口。群成员不会自动响应；需要他们行动时，请对具体 agentId 发 send_message。）',
+          '（消息已写入群聊，并已派发给群内成员（串行执行）；成员的回报会出现在群窗口。需要单独追问时再用 send_message 指定 agentId。）',
         ].join('\n'),
       };
     }

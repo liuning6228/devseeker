@@ -25,6 +25,8 @@
  */
 
 import { useEffect, useState } from 'react';
+import { SubagentRunPanel } from './chat/SubagentRunPanel.js';
+import type { SubagentRunState } from '../state/subagent-runs.js';
 import { ThreadView } from './org/ThreadView.js';
 import { Timeline, type TimelineItem } from './org/Timeline.js';
 import type { ThreadMessagePayload, ThreadSummaryPayload } from '../protocol.js';
@@ -69,11 +71,17 @@ export interface ThreadPaneProps {
    * 先确认、再在本轮结束生效；「立即停止」是另一个按钮（■）。
    */
   readonly onPause?: () => void;
+  /**
+   * v2.7.4 · 该窗口对应子代理的「执行过程」（轮次/工具/正文）。
+   *
+   * 只在「子智能体 ↔ 主智能体」窗口传入；与聊天区并列、可折叠（与进度窗同构）。
+   */
+  readonly run?: SubagentRunState;
 }
 
 export function ThreadPane({
   thread, view, onViewChange, messages, hasMoreBefore, onLoadMore, onSend, onClose,
-  timelineItems, onExport, mentionCandidates, memberStates, isRunning, onAbort, onPause,
+  timelineItems, onExport, mentionCandidates, memberStates, isRunning, onAbort, onPause, run,
 }: ThreadPaneProps): JSX.Element {
   const isAgentOnly = thread.kind === 'agent-agent';
   const [pauseConfirming, setPauseConfirming] = useState(false);
@@ -213,6 +221,9 @@ export function ThreadPane({
           </button>
         </div>
       </div>
+
+      {/* v2.7.4 · 成员详情：聊天窗口之上并列「执行过程」（可折叠） */}
+      {run && <SubagentRunPanel run={run} />}
 
       {view === 'timeline' ? (
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>

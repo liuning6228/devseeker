@@ -5,6 +5,56 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.4] - 2026-11-12
+
+### 1 · 智能体详情视图（先出 mockup，再实施）
+
+交互目标：点**主智能体**看「总体进度 + 主对话」；点**子智能体**看「与主智能体的对话 +
+它自己的执行过程（可折叠，与进度窗同构）」。原来点成员只看到聊天窗口，执行过程散在
+主对话的 Agent 卡里，切走就丢。
+
+- **设计稿先行**：新增 `docs/plans/mockups/09-agent-detail.html`（可交互：侧栏点主智能体/成员切换、
+  进度与执行过程均可折叠），并在索引页加入口。
+- **主智能体视图**：主对话区顶部保留 `ProgressPanel`（总体进度）；打开成员窗口时隐藏它，
+  避免与「执行过程」重复占位。
+- **成员视图**：`ThreadPane` 标题栏下新增 `SubagentRunPanel`——「第 n/max 轮 · x 次工具 ·
+  用时 · 状态」，主体按轮次展示工具调用（✓/✗/耗时）与正文片段，底部给结束摘要；点头部折叠。
+- **数据通路**：`subagent_event` 增加 `agentId`（运行实例，事件桥 `setAgentId` 在派发前补上）；
+  `threads_snapshot` 增加 `participants`（id/name/role），前端用 `role='worker'` 的 id 定位该成员
+  这次运行的执行过程。
+- **前端归档**：新增 `webview-ui/src/state/subagent-runs.ts`（纯函数 + 有界容器：LRU 8 个运行、
+  120 步、正文 4000 字），与 reducer 里随消息卡片的 `subagent_event` 分离；文本事件按 250ms
+  节流刷新，避免每个 token 触发整页重渲染。
+- **测试**：`webview-ui/src/state/__tests__/subagent-runs.test.ts` 8 例（start/turn/tool/text/end、
+  重复 tool_end 幂等、restart 清正文、正文截尾、运行中状态、按 agentId 分桶、agentType 回落、LRU 淘汰）。
+
+## [2.7.3] - 2026-11-12
+
+### 1 · 群聊派发：Leader 在群里发任务 → 成员执行 → 回报到群窗口
+
+问题：`send_message` 到 `group--<gid>` 只写线程（`recipientIds: []`），成员**收不到**；
+成员也不能在群里发言；`group_create` 的返回文案还在承诺「@ 会创建 60 秒回复义务」
+（v2.3.11 已撤销）。所以「主智能体通过群聊派发任务」这条链路实际是断的。
+
+- **Leader → 群 → 成员的扇出**：`onMessageSent` 群分支在写完线程后按 `threadKey` 排队，
+  串行对群内每个 `worker` 调 `resume(buildGroupDispatchPrompt(...))`；成员回报写回同一群窗口
+  （sender=成员、recipientIds=[leader]），全部跑完给 Leader 邮箱投一条回执并 `wakeLeaderIfIdle`
+  验收。`group_send` 立即返回，不阻塞 Leader 的回合；同一群的多批任务串行执行（Q-8=A）。
+- **成员可在自己所在的群发言**（FR-11.2 R4）：`guardCollabSend` 对 `group--` 目标不再一律
+  拒绝非 Leader，改为「必须是该群参与者」；成员的群消息只通知 Leader，不扇出给其他成员，避免互刷。
+- **派发提示词**：新增 `buildGroupDispatchPrompt()`（群名 / Leader 名 / 原任务 / 「直接执行、
+  回报到群」三要求），并补单测。
+- **文案纠正**：`group_create` 返回不再承诺 @ 回复义务，改为说明「群内任务会被逐个派发给成员」；
+  `send_message` 的群分支结果改为「已派发（串行执行），回报会出现在群窗口」。
+- **派发防护**：会话已切走 / 群已归档 / 成员 `paused` / 成员不在可续跑窗口 → 跳过并在群里
+  追加系统提示；单个成员失败不阻断后续成员。
+
+### 测试
+
+- `tests/core/prompts.test.ts` 新增 `buildGroupDispatchPrompt` 用例（群名/Leader/原任务/
+  「直接执行」/回报目标）。
+- 全量 `vitest run`：288 文件 / 4190 用例通过（2 skipped）；双端 `tsc --noEmit` 0；`npm run build` 通过。
+
 ## [2.7.2] - 2026-11-12
 
 ### 1 · 团队成员 = 专家模式全量工具（需求口径明确化）

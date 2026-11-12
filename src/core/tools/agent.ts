@@ -301,6 +301,8 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
 
     // v2.1 · 与 executeNewPath 一致：派发前分配 agentId 并通知上层
     const legacyAgentId = `agent-${randomUUID().slice(0, 8)}`;
+    // v2.7.4 · 让后续 subagent_event 带上运行实例 id（成员详情页按它归档执行过程）
+    bridge.setAgentId(legacyAgentId);
     try {
       this.deps.onSpawned?.({
         agentId: legacyAgentId,
@@ -489,6 +491,8 @@ export class AgentTool implements ITool<AgentToolArgs, ToolResult> {
     };
     // v2.1 · 派发前先分配稳定 agentId，并通知上层（团队模式用于回写成员）
     const agentId = `agent-${randomUUID().slice(0, 8)}`;
+    // v2.7.4 · 同上：事件桥补运行实例 id
+    bridge.setAgentId(agentId);
     const runOpts: RunSubagentOptions = {
       invocation,
       signal: ctx.signal,

@@ -26,6 +26,8 @@ export interface SubagentBridgeContext {
   parentToolCallId: string;
   /** 子代理类型（Browser / Research / preset 名等） */
   agentType: string;
+  /** v2.7.4 · 运行实例 id；可在 `setAgentId` 之后补上（AgentTool 在派发前才生成） */
+  agentId?: string;
   /** 派发描述（卡片首行展示） */
   description: string;
   /** 步数预算（def.maxTurns），供卡片展示进度/ETA；缺省不展示 */
@@ -48,6 +50,11 @@ export interface SubagentEventBridge {
   end: (ok: boolean, summary: string, toolCalls: number, partial?: boolean) => void;
   /** 清理定时器（异常路径兜底，防止悬挂） */
   dispose: () => void;
+  /**
+   * v2.7.4 · 补上本次运行的 agentId（AgentTool 在 createBridge 之后才生成 id）。
+   * 之后的事件都会带上它，供「成员详情页」按运行实例归档执行过程。
+   */
+  setAgentId: (agentId: string) => void;
 }
 
 /** 文本增量合并窗口（ms）：避免逐 token 触发 webview 重渲染 */
@@ -62,12 +69,15 @@ export function createSubagentEventBridge(ctx: SubagentBridgeContext): SubagentE
   /** 步骤开始时间：toolId → 子代理内部 tool_exec_start.startTime */
   const stepStartedAt = new Map<string, number>();
 
+  /** v2.7.4 · 运行实例 id（可后置补上） */
+  let runAgentId: string | undefined = ctx.agentId;
   const emit = (progress: SubagentProgressEvent): void => {
     ctx.emit?.({
       type: 'subagent_event',
       taskId: ctx.taskId,
       parentToolCallId: ctx.parentToolCallId,
       agentType: ctx.agentType,
+      ...(runAgentId ? { agentId: runAgentId } : {}),
       progress,
     });
   };
@@ -184,5 +194,9 @@ export function createSubagentEventBridge(ctx: SubagentBridgeContext): SubagentE
     }
   };
 
-  return { onEvent, flush, end, dispose };
+  const setAgentId = (agentId: string): void => {
+    runAgentId = agentId;
+  };
+
+  return { onEvent, flush, end, dispose, setAgentId };
 }

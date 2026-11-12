@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  buildGroupDispatchPrompt,
   buildPlanPrompt,
   parseMemberCapabilities,
   parseMemberScope,
@@ -239,5 +240,22 @@ describe('v1.6 · parseMemberScope 归一与排序（避免签名抖动）', () 
     expect(parseMemberScope(['./src', 'docs'])).toEqual(['docs', 'src']);
     expect(parseMemberScope(['docs', 'src'])).toEqual(['docs', 'src']);
     expect(parseMemberScope(['src/', 'src'])).toEqual(['src']);
+  });
+});
+
+describe('buildGroupDispatchPrompt（v2.7.3 群聊派发）', () => {
+  it('包含群名/主智能体/原任务与执行要求', () => {
+    const p = buildGroupDispatchPrompt({
+      groupName: '迁移攻坚',
+      leaderName: 'DraftPort',
+      body: '把 scope-guard.ts 同步到 dest 并更新 MANIFEST',
+    });
+    expect(p).toContain('#迁移攻坚');
+    expect(p).toContain('DraftPort');
+    expect(p).toContain('把 scope-guard.ts 同步到 dest 并更新 MANIFEST');
+    // 必须要求执行而不是回执
+    expect(p).toContain('直接执行');
+    expect(p).toContain('group--<群 id>');
+    expect(p).toContain('leader');
   });
 });

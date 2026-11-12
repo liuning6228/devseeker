@@ -112,7 +112,12 @@ import {
 } from '../core/collab/mention-obligation.js';
 import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js';
 import { WriteLockTable } from '../core/collab/scope-guard.js';
-import { parseOrgPlan, renderPlanMessage, renderTeamPhaseSection } from '../core/collab/prompts.js';
+import {
+  buildGroupDispatchPrompt,
+  parseOrgPlan,
+  renderPlanMessage,
+  renderTeamPhaseSection,
+} from '../core/collab/prompts.js';
 // v2.3.7 · 团队成员 → 专属子代理定义（每个成员一份 AGENT.md，而不是统一 Research）
 import {
   MEMBER_AGENT_MAX_TURNS,
@@ -525,6 +530,13 @@ export class DualMindChatPanel {
    * 会直接覆盖 A 的目标，A 永远等不到镜像回复；不带会话还会镜到别的会话去。
    */
   private pendingLeaderDmMirrors: Array<{ readonly sessionId: string; readonly threadKey: string }> = [];
+  /**
+   * v2.7.3 · 群聊派发的串行队列（按 threadKey）。
+   *
+   * `group_send` 必须立即返回（Leader 的回合不能被成员的工作卡住），
+   * 但同一群的多批任务不能并发跑（会互相踩写作用域/线程顺序），所以排队串行。
+   */
+  private readonly groupDispatchQueues = new Map<string, Promise<void>>();
   /** v2.1.9 · 上次推送的 Leader 待处理数（-1 = 未推过），用于去重避免每轮刷 */
   private lastInboxTotal = -1;
   /**
@@ -1188,6 +1200,21 @@ export class DualMindChatPanel {
             // 也没有写群线程的权限（群只允许 Leader 发言），建义务只会 100% 超时误报，
             // 并把成员卡在「未完成义务达到上限」里发不出消息。mentions 仅用于 UI 展示。
             this.pushThreads(sessionId);
+            // v2.7.3 · 群聊派发：Leader 在群里发任务 → 串行唤醒群内成员执行，
+            // 成员回报写回同一群窗口；群任务跑完后回执 Leader（邮箱 + 空闲唤醒）。
+            // 成员在群里发言：只通知 Leader（不扇出给其他成员，避免群内互刷）。
+            if (senderIsLeader) {
+              this.scheduleGroupDispatch(sessionId, to, message, messageId);
+            } else {
+              this.enqueueLeaderSteering(
+                sessionId,
+                to,
+                messageId,
+                `群聊消息（来自 ${senderName}）：${message}`,
+                now,
+              );
+              this.wakeLeaderIfIdle('群聊窗口有新消息，请查看并处理。');
+            }
             return true;
           }
 
@@ -2813,6 +2840,12 @@ export class DualMindChatPanel {
           kind: t.kind,
           title: t.group ? `#${t.group.name}` : names.join(' ↔ '),
           participantNames: names,
+          // v2.7.4 · 成员详情页用 id 定位「执行过程」
+          participants: t.participants.map((p) => ({
+            id: p.id,
+            name: p.name,
+            role: (p.role ?? 'worker') as 'main' | 'worker' | 'user',
+          })),
           messageCount: t.seq,
           lastText: (last?.content.text ?? '').replace(/\s+/g, ' ').slice(0, 60),
           lastTs: last?.ts ?? t.updatedAt,
@@ -3355,7 +3388,20 @@ export class DualMindChatPanel {
       // v2.3.10 · 群聊目标：仍限 Leader，但**不再提前放行** —— 后面的频率/去重/防震荡照样生效
       const isGroupTarget = to.startsWith('group--');
       if (isGroupTarget && !senderIsLeader) {
-        return { allowed: false, reason: '只有主智能体能向群聊发言（FR-3.4）' };
+        // v2.7.3 · 成员可以在**自己所在的群**发言（FR-11.2 R4），但不能发到别的群
+        let isGroupMember = false;
+        if (db) {
+          try {
+            const th = new ThreadStore(db).getThread(to);
+            isGroupMember = th?.participants.some((p) => p.id === from) === true;
+          } catch { /* 读失败按非成员处理 */ }
+        }
+        if (!isGroupMember) {
+          return {
+            allowed: false,
+            reason: '只有主智能体或该群成员可以向这个群发言（FR-3.4 / FR-11.2 R4）',
+          };
+        }
       }
       const sender = {
         id: from,
@@ -4219,6 +4265,140 @@ export class DualMindChatPanel {
     this.pushThreads(sid);
     this.handleGetThreadMessages(threadKey);
     this.pushCollabInbox(sid);
+  }
+
+  /**
+   * v2.7.3 · 群聊派发调度：Leader 在群里发的任务，串行派给群内每个成员。
+   *
+   * 只在宿主侧排队（不阻塞工具调用）：`send_message` 到 `group--<gid>` 立即返回，
+   * 成员工作完成后回报写回同一个群窗口，并给 Leader 一条「已执行完毕」的回执。
+   */
+  private scheduleGroupDispatch(
+    sessionId: string,
+    threadKey: string,
+    body: string,
+    sourceMessageId: string,
+  ): void {
+    const prev = this.groupDispatchQueues.get(threadKey) ?? Promise.resolve();
+    const next = prev
+      .catch(() => { /* 上一批失败不阻塞下一批 */ })
+      .then(() => this.runGroupDispatch(sessionId, threadKey, body, sourceMessageId))
+      .catch((e) => {
+        log.warn({ err: String(e), threadKey }, 'group dispatch failed');
+      })
+      .finally(() => {
+        if (this.groupDispatchQueues.get(threadKey) === next) {
+          this.groupDispatchQueues.delete(threadKey);
+        }
+      });
+    this.groupDispatchQueues.set(threadKey, next);
+  }
+
+  /** v2.7.3 · 群聊派发的执行体（串行；每个成员各自 resume 一次）。 */
+  private async runGroupDispatch(
+    sessionId: string,
+    threadKey: string,
+    body: string,
+    sourceMessageId: string,
+  ): Promise<void> {
+    const db = this.sqliteDb;
+    if (!db || !readCollabConfig().enabled) return;
+    const threads = new ThreadStore(db);
+    const thread = threads.getThread(threadKey);
+    if (!thread || thread.archived || thread.sessionId !== sessionId) return;
+    // 会话已切走 / 群已删：不再派发（成员属于那个会话）
+    if (this.currentSession?.id !== undefined && this.currentSession.id !== sessionId) return;
+
+    const leader = thread.participants.find((p) => p.role === 'main');
+    const leaderId = leader?.id ?? 'leader';
+    const leaderName = leader?.name ?? '主智能体';
+    const groupName = thread.group?.name ?? threadKey;
+    const members = thread.participants.filter((p) => p.role === 'worker' && p.id !== leaderId);
+    if (members.length === 0) return;
+
+    const team = this.teamStore?.list(sessionId).find(
+      (t) => (t.members ?? []).some((m) => members.some((p) => p.id === m.id)),
+    );
+    const prompt = buildGroupDispatchPrompt({ groupName, leaderName, body });
+    const delivered: string[] = [];
+
+    for (const p of members) {
+      const rec = (team?.members ?? []).find((m) => m.id === p.id);
+      if (rec?.state === 'paused') continue;
+      const resumer = this.findMemberResumer(p.id);
+      if (!resumer) {
+        this.appendGroupSystemNote(
+          threads,
+          threadKey,
+          `群任务未能派发给 ${p.name}：它尚未创建或已超出可续跑窗口`,
+          sessionId,
+        );
+        continue;
+      }
+      try {
+        const r = await resumer.resume(prompt);
+        const now = Date.now();
+        threads.appendMessage({
+          threadKey,
+          messageId: `msg-a-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          ts: now,
+          sender: { id: p.id, name: p.name, type: 'agent', role: 'worker' },
+          recipientIds: [leaderId],
+          kind: 'text',
+          content: { text: r.summary || '（无输出）' },
+          delivery: { priority: 'P1', requiresReply: false },
+        });
+        delivered.push(p.name);
+        this.pushThreads(sessionId);
+        this.handleGetThreadMessages(threadKey);
+      } catch (e) {
+        this.appendGroupSystemNote(
+          threads,
+          threadKey,
+          `成员 ${p.name} 执行群任务失败：${e instanceof Error ? e.message : String(e)}`,
+          sessionId,
+        );
+      }
+    }
+
+    if (delivered.length > 0) {
+      const now = Date.now();
+      // 回执走 Leader 邮箱（SP-1 轮边界消费）；Leader 空闲时唤醒一轮
+      this.enqueueLeaderSteering(
+        sessionId,
+        threadKey,
+        sourceMessageId,
+        `群聊任务已执行完毕：${delivered.join('、')} 已回报，结果见群窗口 #${groupName}。`,
+        now,
+      );
+      this.wakeLeaderIfIdle('群聊任务已执行完毕，请查看群窗口并验收。');
+    }
+  }
+
+  /** v2.7.3 · 往群线程追加一条系统提示（派发失败/跳过等），不影响主流程。 */
+  private appendGroupSystemNote(
+    threads: ThreadStore,
+    threadKey: string,
+    text: string,
+    sessionId: string,
+  ): void {
+    try {
+      const now = Date.now();
+      threads.appendMessage({
+        threadKey,
+        messageId: `sys-g-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        ts: now,
+        sender: { id: 'system', name: '系统', type: 'agent', role: 'worker' },
+        recipientIds: [],
+        kind: 'system',
+        content: { text },
+        delivery: { priority: 'P3', requiresReply: false },
+      });
+      this.pushThreads(sessionId);
+      this.handleGetThreadMessages(threadKey);
+    } catch (e) {
+      log.warn({ err: String(e), threadKey }, 'appendGroupSystemNote failed');
+    }
   }
 
   /**

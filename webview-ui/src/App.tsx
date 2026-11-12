@@ -41,6 +41,7 @@ import {
 // v2.4.1 · 反解线程键：判断点开的窗口是不是「主智能体」（它等价于主对话）
 import { acceptThreadPayload, isLeaderDmThread } from '../../src/core/collab/thread-route';
 import { ProgressPanel } from './components/chat/ProgressPanel.js';
+import { upsertSubagentRun, type SubagentRunState } from './state/subagent-runs.js';
 import { Composer } from './components/Composer';
 import { StatusBar, ContextBadge } from './components/StatusBar';
 import { SessionDrawer } from './components/SessionDrawer';
@@ -410,6 +411,17 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
    */
   const buffersRef = useRef(new ThreadBuffers());
 
+  /**
+   * v2.7.4 · 子代理执行过程（按运行实例 agentId 归档，LRU 8 个）。
+   *
+   * 与 reducer 的 `subagent_event` 卡片刻意分开：卡片随消息流走，详情页需要
+   * 独立于消息流存在；这里只存轻量步骤，不参与 LLM 上下文。
+   */
+  const subagentRunsRef = useRef(new Map<string, SubagentRunState>());
+  /** 文本事件 100ms 一次：节流成 250ms 一次重渲染 */
+  const subagentRunsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [, bumpSubagentRuns] = useState(0);
+
   /** 把缓冲内容映射到主区域渲染状态 */
   const paintFromBuffer = (threadKey: string): void => {
     const buf = buffersRef.current.get(threadKey);
@@ -747,6 +759,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   useEffect(() => {
     return () => {
       if (modeSwitchTimerRef.current) clearTimeout(modeSwitchTimerRef.current);
+      if (subagentRunsTimerRef.current) clearTimeout(subagentRunsTimerRef.current);
     };
   }, []);
 
@@ -766,6 +779,25 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
       switch (msg.type) {
         case 'task_event': {
           const event = msg.event as TaskEvent;
+
+          // v2.7.4 · 成员详情页：把 subagent_event 归档成「执行过程」
+          if (event.type === 'subagent_event') {
+            upsertSubagentRun(subagentRunsRef.current, {
+              agentId: event.agentId,
+              agentType: event.agentType,
+              event: event.progress,
+            });
+            if (event.progress.type === 'subagent_text') {
+              if (!subagentRunsTimerRef.current) {
+                subagentRunsTimerRef.current = setTimeout(() => {
+                  subagentRunsTimerRef.current = null;
+                  bumpSubagentRuns((v) => v + 1);
+                }, 250);
+              }
+            } else {
+              bumpSubagentRuns((v) => v + 1);
+            }
+          }
 
           // M6-4 · D-21：新任务开始时若仍有未闭合会话（上个任务的 task_end 丢失/宿主异常），
           // 先统一收敛写回，避免会话与 buffer 在 StreamController 中常驻
@@ -1496,6 +1528,18 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const activeThreadSummary = mainThreadKey
     ? threads.find((t) => t.threadKey === mainThreadKey)
     : undefined;
+  /**
+   * v2.7.4 · 当前窗口对应的子代理运行（仅「成员 ↔ 主智能体」窗口）。
+   *
+   * 取 `role='worker'` 的参与者 id 作为键（宿主在 threads_snapshot 里带上 id/role），
+   * 找不到就不显示执行过程面板——不影响聊天窗口本身。
+   */
+  const activeRunWorkerId = activeThreadSummary?.kind === 'agent-agent'
+    ? activeThreadSummary.participants?.find((p) => p.role === 'worker')?.id
+    : undefined;
+  const activeSubagentRun = activeRunWorkerId
+    ? subagentRunsRef.current.get(activeRunWorkerId)
+    : undefined;
   /** v2.3.13 · 成员状态表（群成员条状态点 / @ 补全共用）：active=工作中，pending=待审批 */
   const memberStates: Record<string, 'active' | 'pending' | 'paused'> = {};
   for (const t of teams) {
@@ -1677,7 +1721,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
               {collabToast}
             </div>
           )}
-          {progress && (
+          {progress && !mainThreadKey && (
             <ProgressPanel
               percent={progress.percent}
               summary={progress.summary}
@@ -1768,6 +1812,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
               isRunning={isRunning}
               onAbort={handleAbort}
               onPause={handlePauseTask}
+              run={activeSubagentRun}
             />
           ) : (
             <MessageList messages={state.messages} onRevert={handleRevertStep} onOpenFile={handleOpenFile} onOpenTerminal={handleOpenTerminal} onRevertHunk={handleRevertHunk} revertedHunks={state.revertedHunks} pendingApprovals={state.pendingApprovals} onApprovalResponse={handleApprovalResponseWithToolCallId} currentStreamMsgId={state.currentStreamMsgId} nickname={extState.nickname} />
