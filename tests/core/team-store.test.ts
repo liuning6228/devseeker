@@ -177,3 +177,39 @@ describe('TeamStore.deleteAll（v2.1.8 清历史时清团队）', () => {
     expect(store.deleteAll()).toBe(0);
   });
 });
+
+describe('TeamStore · listExecutingAcrossSessions（v2.7.5）', () => {
+  let db: SqliteDatabaseLike;
+  let store: TeamStore;
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'ds-team-x-'));
+    const opened = await openSqliteDatabase({ dbPath: join(tmpDir, 't.sqlite') });
+    if (opened instanceof InMemoryDb) throw new Error('SQLite 不可用');
+    db = opened;
+    applyMigrations(db);
+    store = new TeamStore(db);
+  });
+
+  afterEach(() => {
+    try { db?.close(); } catch { /* ignore */ }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('只返回 executing，且按 updated_at 倒序（跨会话）', () => {
+    store.create({ teamId: 'a', sessionId: 's1', name: 'A', leaderId: 'l1', now: 1 });
+    store.create({ teamId: 'b', sessionId: 's2', name: 'B', leaderId: 'l2', now: 2 });
+    store.create({ teamId: 'c', sessionId: 's3', name: 'C', leaderId: 'l3', now: 3 });
+    const plan: OrgPlan = { ...PLAN_BASE, version: 1, createdAt: 1 } as OrgPlan;
+    // a/c → executing；b 保持 requirement
+    store.save({ ...store.get('a')!, phase: 'executing', plan }, 10);
+    store.save({ ...store.get('c')!, phase: 'executing', plan }, 30);
+
+    const got = store.listExecutingAcrossSessions();
+    expect(got.map((t) => t.teamId)).toEqual(['c', 'a']);
+    expect(got.every((t) => t.phase === 'executing')).toBe(true);
+
+    expect(store.listExecutingAcrossSessions(1).map((t) => t.teamId)).toEqual(['c']);
+  });
+});

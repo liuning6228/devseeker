@@ -384,6 +384,15 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   const [state, dispatch] = useReducer(reducer, initialState);
   /** 团队列表（FR-13）：由宿主 teams_snapshot 推送（侧栏组织架构区数据源） */
   const [teams, setTeams] = useState<readonly TeamSnapshotPayload[]>([]);
+  /**
+   * v2.7.5 · 其它会话里仍在执行的团队（当前会话没有团队时侧栏给「切回」提示）。
+   */
+  const [otherExecutingTeams, setOtherExecutingTeams] = useState<readonly {
+    teamId: string;
+    name: string;
+    sessionId: string;
+    sessionTitle?: string;
+  }[]>([]);
   /** 窗口列表（Thread 视图）：由宿主 threads_snapshot 推送 */
   const [threads, setThreads] = useState<readonly ThreadSummaryPayload[]>([]);
   /** 当前打开的窗口与它的消息 */
@@ -558,6 +567,14 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
       const msg = ev.data;
       if (msg?.type === 'teams_snapshot') {
         setTeams((msg.teams ?? []) as readonly TeamSnapshotPayload[]);
+        setOtherExecutingTeams(
+          (msg.otherExecutingTeams ?? []) as readonly {
+            teamId: string;
+            name: string;
+            sessionId: string;
+            sessionTitle?: string;
+          }[],
+        );
       }
       if (msg?.type === 'threads_snapshot') {
         const next = (msg.threads ?? []) as readonly ThreadSummaryPayload[];
@@ -881,6 +898,10 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             type: 'COST_SUMMARY',
             payload: msg.payload as CostSummaryPayload,
           });
+          break;
+        case 'collab_mode_changed':
+          // v2.7.5 · 宿主恢复了「有执行中团队」的会话 → 同步模式选择器
+          setCollabMode(msg.mode);
           break;
         case 'task_paused':
           // FR-10.1 AC-10.1.3 · 暂停横幅：暂停期间新消息不会发车，只累加积压数
@@ -1637,6 +1658,7 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
             onDeleteMultiple={(ids) => postToHost({ type: 'delete_sessions', sessionIds: ids })}
             postToHost={postToHost}
             teams={teams}
+            otherExecutingTeams={otherExecutingTeams}
             threads={threads}
             collabMode={collabMode}
             leaderPending={leaderPending}

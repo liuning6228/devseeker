@@ -76,6 +76,7 @@ import {
   MAX_DELEGATION_DEPTH,
   pauseTeamMembers,
   pickPendingMemberIndex,
+  pickSessionToRestore,
   resumeTeamMembers,
   isSamePlan,
   revisePlan,
@@ -2929,7 +2930,39 @@ export class DualMindChatPanel {
         : {}),
       ...(t.plan ? { planVersion: t.plan.version } : {}),
     }));
-    this.post({ type: 'teams_snapshot', sessionId, teams });
+    // v2.7.5 · 其它会话里仍在执行的团队：当前会话为空时侧栏给「切回」提示，
+    // 避免"重载后第一条消息新建会话 → 旧团队看起来凭空消失"（数据其实还在）。
+    let otherExecutingTeams: Array<{
+      teamId: string;
+      name: string;
+      sessionId: string;
+      sessionTitle?: string;
+    }> = [];
+    if (readCollabConfig().enabled) {
+      try {
+        otherExecutingTeams = store
+          .listExecutingAcrossSessions(20)
+          .filter((t) => t.sessionId !== sessionId)
+          .slice(0, 3)
+          .map((t) => {
+            const title = this.sessionStore.getSession(t.sessionId)?.title;
+            return {
+              teamId: t.teamId,
+              name: t.name,
+              sessionId: t.sessionId,
+              ...(title ? { sessionTitle: title } : {}),
+            };
+          });
+      } catch {
+        otherExecutingTeams = [];
+      }
+    }
+    this.post({
+      type: 'teams_snapshot',
+      sessionId,
+      teams,
+      ...(otherExecutingTeams.length > 0 ? { otherExecutingTeams } : {}),
+    });
     // v2.1.8 · 顺带恢复进度区（只在内存里没有该团队时读一次，幂等）
     this.restoreProgressSnapshots(sessionId);
     // v2.1.9 · 收件箱徽标（Leader 待处理数，计数未变则不推）
@@ -5051,8 +5084,12 @@ export class DualMindChatPanel {
         if (this.pausedContext) {
           this.post({ type: 'task_paused', paused: true, queued: this.pausedContext.queue.length });
         }
-        // v2.1 · 重启恢复：上次任务是否被硬中断（只提示，不自动续跑）
-        void this.checkInflightInterruption();
+        // v2.7.5 · 重载后若别处还有执行中的团队，先恢复它的会话——否则第一条消息
+        // 会新建会话，旧团队在侧栏“消失”（数据仍在库里，用户会以为丢了）。
+        void this.restoreSessionForExecutingTeam()
+          .catch((e) => log.warn({ err: String(e) }, 'restoreSessionForExecutingTeam failed'))
+          // v2.1 · 重启恢复：上次任务是否被硬中断（只提示，不自动续跑）
+          .finally(() => { void this.checkInflightInterruption(); });
         // v2.1 · @ 义务超时扫描：启动时补一次（不再只靠侧栏拉数据时触发，也不加定时器）
         this.sweepExpiredObligations(this.currentSession?.id ?? 'default');
         // v2.1.4 · 邮箱清理：启动时清一次已结算旧行（事件驱动，无定时器）
@@ -7552,6 +7589,38 @@ export class DualMindChatPanel {
    *
    * 仍然不自动续跑：续跑会重复副作用 / 白烧 token，必须用户点一下。
    */
+  /**
+   * v2.7.5 · 重载窗口后恢复「有执行中团队」的会话。
+   *
+   * 为什么只在这个条件下自动恢复（而不是一律恢复上次会话）：
+   * 「不自动恢复会话」是既有产品决策；但**执行中的团队**不能因为一次重载
+   * 就在侧栏凭空消失——那会被读成数据丢失。团队全部 paused 时仍恢复
+   * （用户可能正要切回团队模式继续）。
+   */
+  private async restoreSessionForExecutingTeam(): Promise<void> {
+    if (this.currentSession) return;
+    if (!readCollabConfig().enabled) return;
+    const store = this.teamStore;
+    if (!store) return;
+    const hit = pickSessionToRestore(store.listExecutingAcrossSessions(10));
+    if (!hit) return;
+    const session = this.sessionStore.getSession(hit.sessionId);
+    if (!session) {
+      log.warn({ sessionId: hit.sessionId, teamId: hit.teamId }, 'executing team session missing; skip restore');
+      return;
+    }
+    log.info(
+      { sessionId: hit.sessionId, teamId: hit.teamId },
+      'restoring session that owns an executing team (window reload)',
+    );
+    await this.handleLoadSession(hit.sessionId);
+    this.runtimeCollabMode = 'team';
+    this.collabModeOverride = this.hasRunningTeamMembers() ? 'team' : null;
+    // 让前端模式选择器同步，避免"团队还在但 UI 显示专家模式"
+    this.post({ type: 'collab_mode_changed', mode: 'team' });
+    this.pushTeams(hit.sessionId);
+  }
+
   private async checkInflightInterruption(): Promise<void> {
     const db = this.sqliteDb;
     if (!db) return;

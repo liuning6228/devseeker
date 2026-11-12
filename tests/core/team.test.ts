@@ -17,6 +17,7 @@ import {
   isSamePlan,
   markClarified,
   pauseTeamMembers,
+  pickSessionToRestore,
   resumeTeamMembers,
   MAX_DELEGATION_DEPTH,
   pickPendingMemberIndex,
@@ -350,5 +351,34 @@ describe('v2.6 · FR-1.4 R2 成员暂停/恢复', () => {
     expect(isMemberPaused(t, 'm1')).toBe(false);
     expect(isMemberPaused(t, 'nope')).toBe(false);
     expect(isMemberPaused(undefined, 'm0')).toBe(false);
+  });
+});
+
+describe('v2.7.5 · pickSessionToRestore', () => {
+  const t = (teamId: string, states: Array<'pending' | 'active' | 'paused'>) => ({
+    teamId,
+    name: teamId,
+    phase: 'executing' as const,
+    leaderId: `l-${teamId}`,
+    sessionId: `s-${teamId}`,
+    memberIds: states.map((_, i) => `${teamId}-m${i}`),
+    clarifiedOnce: false,
+    members: states.map((state, i) => ({ id: `${teamId}-m${i}`, name: `M${i}`, role: 'r', state })),
+  });
+
+  it('优先返回还有 active 成员的团队（顺序即最新在前）', () => {
+    const paused = t('newer-paused', ['paused']);
+    const running = t('older-running', ['active']);
+    expect(pickSessionToRestore([paused, running])?.teamId).toBe('older-running');
+  });
+
+  it('全部 paused 时退回第一个（团队仍在，不该被当成不存在）', () => {
+    const a = t('a', ['paused']);
+    const b = t('b', ['paused']);
+    expect(pickSessionToRestore([a, b])?.teamId).toBe('a');
+  });
+
+  it('没有团队 → undefined', () => {
+    expect(pickSessionToRestore([])).toBeUndefined();
   });
 });

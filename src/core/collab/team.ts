@@ -338,6 +338,16 @@ export function resumeTeamMembers(team: TeamSnapshot): { team: TeamSnapshot; cha
   return { team: changed > 0 ? { ...team, members: next } : team, changed };
 }
 
+/**
+ * v2.7.5 · 重载窗口后应恢复哪个会话：优先「还有 active 成员」的执行中团队，
+ * 否则退回第一个 executing 团队（成员可能暂时全 paused，但团队仍在）。
+ */
+export function pickSessionToRestore(
+  teams: readonly TeamSnapshot[],
+): TeamSnapshot | undefined {
+  return teams.find((t) => (t.members ?? []).some((m) => m.state === 'active')) ?? teams[0];
+}
+
 /** v2.6 · 成员是否因模式切换被暂停（派发 / 发消息入口据此拒绝并给出原因） */
 export function isMemberPaused(team: TeamSnapshot | undefined, agentId: string): boolean {
   return (team?.members ?? []).some((m) => m.id === agentId && m.state === 'paused');

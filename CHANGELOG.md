@@ -5,6 +5,29 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.5] - 2026-11-12
+
+### 1 · 修复「升级/重载后团队突然消失」（DraftPort 现场）
+
+**证据**（`DraftPort/.devseeker/logs/runtime.log` + `devseeker.sqlite`）：
+- 23:15 安装 2.7.4 后扩展两次重载；panel 无 `currentSession`；
+- 23:17 第一条消息新建会话 `s-mwdoyv2g-phdgz12v`；
+- 团队 `team-mwca1y4a-au4a`（DraftPort，executing）仍属于旧会话 `s-mwca1y03-sdzoz5cx`，
+  库里 5 个团队、10 个会话都在，**数据没有丢**。
+- 侧栏只列「当前会话」的团队 → 用户看到的就是"团队突然没了"。
+
+- **重载后恢复承载执行中团队的会话**：`ready` 时若其它会话存在 executing 团队，
+  自动 `handleLoadSession(该会话)`，把 `runtimeCollabMode`/override 切回 `team`，
+  并新增出站 `collab_mode_changed` 让前端模式选择器同步。选择顺序由纯函数
+  `pickSessionToRestore()` 决定（优先还有 active 成员的团队；全部 paused 也恢复，
+  因为团队仍在）。普通会话仍不自动恢复，保持既有「不自动恢复会话」决策。
+- **侧栏可见的「切回」提示**：`teams_snapshot` 增加 `otherExecutingTeams`（当前会话以外、
+  phase=executing 的团队 + 所属会话标题，最多 3 个）；当前会话没有团队时，
+  组织架构 Tab 顶部显示黄色提示，一键 `load_session` 切回。
+- 新增 `TeamStore.listExecutingAcrossSessions(limit)`（跨会话按 updated_at 倒序）。
+- 测试：`tests/core/team-store.test.ts` 1 例（只返回 executing、倒序、limit）；
+  `tests/core/team.test.ts` 3 例（优先 active、全 paused 仍恢复、空列表）。
+
 ## [2.7.4] - 2026-11-12
 
 ### 1 · 智能体详情视图（先出 mockup，再实施）

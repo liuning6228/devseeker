@@ -109,6 +109,21 @@ export class TeamStore {
     return rows.map(rowToTeam);
   }
 
+  /**
+   * v2.7.5 · 跨会话查询「执行中」的团队（按更新时间倒序）。
+   *
+   * 用途：重载窗口/新建会话后，旧会话里的团队在侧栏不可见；
+   * 宿主用它决定是否自动恢复该会话，或给用户一条「切回」提示。
+   */
+  listExecutingAcrossSessions(limit = 20): TeamSnapshot[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM teams WHERE phase = 'executing' ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(Math.max(1, Math.floor(limit))) as TeamRow[];
+    return rows.map(rowToTeam);
+  }
+
   /** 保存完整快照（阶段 / 方案 / 成员 / 追问计数一次写完） */
   save(team: TeamSnapshot, now: number): void {
     this.db

@@ -1138,7 +1138,28 @@ export type WebviewOutboundMessage =
   /** 设置 → 协作当前值（ready / 进入设置 / 写盘确认三处回推） */
   | { type: 'collab_config'; payload: CollabConfigSnapshot }
   /** 团队列表快照（ready / 新建 / 阶段变更后推送） */
-  | { type: 'teams_snapshot'; sessionId: string; teams: readonly TeamSnapshotPayload[] }
+  | {
+      type: 'teams_snapshot';
+      sessionId: string;
+      teams: readonly TeamSnapshotPayload[];
+      /**
+       * v2.7.5 · 其它会话里仍在执行的团队（当前会话为空时给侧栏提示）。
+       *
+       * 背景：团队按会话归属；升级/重载窗口后第一条消息会新建会话，
+       * 旧会话的团队在侧栏"消失"（数据仍在库里）。侧栏据此提示可一键切回。
+       */
+      otherExecutingTeams?: readonly {
+        teamId: string;
+        name: string;
+        sessionId: string;
+        sessionTitle?: string;
+      }[];
+    }
+  /**
+   * v2.7.5 · 宿主主动切换了协作模式（如重载后恢复了「有执行中团队」的会话）。
+   * 前端据此同步模式选择器，避免"团队还在但 UI 显示专家模式"。
+   */
+  | { type: 'collab_mode_changed'; mode: CollabMode }
   /** 线程列表快照（有 agent 间消息时推送） */
   | { type: 'threads_snapshot'; sessionId: string; threads: readonly ThreadSummaryPayload[] }
   /** 某窗口的消息列表（回推 get_thread_messages） */

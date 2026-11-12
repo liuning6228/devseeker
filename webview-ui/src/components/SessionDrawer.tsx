@@ -53,6 +53,18 @@ export interface SessionDrawerProps {
   leaderPending?: number;
   /** 导出协作记录（FR-9.3） */
   onExportCollab?: () => void;
+  /**
+   * v2.7.5 · 其它会话里仍在执行的团队。
+   *
+   * 团队按会话归属：窗口重载后第一条消息会新建会话，旧团队在侧栏“消失”。
+   * 当前会话没有团队时，用它给一条「切回」提示（数据其实还在，不是丢失）。
+   */
+  otherExecutingTeams?: readonly {
+    teamId: string;
+    name: string;
+    sessionId: string;
+    sessionTitle?: string;
+  }[];
 }
 
 export function SessionDrawer({
@@ -71,6 +83,7 @@ export function SessionDrawer({
   leaderPending,
   threadUnread,
   onExportCollab,
+  otherExecutingTeams,
   currentSessionId,
   onLoad,
   onDelete,
@@ -206,6 +219,37 @@ export function SessionDrawer({
         ))}
       </div>
 
+      {orgTabAvailable && effectiveTab === 'org'
+        && (otherExecutingTeams?.length ?? 0) > 0
+        && (teams?.length ?? 0) === 0 && (
+        <div
+          role="status"
+          style={{
+            margin: '4px 8px 6px', padding: '6px 8px', fontSize: 10,
+            border: '1px solid var(--vscode-editorWarning-foreground, #d29922)',
+            borderRadius: 4, lineHeight: 1.6,
+            background: 'rgba(210,153,34,.08)',
+          }}
+        >
+          <div style={{ fontWeight: 600, marginBottom: 2 }}>其它会话里有执行中的团队</div>
+          {(otherExecutingTeams ?? []).map((t) => (
+            <div key={t.teamId} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                {t.name}
+                {t.sessionTitle ? ` · ${t.sessionTitle}` : ''}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ fontSize: 10, padding: '0 6px', flexShrink: 0 }}
+                onClick={() => postToHost?.({ type: 'load_session', sessionId: t.sessionId })}
+              >
+                切回
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {orgTabAvailable && effectiveTab === 'org' && (
         <OrgTree
           teams={teams ?? []}
