@@ -172,7 +172,10 @@ export function parseRgJson(out: string): { lines: RgLine[]; matchCount: number 
     }
     const d = obj?.data;
     if (!d) continue;
-    const path = d.path?.text;
+    // rg 15 起，搜索根写 '.' 时 --json 的 path 会带 './' 前缀；统一去掉，
+    // 保证上层（UI 展示 / 去重 / 与 grep_code 结果对齐）拿到稳定的根内相对路径。
+    const rawPath = d.path?.text;
+    const path = typeof rawPath === 'string' ? rawPath.replace(/^\.\//, '') : rawPath;
     const line = d.line_number;
     const text = d.lines?.text;
     if (typeof path !== 'string' || typeof line !== 'number' || typeof text !== 'string') continue;

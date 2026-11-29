@@ -23,7 +23,7 @@
  * 注意事项：
  * - skills 列表必须按 `name` 字典序排序（稳定前缀）
  * - toolContracts 必须按 registry 注册顺序拼接（同一档位下稳定）
- * - renderModePromptSection 为纯函数，mode 不变时输出恒等
+ * - renderModePromptSection 为纯函数，mode + 选项不变时输出恒等
  * - 未来注入 MCP 动态工具时，需按 `mcpServerId` 排序，避免顺序抖动
  */
 
@@ -44,6 +44,11 @@ export interface L1ToolsModeInput {
    * 写进 L0 会让 Prompt Cache 前缀在切换档位时整体失效，并且会与真实 schema 漂移。
    */
   toolContracts?: string;
+  /**
+   * 协作模式下 Plan 可直接 switch_mode(agent) 返回（FR-1.4）。
+   * 只影响 plan 段的文案；其它模式忽略。
+   */
+  planReturnDirect?: boolean;
 }
 
 /**
@@ -56,8 +61,10 @@ export interface L1ToolsModeInput {
  * V3（M2）新增 toolContracts：契约清单由真实 registry schema 生成，
  * 不再与 L0 的手写清单形成双份真相。
  */
-export function buildL1ToolsMode({ mode, skills, toolContracts }: L1ToolsModeInput): string {
-  const parts: string[] = [renderModePromptSection(mode)];
+export function buildL1ToolsMode({ mode, skills, toolContracts, planReturnDirect }: L1ToolsModeInput): string {
+  const parts: string[] = [
+    renderModePromptSection(mode, planReturnDirect ? { planReturnDirect } : undefined),
+  ];
 
   if (toolContracts && toolContracts.length > 0) {
     parts.push(toolContracts);

@@ -14,6 +14,7 @@
  * - Agent 模式遇到 bug 需深入排查时，主动请求切到 Debug 模式
  * - Debug/Plan 模式完成任务后，可切回 Agent 模式继续
  * - **自动批准**（不弹窗，由 Panel 层回调直接执行切换）
+ * - 协作模式下 Plan → Agent 是**受支持的直返路径**（工具在 Plan 可见，target 限 agent）
  *
  * 设计决策（与 DESIGN §M7.5 一致）：
  * - 切换成功后：ModeManager 更新 current；下一次 send 时按目标模式构建工具白名单
@@ -79,12 +80,19 @@ export type SwitchModeApproval = (req: {
 export interface SwitchModeToolDeps {
   /** 返回用户是否批准切换 */
   requestApproval: SwitchModeApproval;
+  /**
+   * 当前工作模式（可选）。提供时用于限制「Plan 只能切回 agent」——
+   * 协作模式下 Plan 可直接返回 agent（无需审批），但不得从 Plan 直接跳到 debug。
+   */
+  getCurrentMode?: () => Mode;
 }
 
 export class SwitchModeTool implements ITool<SwitchModeArgs, ToolResult> {
   readonly name = 'switch_mode';
   readonly description =
-    'Request switching the agent to another mode (REQUIRES USER APPROVAL). ' +
+    'Request switching the agent to another mode. ' +
+    'In collaboration mode a plan→agent switch is applied directly (no approval needed); ' +
+    'switches out of agent/debug may require user approval. ' +
     'Use target="plan" when the task is large, ambiguous, or has significant trade-offs. ' +
     'Use target="debug" when a bug needs evidence-first troubleshooting. ' +
     'Use target="agent" to return to full-capability coding mode after plan/debug. ' +
@@ -102,6 +110,16 @@ export class SwitchModeTool implements ITool<SwitchModeArgs, ToolResult> {
       return {
         ok: false,
         content: `Error: target_mode_id 只能为 "plan"、"debug" 或 "agent"。`,
+        errorCode: ErrorCodes.TOOL_ARGS_INVALID,
+      };
+    }
+
+    // Plan 的唯一出口是 agent（协作模式下由 Panel 放行此工具）
+    const current = this.deps.getCurrentMode?.();
+    if (current === 'plan' && target !== 'agent') {
+      return {
+        ok: false,
+        content: 'Error: 规划模式下只能切回 agent（switch_mode(target_mode_id="agent")）。',
         errorCode: ErrorCodes.TOOL_ARGS_INVALID,
       };
     }

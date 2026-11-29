@@ -46,6 +46,23 @@ describe('SwitchModeTool', () => {
     expect(r.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
   });
 
+  it('from plan mode only switching back to agent is accepted', async () => {
+    const tool = new SwitchModeTool({
+      requestApproval: async () => true,
+      getCurrentMode: () => 'plan',
+    });
+
+    const toDebug = await tool.execute({ target_mode_id: 'debug' }, mkCtx());
+    expect(toDebug.ok).toBe(false);
+    expect(toDebug.errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
+    expect(toDebug.content).toContain('只能切回 agent');
+
+    // 合法的直返：agent，且不经过 approvals 之外的分支
+    const toAgent = await tool.execute({ target_mode_id: 'agent' }, mkCtx());
+    expect(toAgent.ok).toBe(true);
+    expect(toAgent.display).toMatchObject({ approved: true, target: 'agent' });
+  });
+
   it('returns success content when approval granted', async () => {
     const tool = new SwitchModeTool({ requestApproval: async () => true });
     const r = await tool.execute(

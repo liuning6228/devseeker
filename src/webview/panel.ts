@@ -1004,6 +1004,8 @@ export class DualMindChatPanel {
       new SwitchModeTool({
         requestApproval: async ({ targetMode, explanation }) =>
           this.approveSwitchMode(targetMode, explanation),
+        // 协作模式（qa 除外）下 Plan 可直接切回 agent；plan 内 target 限 agent
+        getCurrentMode: () => this.modeManager.getCurrent(),
       }),
     );
     // create_plan 工具（W6b2）：Plan 模式下产出计划文档
@@ -6655,6 +6657,12 @@ export class DualMindChatPanel {
       void this.getGraphIndex().catch(() => {});
     }
 
+    // v2.8 · 协作模式（qa 除外）下 Plan 允许 switch_mode(agent) 直返（FR-1.4）。
+    // 只依赖协作配置、不随工作模式变化，故按 loop 构建时算一次：
+    // 放进 toolFilter 会导致每个工具每次求值都去查一次 teamStore。
+    const collabPlanReturn =
+      readCollabConfig().enabled && this.effectiveCollabMode() !== 'qa';
+
     const loop = new TaskLoop({
       provider,
       toolRegistry: this.toolRegistry,
@@ -6684,8 +6692,9 @@ export class DualMindChatPanel {
         : (tool) => (
           // v1.6 · 协作启用时通信工具不受 tools.profile 限制：
           // 默认 profile='core' 不含 send_message / group_*，否则团队模式根本发不出消息
-          isToolAllowedInMode(tool, this.modeManager.getCurrent(), toolsProfile)
-          || (readCollabConfig().enabled && isCommTool(tool.name))
+          isToolAllowedInMode(tool, this.modeManager.getCurrent(), toolsProfile, {
+            collabPlanReturn,
+          }) || (readCollabConfig().enabled && isCommTool(tool.name))
         ) && this.isCommToolAllowed(tool.name),
       // W8 · Context Management：根据当前 provider 的 contextWindow 动态压缩
       // M1-C · outputReserve 从 agent.maxTokens 推导；M5-A2 · 再按窗口夹取
@@ -8730,6 +8739,11 @@ export class DualMindChatPanel {
       }
     }
 
+    // v2.8 · 与 toolFilter 同一判断：协作模式（qa 除外）下 Plan 可直接切回 agent。
+    // 契约清单必须与实际可用工具一致，否则提示词会点名一个 schema 里没有的工具。
+    const collabPlanReturnForPrompt =
+      readCollabConfig().enabled && this.effectiveCollabMode() !== 'qa';
+
     // M2 · 工具契约清单：由真实 ToolRegistry schema 生成（单一事实源），
     // 注入 L1（随 mode / 工具档位变化），不再与 L0 手写清单形成双份真相。
     // 生成失败只影响提示质量，不阻断本轮。
@@ -8740,7 +8754,9 @@ export class DualMindChatPanel {
         .getConfiguration('devSeeker')
         .get<ToolsetProfile>('tools.profile', 'core');
       const schemas = this.toolRegistry.toToolSchemas((tool) =>
-        isToolAllowedInMode(tool, contractsMode, contractsProfile),
+        isToolAllowedInMode(tool, contractsMode, contractsProfile, {
+          collabPlanReturn: collabPlanReturnForPrompt,
+        }),
       );
       if (schemas.length > 0) toolContracts = buildToolContracts(schemas.map((s) => s.function));
     } catch (e) {
@@ -8757,6 +8773,7 @@ export class DualMindChatPanel {
       modelId: options.modelId,
       nickname: this.getNickname(),
       ...(toolContracts ? { toolContracts } : {}),
+      planToAgentDirect: collabPlanReturnForPrompt,
       attachments: {
         // B-P3-1 · EnvironmentProbe → L3 注入 `<environment>` 块
         environment: buildEnvironmentBlock({
@@ -9438,6 +9455,25 @@ export class DualMindChatPanel {
   // ─────────── Mode 调度（W6b1） ───────────
 
   private pushModeStatus(reason?: string): void {
+    // v2.8 · 自动进入 Plan（决策树静默切换）必须给用户一个可见回执。
+    // 协议里的 switchDetail 之前从未被填充，webview 的 banner 成了死代码；
+    // 用户主动切换（user_selected）不打扰。
+    const history = this.modeManager.snapshot().history;
+    const prev = history.length > 1 ? history[history.length - 2] : undefined;
+    const autoSwitch = reason === 'auto_plan' || reason === 'auto_spec';
+    const switchDetail =
+      autoSwitch && prev && prev.mode !== this.modeManager.getCurrent()
+        ? {
+            from: prev.mode,
+            to: this.modeManager.getCurrent(),
+            reason:
+              reason === 'auto_spec'
+                ? '任务被判定为复杂需求，已自动进入 Plan + Spec 流程'
+                : '任务被判定为需要先规划，已自动进入 Plan 模式',
+            suggestion:
+              '计划确定后会直接开始实施；协作模式下智能体会自行切回 agent，无需额外确认。',
+          }
+        : undefined;
     const payload: ModeStatusPayload = {
       current: this.modeManager.getCurrent(),
       available: ALL_MODES.map((m) => ({
@@ -9447,6 +9483,7 @@ export class DualMindChatPanel {
       })),
       ...(reason ? { lastChangeReason: reason } : {}),
       planReady: this.planReadyForSwitch || undefined,
+      ...(switchDetail ? { switchDetail } : {}),
     };
     this.post({ type: 'mode_status', payload });
   }
@@ -9483,7 +9520,19 @@ export class DualMindChatPanel {
     targetMode: Mode,
     _explanation: string | undefined,
   ): Promise<boolean> {
-    if (this.modeManager.getCurrent() === targetMode) return true;
+    const current = this.modeManager.getCurrent();
+    if (current === targetMode) return true;
+    // 协作模式（qa 除外）下 Plan → Agent 直接放行，不弹审批（FR-1.4）。
+    // 其余情形保持原设计：非协作模式的 Plan 出口是 create_plan 审批，
+    // switch_mode 在 plan 下不可见；这里兜底防止陈旧调用绕过策略。
+    if (current === 'plan') {
+      const allowed =
+        targetMode === 'agent' &&
+        readCollabConfig().enabled &&
+        this.effectiveCollabMode() !== 'qa';
+      if (!allowed) return false;
+      this.planReadyForSwitch = false;
+    }
     // 自动切换，不弹窗
     this.modeManager.setMode(targetMode, 'switch_mode_tool_approved');
     this.pushModeStatus('switch_mode_tool_approved');
@@ -9605,7 +9654,7 @@ export class DualMindChatPanel {
       case 'auto_spec':
         log.info({ decision, userInput: shortInput }, 'auto_spec triggered — entering Spec workflow');
         this.modeManager.setMode('plan', 'auto_spec');
-        this.pushModeStatus('auto_plan');
+        this.pushModeStatus('auto_spec');
         await this.activateSpecWorkflow(userInput);
         break;
   

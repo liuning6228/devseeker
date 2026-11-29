@@ -135,6 +135,18 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set<string>([
   'search_memory',
 ]);
 
+/** 工具可用性的可选上下文（由 Panel 按当前协作模式注入）。 */
+export interface ModeToolGateOptions {
+  /**
+   * 协作模式下，Plan 内的 `switch_mode` 是否放行（用于直接切回 agent，无需审批）。
+   *
+   * 背景（FR-1.4）：协作模式开启时 Composer 只展示 qa/expert/team，不再提供
+   * 四模式选择器；若 Plan 没有出口，模型和用户都会卡在只读状态。
+   * 调用方须排除 `qa`：它的内部模式是 `ask`（只读），放行 agent 会绕过只读承诺。
+   */
+  collabPlanReturn?: boolean;
+}
+
 /**
  * 判断一个工具在当前 mode 下是否可用。
  *
@@ -147,16 +159,18 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set<string>([
  * 联网工具（search_web / fetch_content / read_url）的 safetyLevel 统一为 'network'，
  * 在 Plan/Ask 同样放行（DESIGN §M12.8 鼓励 Plan/Debug 联网；Ask 场景需要查资料）。
  *
- * switch_mode 工具仅在 Agent / Debug 暴露给 LLM（Plan/Ask 不暴露）。
+ * switch_mode 工具在 Agent / Debug 暴露；协作模式下 Plan 也放行（仅用于切回 agent）。
  */
 export function isToolAllowedInMode(
   tool: Pick<ITool<unknown, ToolResult>, 'name' | 'safetyLevel' | 'interactive'>,
   mode: Mode,
   profile: ToolsetProfile = 'full',
+  opts?: ModeToolGateOptions,
 ): boolean {
-  // switch_mode 工具的特殊处理：仅 agent / debug 可见
+  // switch_mode 工具的特殊处理：agent / debug 常驻；协作模式下 Plan 也可用（target 由工具层限为 agent）
   if (MODE_META_TOOLS.has(tool.name)) {
-    return mode === 'agent' || mode === 'debug';
+    if (mode === 'agent' || mode === 'debug') return true;
+    return mode === 'plan' && opts?.collabPlanReturn === true;
   }
 
   // 交互类工具（如 ask_user_question）：它们不读不写任何东西，只向用户提问，
@@ -186,12 +200,21 @@ export function isToolAllowedInMode(
   }
 }
 
+/** Mode 提示词的可选上下文。 */
+export interface ModePromptOptions {
+  /**
+   * 协作模式下 Plan 可直接 `switch_mode(agent)` 返回：追加显式指引，
+   * 避免模型继续沿用「需要用户批准」的旧语义而停下来反问。
+   */
+  planReturnDirect?: boolean;
+}
+
 /**
  * 为 system prompt 生成一段 Mode 约束说明。
  *
  * 放在 system prompt 开头，告诉模型当前模式的行为边界。
  */
-export function renderModePromptSection(mode: Mode): string {
+export function renderModePromptSection(mode: Mode, opts?: ModePromptOptions): string {
   const info = MODE_INFO[mode];
   const lines: string[] = [`# Current Mode: ${info.id} (${info.label})`, info.description, ''];
   switch (mode) {
@@ -271,6 +294,17 @@ export function renderModePromptSection(mode: Mode): string {
         'Spec 状态流转：draft → approved → completed（不可逆）。',
         'Spec 文件通过 `<spec>` XML 块注入 system prompt，Agent 实施时会参考。',
       );
+      if (opts?.planReturnDirect) {
+        lines.push(
+          '',
+          '## Returning to Agent (collaboration mode is ON)',
+          'In collaboration mode you are allowed to switch back yourself: once the plan is settled,',
+          'or as soon as the user asks to start implementing, call `switch_mode(target_mode_id="agent")`.',
+          'This switch is applied directly — do NOT ask the user to approve it and do NOT stop to confirm.',
+          'If the user explicitly asked for a persisted plan document, call `create_plan` first;',
+          'otherwise switch directly and start implementing.',
+        );
+      }
       break;
     case 'debug':
       lines.push(

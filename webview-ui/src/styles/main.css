@@ -254,6 +254,25 @@ body {
   cursor: pointer;
 }
 
+/* v2.8 · 协作模式下宿主工作模式偏离默认值（如被决策树切到 plan）时的可见回退入口 */
+.composer__mode-chip {
+  font-size: 10px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-focusBorder));
+  background: var(--vscode-inputValidation-warningBackground, transparent);
+  color: var(--vscode-foreground);
+  cursor: pointer;
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer__mode-chip:hover {
+  filter: brightness(1.15);
+}
+
 .composer__icon-btn {
   display: inline-flex;
   align-items: center;

@@ -79,6 +79,11 @@ export interface PromptBuildContext {
    * 写进 L0 会在切换档位时整体击穿 Prompt Cache 前缀。不传时 L1 少一段（兼容旧调用）。
    */
   toolContracts?: string;
+  /**
+   * 协作模式下 Plan 可直接 switch_mode(agent) 返回（FR-1.4）。
+   * 仅影响 L1 的 plan 段；其它模式/关闭协作时无副作用。
+   */
+  planToAgentDirect?: boolean;
 }
 
 export interface LayeredPrompt {
@@ -117,6 +122,7 @@ export class PromptBuilder {
       mode: budgetedCtx.mode,
       skills: budgetedCtx.skills,
       ...(budgetedCtx.toolContracts ? { toolContracts: budgetedCtx.toolContracts } : {}),
+      ...(budgetedCtx.planToAgentDirect ? { planReturnDirect: true } : {}),
     });
     const L2 = buildL2RulesMemory({
       selectedRules: budgetedCtx.selectedRules,

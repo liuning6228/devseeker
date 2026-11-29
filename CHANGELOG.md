@@ -5,6 +5,45 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-11-30
+
+### 1 · 协作模式下 Plan → Agent 直接返回（无需审批）
+
+**问题**：协作模式（专家/团队）下被切到 Plan 后，模型无法切回 agent——
+`switch_mode` 只在 agent/debug 白名单里（`isToolAllowedInMode` 的 `MODE_META_TOOLS` 分支），
+而 Composer 在协作模式下用 qa/expert/team 顶替了四模式选择器，用户也看不到、
+退不出 Plan；唯一的出口 `create_plan` 审批在"没写计划"时根本不会出现。
+
+- `isToolAllowedInMode(..., { collabPlanReturn })`：协作模式下 Plan 放行 `switch_mode`；
+  调用方排除 `qa`（其内部模式是只读的 `ask`，放行 agent 会绕过只读承诺）。
+- `SwitchModeTool` 新增 `getCurrentMode`：Plan 内只接受 `target=agent`，其它目标直接
+  `TOOL_ARGS_INVALID`；工具描述同步为"协作模式下 plan→agent 直接生效"。
+- `approveSwitchMode`：协作模式（qa 除外）的 Plan→agent 静默放行并清 `planReady`；
+  其余情形维持原设计（非协作 Plan 出口仍是 `create_plan` 审批）。
+- Plan 段 system prompt 增加返回指引（`renderModePromptSection(..., { planReturnDirect })`），
+  避免模型继续沿用"需要用户批准"的旧语义停下来反问。
+
+### 2 · 自动进入 Plan 的可见回执与工作模式回退入口
+
+**问题**：发送消息时 Plan 决策树会静默 `setMode('plan','auto_plan')`；
+协议里的 `ModeStatusPayload.switchDetail` 从未被填充，webview 的横幅是死代码；
+协作模式下工作模式又不显示，用户既不知道被切了模式，也没有手动出口。
+
+- `pushModeStatus` 在 `auto_plan` / `auto_spec` 时填充 `switchDetail`（from/to/reason/suggestion），
+  横幅文案模式名中文化并展示 suggestion。
+- 修正 `auto_spec` 分支误传 `auto_plan` reason 的问题。
+- Composer 在协作模式下当宿主工作模式偏离默认值（qa→ask，expert/team→agent）时，
+  显示「工作模式：X · 切回 Y」chip，一键回退（只改工作模式，不动协作模式）。
+- 删除 App.tsx 中未使用的 `cycleMode` / `currentModeLabel`。
+
+### 3 · ripgrep 15 路径归一化
+
+- `runRg` 解析 `--json` 时去掉 rg 15 新增的 `./` 前缀，保证结果稳定的根内相对路径
+  （同时修复 `tests/core/rg-search.test.ts` 在 rg 15 下的失败）。
+
+**验证**：`tsc --noEmit`（主工程 + webview-ui）通过；全量 `vitest run`
+289 文件 / 4205 用例通过；`esbuild` 与 `vite build` 均成功。
+
 ## [2.7.5] - 2026-11-12
 
 ### 1 · 修复「升级/重载后团队突然消失」（DraftPort 现场）

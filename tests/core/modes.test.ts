@@ -144,6 +144,16 @@ describe('isToolAllowedInMode', () => {
     expect(isToolAllowedInMode(sm, 'plan')).toBe(false);
     expect(isToolAllowedInMode(sm, 'ask')).toBe(false);
   });
+
+  it('collaboration mode opens switch_mode in plan, and only there', () => {
+    const sm = fakeTool('switch_mode', 'read_only');
+    const opts = { collabPlanReturn: true };
+    expect(isToolAllowedInMode(sm, 'plan', 'core', opts)).toBe(true);
+    // 选项不放宽 ask，也不放宽 plan 的只读边界
+    expect(isToolAllowedInMode(sm, 'ask', 'core', opts)).toBe(false);
+    expect(isToolAllowedInMode(fakeTool('write_file', 'workspace_write'), 'plan', 'core', opts)).toBe(false);
+    expect(isToolAllowedInMode(fakeTool('bash', 'destructive'), 'plan', 'core', opts)).toBe(false);
+  });
 });
 
 describe('renderModePromptSection', () => {
@@ -157,6 +167,13 @@ describe('renderModePromptSection', () => {
 
   it('plan section explicitly marks read-only', () => {
     expect(renderModePromptSection('plan')).toMatch(/READ-ONLY/i);
+  });
+
+  it('plan section names switch_mode only when collaboration mode opens the direct return', () => {
+    expect(renderModePromptSection('plan')).not.toContain('switch_mode');
+    const s = renderModePromptSection('plan', { planReturnDirect: true });
+    expect(s).toContain('switch_mode(target_mode_id="agent")');
+    expect(s).toMatch(/do NOT ask the user to approve/i);
   });
 
   it('ask section explicitly marks read-only', () => {

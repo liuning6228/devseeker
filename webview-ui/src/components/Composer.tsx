@@ -405,6 +405,17 @@ export function Composer({
       : [{ id: 'agent', label: '智能体' }]);
   const displayMode = collabEnabled ? (collabMode ?? 'expert') : currentMode;
 
+  /**
+   * 协作模式下宿主还有一层「工作模式」（agent/plan/debug/ask），由工具白名单决定，
+   * 但选择器只展示协作三模式（FR-1.4）。一旦工作模式偏离协作模式的默认值
+   * （qa → ask，expert/team → agent，例如决策树自动进入计划），用户既看不到也退不出，
+   * 所以这里给出可见状态 + 一键回退。回退只改工作模式，不动协作模式。
+   */
+  const expectedWorkMode: 'agent' | 'ask' = collabMode === 'qa' ? 'ask' : 'agent';
+  const workModeDeviation = collabEnabled && currentMode !== expectedWorkMode;
+  const currentModeLabel = modeList.find((m) => m.id === currentMode)?.label ?? currentMode;
+  const expectedModeLabel = modeList.find((m) => m.id === expectedWorkMode)?.label ?? '智能体';
+
   // Step 7: 选择上下文后替换 @query 为引用文本
   const handleContextSelect = useCallback((item: ContextSearchItem) => {
     const el = textareaRef.current;
@@ -591,6 +602,16 @@ export function Composer({
                 <option key={m.id} value={m.id}>{m.label}</option>
               ))}
             </select>
+            {workModeDeviation && (
+              <button
+                type="button"
+                className="composer__mode-chip"
+                title={`宿主内部工作模式：${currentModeLabel}（只读/受限）。点击切回 ${expectedModeLabel}。`}
+                onClick={() => onSelectMode?.(expectedWorkMode)}
+              >
+                工作模式：{currentModeLabel} · 切回{expectedModeLabel}
+              </button>
+            )}
             {/* Provider 选择：始终显示，无数据时显示"自动" */}
             <select
               className="composer__select"

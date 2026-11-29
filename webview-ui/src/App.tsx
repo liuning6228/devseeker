@@ -1279,15 +1279,6 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
   }, [state.messages, state.restoredDiffs]);
 
   // ---------- W-UI4 · 齿轮菜单装配 ----------
-  const cycleMode = useCallback(() => {
-    const list = state.modeStatus?.available ?? [];
-    if (list.length === 0) return;
-    const cur = state.modeStatus?.current ?? list[0].id;
-    const idx = list.findIndex((m) => m.id === cur);
-    const next = list[(idx + 1) % list.length];
-    postToHost({ type: 'set_mode', mode: next.id as 'agent' | 'plan' | 'debug' | 'ask' });
-  }, [state.modeStatus]);
-
   const cycleProvider = useCallback(() => {
     const list = state.providerStatus?.availableProviders ?? [];
     if (list.length <= 1) return;
@@ -1309,7 +1300,11 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
     }
   }, []);
 
-  const currentModeLabel = state.modeStatus?.available?.find(m => m.id === state.modeStatus?.current)?.label ?? '智能体';
+  /** 模式 id → 用户可见标签（banner 用；缺失时回落 id 本身） */
+  const modeLabelOf = useCallback(
+    (id: string) => state.modeStatus?.available?.find((m) => m.id === id)?.label ?? id,
+    [state.modeStatus],
+  );
   /** Plan 模式下 plan 已就绪、展示"切换到 Agent"按钮 */
   const planReadyVisible = state.modeStatus?.current === 'plan' && state.modeStatus?.planReady === true;
   const currentProviderLabel =
@@ -1607,10 +1602,11 @@ function AppInner({ onNavigate, currentView }: { onNavigate: (view: View) => voi
       {modeSwitchBanner && (
         <div className="mode-switch-banner" role="alert">
           <span className="mode-switch-banner__icon">
-            {modeSwitchBanner.from} → {modeSwitchBanner.to}
+            {modeLabelOf(modeSwitchBanner.from)} → {modeLabelOf(modeSwitchBanner.to)}
           </span>
           <span className="mode-switch-banner__text">
-            已切换到 <strong>{modeSwitchBanner.to}</strong> 模式 · {modeSwitchBanner.reason}
+            已切换到 <strong>{modeLabelOf(modeSwitchBanner.to)}</strong> 模式 · {modeSwitchBanner.reason}
+            {modeSwitchBanner.suggestion ? `。${modeSwitchBanner.suggestion}` : ''}
           </span>
           <button className="mode-switch-banner__close" onClick={() => setModeSwitchBanner(null)}>✕</button>
         </div>
