@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "2.8.1",
+  "version": "2.8.2",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -1154,23 +1154,23 @@
           },
           "devSeeker.codebaseIndex.embedApiKey": {
             "type": "string",
-            "markdownDescription": "嵌入服务 API Key（可选）。dashscope / qwen / openai-compatible 专用，不再强制共用 `devSeeker.qwenVl.apiKey`；**为空时自动回退 `qwenVl.apiKey`**（兼容存量用户）。注意：DeepSeek / Kimi 无公开 embedding API，不适用。",
+            "markdownDescription": "嵌入服务 API Key。**dashscope / qwen / openai-compatible 必填**（自建无鉴权服务可填任意非空占位，如 `sk-local`）；为空时自动回退 `devSeeker.qwenVl.apiKey`（兼容存量用户）。注意：DeepSeek / Kimi 无公开 embedding API，不适用。",
             "editPresentation": "multilineText"
           },
           "devSeeker.codebaseIndex.embedBaseUrl": {
             "type": "string",
-            "description": "嵌入服务端点（可选）。dashscope 未配置时回退 devSeeker.qwenVl.baseUrl；qwen 默认 https://cn-beijing.maas.qianwenaiapi.com/api/v1；openai-compatible 未配置时默认 https://api.openai.com/v1；ollama 默认 http://127.0.0.1:11434。留空使用各自默认。"
+            "description": "嵌入服务端点。dashscope 未配置时回退 devSeeker.qwenVl.baseUrl；qwen 默认 https://cn-beijing.maas.qianwenaiapi.com/api/v1；openai-compatible 未配置时默认 https://api.openai.com/v1，**自定义服务器请填以 /v1 结尾的地址**（请求路径会自动拼 /embeddings）；ollama 默认 http://127.0.0.1:11434。留空使用各自默认。"
           },
           "devSeeker.codebaseIndex.embedModel": {
             "type": "string",
             "default": "text-embedding-v3",
-            "description": "Embedding 模型名。dashscope 默认 text-embedding-v3；qwen 默认 qwen3.7-text-embedding-flash（也可填 text-embedding-v4 等）；openai-compatible 可填 text-embedding-3-small/large 等；ollama 未配置时默认 nomic-embed-text。local-bert provider 忽略该项。"
+            "description": "Embedding 模型名。dashscope 默认 text-embedding-v3；qwen 默认 qwen3.7-text-embedding-flash（也可填 text-embedding-v4 等）；**openai-compatible 为自定义服务器时必填**（如 text-embedding-3-small / bge-m3）；ollama 未配置时默认 nomic-embed-text。local-bert provider 忽略该项。"
           },
           "devSeeker.codebaseIndex.embedDimension": {
             "type": "integer",
             "default": 1024,
             "minimum": 1,
-            "description": "Embedding 向量维度。默认按模型自动选择（text-embedding-v3=1024 / qwen3.7-text-embedding-flash=1024 / 3-small=1536 / 3-large=3072，local-bert=384）；dashscope/ollama 未配置时分别默认 1024 / 768。切换维度差异会自动失效旧索引并触发重建。"
+            "description": "Embedding 向量维度。默认按模型自动选择（text-embedding-v3=1024 / qwen3.7-text-embedding-flash=1024 / 3-small=1536 / 3-large=3072，local-bert=384）；dashscope/ollama 未配置时分别默认 1024 / 768。**自定义服务器请先点设置页「连接测试」确认实际维度再填写**；维度不符会在建索引时报错并提示应为多少。切换维度差异会自动失效旧索引并触发重建。"
           },
           "devSeeker.codebaseIndex.embedBatchSize": {
             "type": "integer",

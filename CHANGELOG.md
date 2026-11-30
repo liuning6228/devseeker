@@ -5,6 +5,31 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.2] - 2026-12-01
+
+### 1 · 自定义 Embedding 服务器：必填项可见、输入不被回推清空
+
+**背景**：索引已支持 `openai-compatible` 自定义服务器（Base URL / 模型名 / 向量维度 / API Key），
+但界面把 API Key 标为"可选"，且宿主回推 `embed_config` 时按空值覆盖本地态——
+用户输入的 Key 会被其它字段的防抖回推抹掉，看起来像"填不进去"。
+
+- **设置页「索引配置」**：
+  - provider 选项改为「openai-compatible（自定义 / OpenAI 兼容）」；
+  - 必填项明确标注：`API Key（必填）`、`模型名（必填）`；Base URL 提示"以 `/v1` 结尾，
+    请求路径自动拼 `/embeddings`"；
+  - 未配置 Key 时显示红色提示"创建索引会失败"；
+  - 自建无鉴权服务可填任意非空占位（如 `sk-local`），仍按协议发送 `Authorization: Bearer`；
+  - 维度提示"不确定先点连接测试，按实际返回维度填写"。
+- **修复 API Key 输入被清空**：宿主从不回传明文 Key，回推时只带 `embedApiKeySet`；
+  webview 现在对 `apiKey` 字段始终保留本地输入，不再被其它字段的回推覆盖。
+- **配置描述更新**（package.json）：`embedApiKey` 由"可选"改为"dashscope / qwen /
+  openai-compatible 必填"；`embedBaseUrl` / `embedModel` / `embedDimension` 补充自定义服务器用法。
+- **错误文案**：建索引缺少 Key 时引导到设置页，并说明无鉴权自建服务可填占位。
+  Key 仍为必填（不放宽为可用空值）。
+
+**验证**：`tsc --noEmit`（主工程 + webview-ui）通过；嵌入相关 43 个用例通过；
+`esbuild` 与 `vite build` 构建成功。
+
 ## [2.8.1] - 2026-12-01
 
 ### 1 · 用户级技能目录：自定义 skill 跨工作区共享

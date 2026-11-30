@@ -434,7 +434,9 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
         timeoutMs: embedConfig.embedTimeoutMs ? String(embedConfig.embedTimeoutMs) : '',
       };
       for (const f of ['provider', 'apiKey', 'baseUrl', 'model', 'dimension', 'batchSize', 'timeoutMs'] as const) {
-        if (embedRecentlyEdited(f)) next[f] = prev[f];
+        // apiKey 永远保留本地值：宿主只回推「是否已保存」布尔位、从不回传明文，
+        // 若按回推清空，用户刚输入的 Key 会在其它字段的防抖回推到达后被抹掉。
+        if (f === 'apiKey' || embedRecentlyEdited(f)) next[f] = prev[f];
       }
       return next;
     });
@@ -730,7 +732,7 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
                   <option value="local-bert">local-bert（本地，默认）</option>
                   <option value="dashscope">dashscope（阿里云百炼）</option>
                   <option value="qwen">qwen（Qwen MaaS 原生协议）</option>
-                  <option value="openai-compatible">openai-compatible（OpenAI 兼容）</option>
+                  <option value="openai-compatible">openai-compatible（自定义 / OpenAI 兼容）</option>
                   <option value="ollama">ollama（本地服务）</option>
                   <option value="bm25">bm25（无模型，词法）</option>
                 </select>
@@ -788,17 +790,30 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
                     {embedState.provider === 'dashscope' ? (
                       '云端模式：需 API Key（优先 devSeeker.codebaseIndex.embedApiKey，留空回退 devSeeker.qwenVl.apiKey）；代码片段将上传至阿里云 DashScope。建索引快（1-3 分钟），语义更丰富（1024 维）。'
                     ) : (
-                      '云端模式：任意 OpenAI 兼容 Embedding 接口。需 API Key（devSeeker.codebaseIndex.embedApiKey，留空回退 devSeeker.qwenVl.apiKey）；代码片段将上传至所选服务商（默认 api.openai.com）。'
+                      '自定义服务器：任意实现 OpenAI `/embeddings` 协议的端点。必填 Base URL（以 /v1 结尾，请求路径会自动拼 /embeddings）、模型名、API Key（自建无鉴权服务可填任意非空占位，如 sk-local）。维度不确定时先点「连接测试」，按返回的实际维度填写。'
                     )}
                   </p>
-                  <SettingRow label="API Key" description="已保存时留空不改动；清除走右侧按钮">
+                  <SettingRow
+                    label={embedState.provider === 'dashscope' ? 'API Key' : 'API Key（必填）'}
+                    description={
+                      embedState.provider === 'dashscope'
+                        ? '已保存时留空不改动；清除走右侧按钮'
+                        : '必填。已保存时留空不改动；自建无鉴权服务填任意非空占位，清除走右侧按钮'
+                    }
+                  >
                     <div className="flex items-center gap-2">
                       <input
                         type="password"
                         className="w-72 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border focus:outline-none focus:ring-1 focus:ring-vscode-focus"
                         value={embedState.apiKey}
                         onChange={(e) => updateEmbedField('apiKey', e.target.value)}
-                        placeholder={embedConfig?.embedApiKeySet ? '已保存（输入新值覆盖）' : 'sk-…（留空回退 qwenVl.apiKey）'}
+                        placeholder={
+                          embedConfig?.embedApiKeySet
+                            ? '已保存（输入新值覆盖）'
+                            : embedState.provider === 'dashscope'
+                              ? 'sk-…（留空回退 qwenVl.apiKey）'
+                              : 'sk-…（必填；自建无鉴权填任意占位）'
+                        }
                       />
                       {(embedConfig?.embedApiKeySet || embedState.apiKey) && (
                         <button
@@ -811,22 +826,57 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
                       )}
                     </div>
                   </SettingRow>
-                  <SettingRow label="Base URL" description={embedState.provider === 'dashscope' ? '留空使用默认百炼兼容端点' : '留空使用默认 OpenAI 端点'}>
+                  {embedState.provider === 'openai-compatible' &&
+                    !(embedConfig?.embedApiKeySet || embedState.apiKey) && (
+                      <p
+                        className="text-xs border rounded p-2"
+                        style={{
+                          color: 'var(--vscode-errorForeground)',
+                          borderColor:
+                            'var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground))',
+                        }}
+                      >
+                        尚未配置 API Key：创建索引会失败。请在上方填写（自建无鉴权服务可填任意非空占位）。
+                      </p>
+                    )}
+                  <SettingRow
+                    label="Base URL"
+                    description={
+                      embedState.provider === 'dashscope'
+                        ? '留空使用默认百炼兼容端点'
+                        : '必填：以 /v1 结尾，例如 http://192.168.1.10:8000/v1（自动拼 /embeddings）'
+                    }
+                  >
                     <input
                       type="text"
                       className="w-72 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border focus:outline-none focus:ring-1 focus:ring-vscode-focus"
                       value={embedState.baseUrl}
                       onChange={(e) => updateEmbedField('baseUrl', e.target.value)}
-                      placeholder={embedState.provider === 'dashscope' ? 'https://dashscope.aliyuncs.com/compatible-mode/v1' : 'https://api.openai.com/v1'}
+                      placeholder={
+                        embedState.provider === 'dashscope'
+                          ? 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+                          : 'http://192.168.1.10:8000/v1'
+                      }
                     />
                   </SettingRow>
-                  <SettingRow label="模型名" description={embedState.provider === 'dashscope' ? '留空使用默认 text-embedding-v3' : '留空使用默认 text-embedding-3-small'}>
+                  <SettingRow
+                    label={embedState.provider === 'dashscope' ? '模型名' : '模型名（必填）'}
+                    description={
+                      embedState.provider === 'dashscope'
+                        ? '留空使用默认 text-embedding-v3'
+                        : '必填：服务端实际暴露的 embedding 模型名'
+                    }
+                  >
                     <input
                       type="text"
                       className="w-72 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border focus:outline-none focus:ring-1 focus:ring-vscode-focus"
                       value={embedState.model}
                       onChange={(e) => updateEmbedField('model', e.target.value)}
-                      placeholder={embedState.provider === 'dashscope' ? 'text-embedding-v3' : 'text-embedding-3-small'}
+                      placeholder={
+                        embedState.provider === 'dashscope'
+                          ? 'text-embedding-v3'
+                          : 'bge-m3 / text-embedding-3-small'
+                      }
                     />
                   </SettingRow>
                 </>

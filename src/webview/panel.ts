@@ -9484,11 +9484,13 @@ export class DualMindChatPanel {
     const apiKey =
       config.get<string>('codebaseIndex.embedApiKey', '').trim() ||
       config.get<string>('qwenVl.apiKey', '').trim();
+    // 自定义服务器（openai-compatible）与云端一样需要 API Key：
+    // 无鉴权自建服务可填任意非空占位（如 sk-local），但空值一律拦下并给出指引。
     if (!apiKey) {
       throw new AgentError({
         code: ErrorCodes.PROVIDER_AUTH_INVALID_API_KEY,
         message:
-          '建立代码库索引需要 Embedding API Key。请在 VSCode 设置中填入 devSeeker.codebaseIndex.embedApiKey（dashscope 也可继续用 devSeeker.qwenVl.apiKey）。',
+          '建立代码库索引需要 Embedding API Key。请在设置页「索引配置」填入 API Key（自建无鉴权服务可填任意非空占位，如 sk-local）；dashscope 也可继续用 devSeeker.qwenVl.apiKey。',
       });
     }
     const embedBaseUrl = config.get<string>('codebaseIndex.embedBaseUrl', '').trim();
