@@ -19,6 +19,7 @@
 import * as vscode from 'vscode';
 import { exec } from 'node:child_process';
 import * as path from 'node:path';
+import * as os from 'node:os';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { getWebviewHtml, genNonce } from './html.js';
@@ -983,6 +984,13 @@ export class DualMindChatPanel {
     this.toolRegistry.register(
       new CreateSkillTool({
         getWorkspaceRoot: () => getPrimaryRootPath(),
+        // 用户级目录（globalStorage/skills）——scope="global" 时落盘于此
+        getGlobalSkillsRoot: () => this.globalSkillsRoot(),
+        // 默认落盘范围由设置控制（默认 workspace，保持向后兼容）
+        getDefaultScope: () =>
+          vscode.workspace
+            .getConfiguration('devSeeker')
+            .get<'workspace' | 'global'>('skills.defaultScope', 'workspace'),
         onSkillCreated: (_absPath, _slug) => {
           // 刷新 SkillLoader 缓存，使下一次 skill 调用命中新创建的 skill
           this.skillLoader?.invalidate();
@@ -1507,6 +1515,10 @@ export class DualMindChatPanel {
             void this.triggerReindexOnEmbedChange();
             embedReindexTimer = undefined;
           }, 3000);
+        }
+        if (e.affectsConfiguration('devSeeker.skills')) {
+          // 技能开关/目录变化：下次按最新设置重建（用户级 + 工作区两级）
+          this.skillLoader = undefined;
         }
         if (configDebounceTimer) clearTimeout(configDebounceTimer);
         configDebounceTimer = setTimeout(() => {
@@ -5686,24 +5698,10 @@ export class DualMindChatPanel {
         break;
       }
 
-      case 'get_skills': {
-        // Step 12: 返回当前可用的 Skill 列表
-        const skills: Array<{ name: string; description: string; argsTemplate?: string; category: 'workflow' | 'code' | 'review' | 'test' | 'deploy' | 'other'; usageCount?: number }> = [];
-        try {
-          const { listSkills } = require('../skills/registry');
-          skills.push(...listSkills().map((s: any) => ({
-            name: s.name,
-            description: s.description,
-            argsTemplate: s.argsTemplate,
-            category: (s.category ?? 'other') as 'workflow' | 'code' | 'review' | 'test' | 'deploy' | 'other',
-            usageCount: s.usageCount,
-          })));
-        } catch {
-          // 无 skills registry 时静默返回空列表
-        }
-        this.post({ type: 'skill_list', skills });
+      case 'get_skills':
+        // 内置 registry + SkillLoader（内置种子/用户级/工作区）合并后推送
+        void this.pushSkillList();
         break;
-      }
 
       case 'execute_skill': {
         // Step 12: 将 Skill 命令作为用户输入发送
@@ -8057,13 +8055,82 @@ export class DualMindChatPanel {
     return this.ruleLoader;
   }
 
+  /**
+   * 推送 `/` 菜单可用的技能列表。
+   *
+   * 之前只推静态 registry，导致 create_skill 产出的自定义技能（工作区/全局）
+   * 即使已经能被 `skill` 工具调用，也不会出现在菜单里。
+   */
+  private async pushSkillList(): Promise<void> {
+    type Item = {
+      name: string;
+      description: string;
+      argsTemplate?: string;
+      category: 'workflow' | 'code' | 'review' | 'test' | 'deploy' | 'other';
+      usageCount?: number;
+    };
+    const byName = new Map<string, Item>();
+    try {
+      const { listSkills } = require('../skills/registry');
+      for (const s of listSkills() as Array<Record<string, unknown>>) {
+        byName.set(String(s.name), {
+          name: String(s.name),
+          description: String(s.description ?? ''),
+          argsTemplate: s.argsTemplate as string | undefined,
+          category: ((s.category ?? 'other') as Item['category']),
+          usageCount: s.usageCount as number | undefined,
+        });
+      }
+    } catch {
+      /* registry 不可用时仍可返回 loader 的技能 */
+    }
+    try {
+      const loader = this.getSkillLoader();
+      if (loader) {
+        const { skills } = await loader.load();
+        for (const s of skills) {
+          const prev = byName.get(s.name);
+          byName.set(s.name, {
+            name: s.name,
+            description: s.description || prev?.description || '',
+            argsTemplate: s.argumentsHint ?? prev?.argsTemplate,
+            category: prev?.category ?? 'other',
+            ...(prev?.usageCount !== undefined ? { usageCount: prev.usageCount } : {}),
+          });
+        }
+      }
+    } catch {
+      /* 读取失败不阻断菜单 */
+    }
+    this.post({ type: 'skill_list', skills: Array.from(byName.values()) });
+  }
+
   /** 懒加载 / 初始化 SkillLoader */
   private getSkillLoader(): SkillLoader | undefined {
     if (this.skillLoader) return this.skillLoader;
     const workspaceRoot = getPrimaryRootPath();
-    // W8.7：即使未打开工作区也注入内置种子 skill；有工作区时同名的 workspace skill 会覆盖 builtin。
-    this.skillLoader = new SkillLoader({ workspaceRoot, builtinSkills: BUILTIN_SKILLS });
+    // W8.7：即使未打开工作区也注入内置种子 skill；
+    // v2.8.1：用户级（globalStorage/skills）跨工作区共享，工作区同名覆盖，内置最低。
+    this.skillLoader = new SkillLoader({
+      workspaceRoot,
+      globalSkillsDir: this.globalSkillsRoot(),
+      builtinSkills: BUILTIN_SKILLS,
+    });
     return this.skillLoader;
+  }
+
+  /**
+   * 用户级 skills 目录（本机所有工作区共享）。
+   *
+   * 默认 `~/.devseeker/skills`，与全局规则 `~/.devseeker/rules` 同一约定；
+   * 不放安装目录：打包后只读，且扩展升级会整目录替换。
+   * 关闭 `devSeeker.skills.enableGlobal` 时返回 undefined（只加载工作区 + 内置）。
+   */
+  private globalSkillsRoot(): string | undefined {
+    const cfg = vscode.workspace.getConfiguration('devSeeker');
+    if (!cfg.get<boolean>('skills.enableGlobal', true)) return undefined;
+    const override = cfg.get<string>('skills.globalDir')?.trim();
+    return override || path.join(os.homedir(), '.devseeker', 'skills');
   }
 
   /** W14.4 · 懒加载 / 初始化 AgentLoader（自定义 agents） */

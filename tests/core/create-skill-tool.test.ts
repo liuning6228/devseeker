@@ -108,6 +108,87 @@ describe('W14.3 · CreateSkillTool.execute', () => {
     );
   });
 
+  it('scope=global 写入用户级目录，无工作区也可创建，并能被 SkillLoader 加载', async () => {
+    const globalRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dualmind-skill-global-'));
+    try {
+      const tool = new CreateSkillTool({
+        getWorkspaceRoot: () => undefined,
+        getGlobalSkillsRoot: () => globalRoot,
+      });
+      const r = await tool.execute(
+        {
+          name: 'Global Flow',
+          description: 'shared across workspaces',
+          instructions: 'run the shared steps',
+          scope: 'global',
+        },
+        makeCtx(),
+      );
+      expect(r.ok).toBe(true);
+      expect((r.display as { scope?: string }).scope).toBe('global');
+      expect(r.content).toContain('用户级');
+
+      const file = path.join(globalRoot, 'global-flow', 'SKILL.md');
+      await expect(fs.stat(file)).resolves.toBeTruthy();
+
+      const loader = new SkillLoader({
+        workspaceRoot: undefined,
+        globalSkillsDir: globalRoot,
+        skillsDir: path.join(globalRoot, 'no-workspace'),
+      });
+      const { skills } = await loader.load();
+      expect(skills.map((s) => s.name)).toContain('global-flow');
+    } finally {
+      await fs.rm(globalRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('scope=global 但全局目录被禁用 → PERMISSION_DENIED', async () => {
+    const tool = new CreateSkillTool({
+      getWorkspaceRoot: () => ws,
+      getGlobalSkillsRoot: () => undefined,
+    });
+    const r = await tool.execute(
+      { name: 'x', description: 'y', instructions: 'z', scope: 'global' },
+      makeCtx(),
+    );
+    expect(r.ok).toBe(false);
+    expect((r as { errorCode?: string }).errorCode).toBe(
+      ErrorCodes.TOOL_EXEC_PERMISSION_DENIED,
+    );
+  });
+
+  it('defaultScope=global 时未传 scope 也落到用户级目录', async () => {
+    const globalRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dualmind-skill-def-'));
+    try {
+      const tool = new CreateSkillTool({
+        getWorkspaceRoot: () => ws,
+        getGlobalSkillsRoot: () => globalRoot,
+        getDefaultScope: () => 'global',
+      });
+      const r = await tool.execute(
+        { name: 'defaulted', description: 'd', instructions: 'b' },
+        makeCtx(),
+      );
+      expect(r.ok).toBe(true);
+      expect((r.display as { scope?: string }).scope).toBe('global');
+      await expect(fs.stat(path.join(globalRoot, 'defaulted', 'SKILL.md'))).resolves.toBeTruthy();
+    } finally {
+      await fs.rm(globalRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('非法 scope → ARGS_INVALID', async () => {
+    const tool = new CreateSkillTool({ getWorkspaceRoot: () => ws });
+    const r = await tool.execute(
+      // @ts-expect-error 故意非法
+      { name: 'x', description: 'y', instructions: 'z', scope: 'machine' },
+      makeCtx(),
+    );
+    expect(r.ok).toBe(false);
+    expect((r as { errorCode?: string }).errorCode).toBe(ErrorCodes.TOOL_ARGS_INVALID);
+  });
+
   it('name 空 → hard fail ARGS_INVALID', async () => {
     const tool = new CreateSkillTool({ getWorkspaceRoot: () => ws });
     const r = await tool.execute(

@@ -128,6 +128,37 @@ describe('SkillLoader', () => {
     expect(skills[0].content).toContain('second');
   });
 
+  it('merges user-level (global) skills, workspace wins on name clash', async () => {
+    const globalDir = join(dir, 'global');
+    const wsDir = join(dir, 'ws');
+    await fs.mkdir(join(globalDir, 'shared'), { recursive: true });
+    await fs.mkdir(join(globalDir, 'only-global'), { recursive: true });
+    await fs.mkdir(join(wsDir, 'shared'), { recursive: true });
+    await fs.writeFile(join(globalDir, 'shared', 'SKILL.md'), '---\nname: shared\n---\nglobal body');
+    await fs.writeFile(join(globalDir, 'only-global', 'SKILL.md'), '---\nname: only-global\n---\ng body');
+    await fs.writeFile(join(wsDir, 'shared', 'SKILL.md'), '---\nname: shared\n---\nworkspace body');
+
+    const loader = new SkillLoader({
+      workspaceRoot: undefined,
+      globalSkillsDir: globalDir,
+      skillsDir: wsDir,
+    });
+    const { skills } = await loader.load();
+    expect(skills.map((s) => s.name)).toEqual(['only-global', 'shared']);
+    expect(skills.find((s) => s.name === 'shared')!.content).toContain('workspace body');
+  });
+
+  it('ignores missing global dir (no workspace needed)', async () => {
+    const loader = new SkillLoader({
+      workspaceRoot: undefined,
+      globalSkillsDir: join(dir, 'missing-global'),
+      skillsDir: join(dir, 'missing-ws'),
+    });
+    const { skills, errors } = await loader.load();
+    expect(skills).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
   it('caches until invalidate()', async () => {
     await writeFile('a/SKILL.md', '# v1');
     const loader = new SkillLoader({ workspaceRoot: undefined, skillsDir: dir });

@@ -5,6 +5,32 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1] - 2026-12-01
+
+### 1 · 用户级技能目录：自定义 skill 跨工作区共享
+
+**问题**：`create_skill` 只写入 `<workspace>/.devseeker/skills/`，换一个工作区就看不到；
+而放进扩展安装目录不可行——打包后只读，且升级会整目录替换。
+
+- **两级加载**（`SkillLoader` 新增 `globalSkillsDir`）：内置 < 用户级 < 工作区，
+  同名后者覆盖。用户级默认 `~/.devseeker/skills`，与全局规则 `~/.devseeker/rules`
+  同一约定；目录不存在时静默跳过，不影响无工作区场景。
+- **`create_skill` 新增 `scope` 参数**：`workspace`（默认，仅本项目）/ `global`
+  （用户级目录，本机所有工作区共享）。全局目录被禁用时返回明确错误；
+  未打开工作区也可创建全局技能。
+- **新增设置**：
+  - `devSeeker.skills.enableGlobal`（默认 `true`）：是否加载用户级目录；
+  - `devSeeker.skills.globalDir`（默认空 = `~/.devseeker/skills`）：自定义路径；
+  - `devSeeker.skills.defaultScope`（默认 `workspace`）：`create_skill` 未传 scope 时的默认值。
+  设置变更会即时失效 SkillLoader 缓存。
+- **修复 `/` 菜单只列内置技能**：之前 `get_skills` 只读静态 registry，
+  自定义技能（工作区/全局）即使能被 `skill` 工具调用也不出现在菜单；
+  现在合并「内置 registry + SkillLoader（内置种子/用户级/工作区）」，同名以后者为准。
+
+**验证**：`tsc --noEmit`、eslint 0 error；全量 vitest 289 文件 / 4211 用例通过
+（新增：全局与工作区合并优先级、全局目录缺失、`scope=global` 落盘与回读、
+全局禁用报错、`defaultScope=global`、非法 scope）。
+
 ## [2.8.0] - 2026-11-30
 
 ### 1 · 协作模式下 Plan → Agent 直接返回（无需审批）

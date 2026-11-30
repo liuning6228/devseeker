@@ -7,7 +7,9 @@
 /**
  * W14.3 · create_skill 工具
  *
- * 职责：让 Agent/用户通过对话在 `.devseeker/skills/<slug>/SKILL.md` 快速沉淀自定义技能。
+ * 职责：让 Agent/用户通过对话沉淀自定义技能。
+ *   - scope=workspace（默认）：`.devseeker/skills/<slug>/SKILL.md`，仅当前工作区
+ *   - scope=global：用户级目录（VS Code globalStorage/skills），本机所有工作区共享
  *
  * 参数：
  *   - name: 人类可读的 skill 标识（会被 slugify 成目录名）
@@ -37,6 +39,12 @@ export interface CreateSkillArgs {
   instructions: string;
   arguments_hint?: string;
   overwrite?: boolean;
+  /**
+   * 落盘范围：
+   * - `workspace`（默认）：当前项目 `.devseeker/skills/<slug>/`，仅本工作区可用
+   * - `global`：用户级目录（VS Code globalStorage/skills），本机所有工作区共享
+   */
+  scope?: 'workspace' | 'global';
 }
 
 const parameters = {
@@ -64,6 +72,12 @@ const parameters = {
       type: 'boolean',
       description: '可选：默认 false。若 SKILL.md 已存在且 overwrite=false → 返回冲突错误。',
     },
+    scope: {
+      type: 'string',
+      enum: ['workspace', 'global'],
+      description:
+        '可选：落盘范围。workspace=当前项目（默认，仅本工作区可用）；global=用户级目录，本机所有工作区共享。跨项目复用的通用流程应选 global。',
+    },
   },
   required: ['name', 'description', 'instructions'],
   additionalProperties: false,
@@ -72,6 +86,10 @@ const parameters = {
 export interface CreateSkillDeps {
   /** 工作区根（懒绑定；panel 注入 `() => getPrimaryRootPath()`） */
   getWorkspaceRoot(): string | undefined;
+  /** 用户级 skills 根（panel 注入 globalStorage/skills；关闭开关时返回 undefined） */
+  getGlobalSkillsRoot?(): string | undefined;
+  /** 未显式传 scope 时的默认值（来自设置 devSeeker.skills.defaultScope） */
+  getDefaultScope?(): 'workspace' | 'global' | undefined;
   /** 写完后刷新 SkillLoader 缓存 */
   onSkillCreated?(absPath: string, slug: string): void;
 }
@@ -79,7 +97,7 @@ export interface CreateSkillDeps {
 export class CreateSkillTool implements ITool<CreateSkillArgs, ToolResult> {
   readonly name = 'create_skill';
   readonly description =
-    '创建一个项目级 skill（工作流模板）：在 `.devseeker/skills/<slug>/SKILL.md` 落盘。下一次对话中用户或 Agent 通过 `skill` 工具按 name 触发即可复用该指令集。适合把对话中反复出现的"固定套路"沉淀为可复用模板。';
+    '创建一个 skill（工作流模板）：默认写入项目级 `.devseeker/skills/<slug>/SKILL.md`；传 scope="global" 则写入用户级目录，本机所有工作区共享。下一次对话中用户或 Agent 通过 `skill` 工具按 name 触发即可复用该指令集。适合把对话中反复出现的"固定套路"沉淀为可复用模板。';
   readonly parameters = parameters as unknown as Record<string, unknown>;
   readonly safetyLevel: ToolSafetyLevel = 'workspace_write';
 
@@ -93,9 +111,29 @@ export class CreateSkillTool implements ITool<CreateSkillArgs, ToolResult> {
     const valErr = validateArgs(args);
     if (valErr) return fail(ErrorCodes.TOOL_ARGS_INVALID, valErr);
 
-    const ws = this.deps.getWorkspaceRoot();
-    if (!ws) {
-      return fail(ErrorCodes.TOOL_EXEC_PERMISSION_DENIED, '未打开工作区，无法创建 skill');
+    const scope: 'workspace' | 'global' =
+      args.scope ?? this.deps.getDefaultScope?.() ?? 'workspace';
+
+    let ws: string | undefined;
+    let skillsRoot: string;
+    if (scope === 'global') {
+      const globalRoot = this.deps.getGlobalSkillsRoot?.();
+      if (!globalRoot) {
+        return fail(
+          ErrorCodes.TOOL_EXEC_PERMISSION_DENIED,
+          '全局 skill 目录不可用（未启用 devSeeker.skills.enableGlobal）',
+        );
+      }
+      skillsRoot = globalRoot;
+    } else {
+      ws = this.deps.getWorkspaceRoot();
+      if (!ws) {
+        return fail(
+          ErrorCodes.TOOL_EXEC_PERMISSION_DENIED,
+          '未打开工作区，无法创建项目级 skill。跨项目复用请传 scope="global"。',
+        );
+      }
+      skillsRoot = path.join(ws, '.devseeker', 'skills');
     }
 
     const slug = slugifySkillName(args.name);
@@ -106,7 +144,6 @@ export class CreateSkillTool implements ITool<CreateSkillArgs, ToolResult> {
       );
     }
 
-    const skillsRoot = path.join(ws, '.devseeker', 'skills');
     const skillDir = path.join(skillsRoot, slug);
     const skillFile = path.join(skillDir, 'SKILL.md');
 
@@ -157,12 +194,17 @@ export class CreateSkillTool implements ITool<CreateSkillArgs, ToolResult> {
     }
 
     const action = exists ? 'overwritten' : 'created';
-    const relPath = path.relative(ws, skillFile);
+    const relPath = scope === 'global' ? skillFile : path.relative(ws as string, skillFile);
+    const scopeNote =
+      scope === 'global'
+        ? '范围：用户级（本机所有工作区共享）'
+        : '范围：项目级（仅当前工作区）';
     return {
       ok: true,
       content: [
         `Skill ${action}: ${slug}`,
         `File: ${relPath}`,
+        scopeNote,
         '',
         `用户下次用 \`skill\` 工具传 \`{ "skill": "${slug}" }\` 即可触发本 skill。`,
       ].join('\n'),
@@ -170,6 +212,7 @@ export class CreateSkillTool implements ITool<CreateSkillArgs, ToolResult> {
         slug,
         filePath: skillFile,
         relPath,
+        scope,
         action,
         bytes: Buffer.byteLength(md, 'utf-8'),
       },
@@ -232,6 +275,8 @@ function validateArgs(args: CreateSkillArgs): string | undefined {
     return 'arguments_hint 必须是字符串';
   if (args.overwrite !== undefined && typeof args.overwrite !== 'boolean')
     return 'overwrite 必须是布尔值';
+  if (args.scope !== undefined && args.scope !== 'workspace' && args.scope !== 'global')
+    return 'scope 只能是 "workspace" 或 "global"';
   // 防爆：instructions 上限 100KB（远大于常规 SKILL.md）
   if (args.instructions.length > 100_000) return 'instructions 过长（>100KB）';
   if (args.description.length > 500) return 'description 过长（>500 chars）';

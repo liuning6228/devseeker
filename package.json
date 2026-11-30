@@ -3,7 +3,7 @@
   "displayName": "DevSeeker",
   "description": "为技术leader开发的 AI 编码助手，搭载 LLM + VLLM 双模型路由。",
   "icon": "logo.png",
-  "version": "2.8.0",
+  "version": "2.8.1",
   "publisher": "devseeker",
   "license": "MIT",
   "repository": {
@@ -242,6 +242,32 @@
             "default": true,
             "markdownDescription": "任务收尾时沉淀一条「任务连续性」记忆（目标 / 改动文件 / 未完成项），让新会话知道上次做到哪。关闭后不写入也不注入。",
             "scope": "application"
+          },
+          "devSeeker.skills.enableGlobal": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "加载用户级技能目录（默认 `~/.devseeker/skills`，本机所有工作区共享）。关闭后只加载当前工作区 `.devseeker/skills` 与内置技能。",
+            "scope": "window"
+          },
+          "devSeeker.skills.globalDir": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "用户级技能目录的自定义路径；留空表示 `~/.devseeker/skills`。",
+            "scope": "window"
+          },
+          "devSeeker.skills.defaultScope": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "global"
+            ],
+            "enumDescriptions": [
+              "当前工作区 .devseeker/skills（仅本项目可用）",
+              "用户级目录（本机所有工作区共享）"
+            ],
+            "default": "workspace",
+            "markdownDescription": "`create_skill` 未显式指定 `scope` 时的默认落盘范围。",
+            "scope": "window"
           }
         }
       },
