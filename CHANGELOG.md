@@ -5,6 +5,34 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.3] - 2026-12-01
+
+### 1 · 团队成员 = 专家模式成员：提示词与技能能力对齐
+
+**背景**：团队模式的成员此前实际按"只读子代理"在跑——只拿到物化时手写的 AGENT.md，
+没有主智能体那套 L0 身份协议、L1 工具契约与技能清单、L2 规则与记忆；且 `skill`
+被全局委托黑名单拦掉。成员既不知道项目规则/技能，也用不了技能，与"多个专家成员"
+的设计目标不符。
+
+- **新增成员提示词组装**（`src/core/collab/member-prompt.ts`）：
+  `composeMemberSystemPrompt` = L0 身份协议 + L1（mode + 工具契约 + skills）
+  + L2（rules + memory）+ L3 environment，再拼接 AGENT.md 的成员身份段
+  （团队身份 / 职责 / 写作域 / 沟通 / 回报格式）。
+- **派发时组装**（`panel.buildTeamMemberSystemPrompt`）：rules（含 AGENTS.md 就近匹配）、
+  skills、memory 均取运行时快照；工具契约按**成员实际白名单**生成，提示词不会点名不可用工具。
+  runner 新增 `buildTeamMemberPrompt` 依赖，失败自动回退 AGENT.md。
+- **放行 `skill`**（`toolset-resolver`）：`mode=team` 的 worker 可用技能（只读加载 SKILL.md）；
+  qa 模式与专家模式的临时子代理仍禁用。
+- **Leader 独占不变**：`switch_mode` / `ask_user_question` / `todo_write` /
+  `create_plan` / `update_plan` / `create_skill` / `memory` / `report_progress` /
+  `Agent` / `create_agent` / `group_*` 仍不可用于成员；编辑类仍受 writeScope 约束。
+- 团队成员与 Leader 的聊天/审批链路不变（`send_message` → `resume`；成员回报走邮箱轮边界）。
+
+**验证**：`tsc --noEmit`；全量 vitest **290 文件 / 4220 用例通过**
+（新增 9 例：team/worker 放行 skill、expert/qa 仍禁、控制类工具仍拦、
+`MEMBER_EXCLUSIVE_DENY` 覆盖计划/技能/记忆/进度、写作用域、提示词拼装顺序）；
+eslint 0 error；`esbuild` 与 `vite build` 成功。
+
 ## [2.8.2] - 2026-12-01
 
 ### 1 · 自定义 Embedding 服务器：必填项可见、输入不被回推清空

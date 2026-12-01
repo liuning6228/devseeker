@@ -164,6 +164,20 @@ export interface SubagentRunnerDeps {
    * 接入后由 `toolGuard` 加锁、`onToolSettled` 释放，避免锁表残留。
    */
   writeLocks?: WriteLockTable;
+  /**
+   * v2.8.3 · 团队成员 = 专家模式成员：用与主智能体同一套 L0/L1/L2 层
+   * 重新组装 System Prompt，再拼接 AGENT.md 的成员身份段。
+   *
+   * 仅在 `opts.teamMember === true` 时调用；失败自动回退到 `def.systemPrompt`。
+   * 由 Panel 注入（需要 rules / skills / memory / tool contracts 的运行时快照）。
+   */
+  buildTeamMemberPrompt?: (args: {
+    /** AGENT.md 成员身份段（团队/职责/写作域/沟通/回报格式） */
+    systemPrompt: string;
+    agentType: string;
+    /** 本次派发的写作域（空 = 只读），用于生成准确的工具契约 */
+    writeScope?: readonly string[];
+  }) => Promise<string> | string;
 }
 
 export interface RunSubagentOptions {
@@ -445,6 +459,23 @@ export async function runSubagent(
         depth: effectiveDepth,
         ...(isolation ? { maxDepth: isolation.maxDepth } : {}),
       });
+    }
+    // v2.8.3 · 团队成员不是只读子代理，而是专家模式成员：
+    // 用主智能体同一套 L0/L1（含工具契约 + skills）/L2（rules + memory）重组，
+    // 再拼接 AGENT.md 的成员身份段。失败回退原 prompt，不阻断派发。
+    if (opts.teamMember && deps.buildTeamMemberPrompt) {
+      try {
+        effectiveSystemPrompt = await deps.buildTeamMemberPrompt({
+          systemPrompt: effectiveSystemPrompt,
+          agentType: def.type,
+          ...(opts.writeScope?.length ? { writeScope: opts.writeScope } : {}),
+        });
+      } catch (e) {
+        log.warn(
+          { err: String(e), subagentType: def.type },
+          'buildTeamMemberPrompt failed; fallback to AGENT.md prompt',
+        );
+      }
     }
     // 昵称人格化：主助手有自定义昵称时，子代理身份句从 "of DevSeeker" 跟随
     effectiveSystemPrompt = applyNicknameToSubagentPrompt(effectiveSystemPrompt, deps.nickname);

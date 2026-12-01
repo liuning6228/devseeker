@@ -144,6 +144,13 @@ export function isDelegateBlockedFor(
     return true;
   }
 
+  // ⓪' 团队成员 = 专家模式成员（不是只读子代理）：`skill` 只是加载 SKILL.md 指令，
+  // 不产生副作用，应与专家主智能体一致地可用。其余用户级控制工具（switch_mode /
+  // ask_user_question / todo_write 等）仍由 Leader 独占。
+  if (ctx?.mode === 'team' && lower === 'skill') {
+    return false;
+  }
+
   // ① 模式放行（仅协作通信类）
   if (ctx && canUseCommTool(lower, ctx.mode, ctx.role)) {
     // ② 深度守卫：派生类工具

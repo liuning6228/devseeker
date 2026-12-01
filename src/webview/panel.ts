@@ -124,12 +124,19 @@ import {
 import {
   MEMBER_AGENT_MAX_TURNS,
   MEMBER_AGENT_TOOLS,
+  MEMBER_EXCLUSIVE_DENY,
   buildMemberAgentSpecs,
   isLegacyMemberAgentName,
   memberAgentName,
   memberIndexFromAgentName,
   type MemberAgentSpec,
 } from '../core/collab/member-agent.js';
+// v2.8.3 · 团队成员 = 专家模式成员：与主智能体同一套 L0/L1/L2 提示词组装
+import { composeMemberSystemPrompt } from '../core/collab/member-prompt.js';
+import {
+  isDelegateBlockedFor,
+  type DelegateContext,
+} from '../core/subagent/toolset-resolver.js';
 // v2.3.8 · 窗口键反解（用户在某窗口发言时决定投给谁）
 import { parseThreadKey, peerOf } from '../core/collab/thread-route.js';
 // v2.4.0 · 窗口缓冲落盘（重载秒开；权威数据仍在 SQLite）
@@ -9983,6 +9990,103 @@ export class DualMindChatPanel {
   }
 
   /**
+   * v2.8.3 · 团队成员（专家）System Prompt：共享 L0/L1/L2/L3 + AGENT.md 身份段。
+   *
+   * 为什么在派发时组装而不是物化进 AGENT.md：rules / skills / memory 都是运行时快照，
+   * 物化时写死会过期。工具契约按**成员实际白名单**生成（skill 已放行、编辑类看 writeScope），
+   * 避免提示词点名一个 schema 里不存在的工具。
+   */
+  private async buildTeamMemberSystemPrompt(args: {
+    systemPrompt: string;
+    agentType: string;
+    writeScope?: readonly string[];
+  }): Promise<string> {
+    let skills: Skill[] = [];
+    const skillLoader = this.getSkillLoader();
+    if (skillLoader) {
+      try {
+        await skillLoader.load();
+        skills = skillLoader.list();
+      } catch (e) {
+        log.warn({ err: String(e) }, 'memberPrompt(skills) failed; continue');
+      }
+    }
+
+    let allRules: Rule[] = [];
+    let selectedRules: Rule[] = [];
+    const ruleLoader = this.getRuleLoader();
+    if (ruleLoader) {
+      try {
+        await ruleLoader.load();
+        allRules = ruleLoader.list();
+        const activeFile = vscode.window.activeTextEditor
+          ? vscode.workspace.asRelativePath(vscode.window.activeTextEditor.document.uri, false)
+          : undefined;
+        const recentFiles = vscode.workspace.textDocuments
+          .filter((d) => d.uri.scheme === 'file')
+          .slice(0, 20)
+          .map((d) => vscode.workspace.asRelativePath(d.uri, false));
+        if (allRules.length > 0) {
+          selectedRules = selectForPrompt(allRules, {
+            ...(activeFile !== undefined ? { activeFile } : {}),
+            recentFiles,
+          });
+        }
+        if (activeFile) {
+          const nested = await ruleLoader.getAgentsMdForFile(activeFile);
+          if (nested.length > 0) selectedRules = [...selectedRules, ...nested];
+        }
+      } catch (e) {
+        log.warn({ err: String(e) }, 'memberPrompt(rules) failed; continue');
+      }
+    }
+
+    let memories: MemoryRecord[] = [];
+    const memManager = this.getMemoryManager();
+    if (memManager) {
+      try {
+        memories = await memManager.list();
+      } catch (e) {
+        log.warn({ err: String(e) }, 'memberPrompt(memory) failed; continue');
+      }
+    }
+
+    // 成员工具契约：与 runner 的 toolFilter 同一判据（MEMBER_EXCLUSIVE_DENY + 委托黑名单）
+    let toolContracts: string | undefined;
+    try {
+      const ctx: DelegateContext = {
+        mode: 'team',
+        role: 'worker',
+        depth: 1,
+        maxDepth: MAX_DELEGATION_DEPTH,
+        ...(args.writeScope && args.writeScope.length > 0
+          ? { writeScope: args.writeScope }
+          : {}),
+      };
+      const schemas = this.toolRegistry.toToolSchemas(
+        (tool) =>
+          !MEMBER_EXCLUSIVE_DENY.includes(tool.name.toLowerCase()) &&
+          !isDelegateBlockedFor(args.agentType, tool.name, ctx),
+      );
+      if (schemas.length > 0) toolContracts = buildToolContracts(schemas.map((s) => s.function));
+    } catch (e) {
+      log.warn({ err: String(e) }, 'memberPrompt(toolContracts) failed; continue');
+    }
+
+    const workspaceRoot = getPrimaryRootPath();
+    return composeMemberSystemPrompt({
+      memberPrompt: args.systemPrompt,
+      skills,
+      selectedRules,
+      allRules,
+      memories,
+      ...(toolContracts ? { toolContracts } : {}),
+      nickname: this.getNickname(),
+      ...(workspaceRoot ? { environmentBlock: buildEnvironmentBlock({ workspaceRoot }) } : {}),
+    });
+  }
+
+  /**
    * 构建 SubagentRunner 依赖（W6b4）。
    * - provider：优先用当前 activeProvider；否则从 registry 按 defaultProvider 回退
    * - toolRegistry：共享主 registry（Runner 内用 toolFilter 按白名单裁剪）
@@ -10038,6 +10142,8 @@ export class DualMindChatPanel {
         overrides: this.approvalOverridesCache,
         ...(this.approvalPolicyTableCache ? { policyTable: this.approvalPolicyTableCache } : {}),
       }),
+      // v2.8.3 · 团队成员 = 专家模式成员：与主智能体同一套 L0/L1/L2 提示词层
+      buildTeamMemberPrompt: (args) => this.buildTeamMemberSystemPrompt(args),
     };
   }
 
