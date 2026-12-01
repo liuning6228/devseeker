@@ -5,6 +5,26 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.4] - 2026-12-01
+
+### 1 · 设置面板新增「技能」页：用户级技能可视化配置
+
+**背景**：2.8.1 起的 `devSeeker.skills.enableGlobal / globalDir / defaultScope` 只在
+VS Code 原生设置里，DevSeeker 自己的设置面板没有入口，用户找不到开关。
+
+- 设置页新增 **「技能」Tab**（LLM / 视觉模型 / 索引配置 / **技能** / 通用 / 协作 / 审批）：
+  - 开关「启用用户级技能目录」；
+  - 编辑「用户级技能目录」（留空 = `~/.devseeker/skills`）；
+  - 选择「默认创建位置」（workspace / global）；
+  - 回显**实际目录**，并提供「打开目录」「重新加载技能」按钮；
+  - 页内说明创建方式（对话 create_skill / 手写 SKILL.md / 工作区覆盖用户级）。
+- 新增协议：`get_skills_config` / `update_skills_config` / `open_skills_dir` /
+  `reload_skills` 与 `skills_config` 推送；写盘与原生设置同源（Global）。
+- 「重新加载技能」清空 SkillLoader 缓存，手动新增/修改 SKILL.md 后无需重载窗口。
+
+**验证**：`tsc --noEmit`（主工程 + webview-ui）；全量 vitest **290 文件 / 4220 用例通过**；
+`esbuild` 与 `vite build` 构建成功。
+
 ## [2.8.3] - 2026-12-01
 
 ### 1 · 团队成员 = 专家模式成员：提示词与技能能力对齐

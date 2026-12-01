@@ -35,7 +35,7 @@ import type {
   IndexStatusPayload,
   ModeStatusPayload,
 } from './messages.js';
-import type { AskQuestionItem, TodoItem, TodoListPayload, ModelConfigPayload, ModelLevelConfigPayload, ApprovalRequestPayload } from '../shared/protocol.js';
+import type { AskQuestionItem, TodoItem, TodoListPayload, ModelConfigPayload, ModelLevelConfigPayload, ApprovalRequestPayload, SkillsConfigPayload } from '../shared/protocol.js';
 import { RESTORE_DIFF_TOOLCALL_PREFIX } from '../shared/protocol.js';
 import { getProviderRegistry } from '../providers/registry.js';
 import type { RawLevelSettings } from '../providers/registry.js';
@@ -1524,8 +1524,9 @@ export class DualMindChatPanel {
           }, 3000);
         }
         if (e.affectsConfiguration('devSeeker.skills')) {
-          // 技能开关/目录变化：下次按最新设置重建（用户级 + 工作区两级）
+          // 技能开关/目录变化：下次按最新设置重建（用户级 + 工作区两级），并回推设置页
           this.skillLoader = undefined;
+          this.pushSkillsConfig();
         }
         if (configDebounceTimer) clearTimeout(configDebounceTimer);
         configDebounceTimer = setTimeout(() => {
@@ -2306,6 +2307,67 @@ export class DualMindChatPanel {
         embedTimeoutMs: Number(explicit('embedTimeoutMs')) || 0,
       },
     });
+  }
+
+  // ─── 技能配置：推送 & 更新（设置页「技能」Tab） ───
+
+  /** 推送技能配置；`resolvedDir` 无论开关是否打开都回显，方便用户定位文件。 */
+  private pushSkillsConfig(): void {
+    const cfg = vscode.workspace.getConfiguration('devSeeker');
+    const globalDir = (cfg.get<string>('skills.globalDir') ?? '').trim();
+    const payload: SkillsConfigPayload = {
+      enableGlobal: cfg.get<boolean>('skills.enableGlobal', true),
+      globalDir,
+      defaultScope:
+        cfg.get<'workspace' | 'global'>('skills.defaultScope', 'workspace') === 'global'
+          ? 'global'
+          : 'workspace',
+      resolvedDir: globalDir || path.join(os.homedir(), '.devseeker', 'skills'),
+    };
+    this.post({ type: 'skills_config', payload });
+  }
+
+  /** 单字段更新技能配置（写 Global，读写与 VS Code 原生设置同源）。 */
+  private handleUpdateSkillsConfig(
+    field: 'enableGlobal' | 'globalDir' | 'defaultScope',
+    value: string | boolean,
+  ): void {
+    const section = vscode.workspace.getConfiguration('devSeeker.skills');
+    let writeValue: unknown;
+    if (field === 'enableGlobal') {
+      writeValue = value === true || value === 'true';
+    } else if (field === 'defaultScope') {
+      writeValue = value === 'global' ? 'global' : 'workspace';
+    } else {
+      writeValue = String(value ?? '').trim() || undefined;
+    }
+    log.info({ field, writeValue }, 'Updating skills config');
+    section.update(field, writeValue, vscode.ConfigurationTarget.Global).then(
+      () => {
+        // 目录/开关变化后下一次加载必须按新设置重建
+        this.skillLoader = undefined;
+        this.pushSkillsConfig();
+      },
+      (err: unknown) => {
+        log.error({ err: String(err), field }, 'Failed to update skills config');
+        this.pushSkillsConfig();
+      },
+    );
+  }
+
+  /** 在系统文件管理器中打开用户级技能目录（不存在则先创建）。 */
+  private async openSkillsDir(): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration('devSeeker');
+    const dir =
+      (cfg.get<string>('skills.globalDir') ?? '').trim() ||
+      path.join(os.homedir(), '.devseeker', 'skills');
+    try {
+      await fs.mkdir(dir, { recursive: true });
+      await vscode.env.openExternal(vscode.Uri.file(dir));
+    } catch (e) {
+      log.warn({ err: String(e), dir }, 'openSkillsDir failed');
+      void vscode.window.showErrorMessage(`无法打开技能目录：${dir}`);
+    }
   }
 
   /** 处理 webview 发来的索引配置单字段变更（空串 = 清除显式配置回落引擎默认；数字做合法性校验） */
@@ -5364,6 +5426,25 @@ export class DualMindChatPanel {
 
       case 'probe_embed':
         void this.handleProbeEmbed();
+        break;
+
+      case 'get_skills_config':
+        this.pushSkillsConfig();
+        break;
+
+      case 'update_skills_config':
+        this.handleUpdateSkillsConfig(msg.field, msg.value);
+        break;
+
+      case 'open_skills_dir':
+        void this.openSkillsDir();
+        break;
+
+      case 'reload_skills':
+        // 手动新增/修改 SKILL.md 后立即生效（清缓存，下一次 skill/get_skills 重新扫描）
+        this.skillLoader = undefined;
+        this.pushSkillsConfig();
+        void vscode.window.showInformationMessage('技能目录已重新加载');
         break;
 
       case 'set_nickname':

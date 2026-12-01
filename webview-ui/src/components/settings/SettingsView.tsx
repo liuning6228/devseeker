@@ -39,6 +39,7 @@ const SETTINGS_TABS = [
   { id: 'llm', label: 'LLM' },
   { id: 'vllm', label: '视觉模型' },
   { id: 'index', label: '索引配置' },
+  { id: 'skills', label: '技能' },
   { id: 'general', label: '通用' },
   { id: 'collab', label: '协作' },
   { id: 'approval', label: '审批' },
@@ -493,6 +494,36 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, []);
+
+  // ─── 技能配置（设置页「技能」Tab）：挂载即拉取，宿主写盘后回推 ───
+  type SkillsCfgState = {
+    enableGlobal: boolean;
+    globalDir: string;
+    defaultScope: 'workspace' | 'global';
+    resolvedDir: string;
+  };
+  const [skillsCfg, setSkillsCfg] = useState<SkillsCfgState | null>(null);
+  useEffect(() => {
+    function onMessage(ev: MessageEvent) {
+      const msg = ev.data;
+      if (msg?.type !== 'skills_config') return;
+      setSkillsCfg(msg.payload as SkillsCfgState);
+    }
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+  // 只在切到「技能」页时拉取，避免挂载即多发一条消息（也避免无谓的配置读取）
+  useEffect(() => {
+    if (activeTab !== 'skills') return;
+    postToHost({ type: 'get_skills_config' });
+  }, [activeTab]);
+  const updateSkillsField = useCallback(
+    (field: 'enableGlobal' | 'defaultScope', value: string | boolean) => {
+      setSkillsCfg((prev) => (prev ? { ...prev, [field]: value } : prev));
+      postToHost({ type: 'update_skills_config', field, value });
+    },
+    [],
+  );
 
   // 通用更新单个字段（本地 + 持久化到 extension host）
   const updateField = useCallback(
@@ -961,6 +992,96 @@ export function SettingsView({ config, searchConfig, embedConfig, approvalConfig
                 <div>• 成本：嵌入按 token 计费、单价远低于对话模型，以各服务商官网为准</div>
                 <div>• 隐私：API Key 仅存本机设置（界面不回显明文）；云端模式依赖代码片段上传所选服务商，local-bert / ollama / bm25 完全离线</div>
               </div>
+            </Section>
+          </div>
+        )}
+
+        {/* ────────── 技能 ────────── */}
+        {activeTab === 'skills' && (
+          <div className="space-y-5">
+            <p className="text-xs text-vscode-fg/50">
+              技能（Skill）是可复用的工作流指令模板：Agent 通过 `skill` 工具按名字加载。
+              工作区技能只属于当前项目；用户级技能放在本机目录，<strong>所有工作区共享</strong>。
+            </p>
+
+            <Section title="用户级技能（跨工作区）">
+              <SettingRow
+                label="启用用户级技能目录"
+                description="勾选后加载 ~/.devseeker/skills（或下方自定义目录），本机所有工作区共享"
+              >
+                <Switch
+                  checked={skillsCfg?.enableGlobal ?? true}
+                  disabled={!skillsCfg}
+                  aria-label="启用用户级技能目录"
+                  onCheckedChange={() =>
+                    updateSkillsField('enableGlobal', !(skillsCfg?.enableGlobal ?? true))
+                  }
+                />
+              </SettingRow>
+              <SettingRow label="用户级技能目录" description="留空使用默认 ~/.devseeker/skills">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    className="w-80 px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border focus:outline-none focus:ring-1 focus:ring-vscode-focus"
+                    value={skillsCfg?.globalDir ?? ''}
+                    disabled={!skillsCfg}
+                    placeholder="~/.devseeker/skills"
+                    onChange={(e) =>
+                      setSkillsCfg((prev) => (prev ? { ...prev, globalDir: e.target.value } : prev))
+                    }
+                    onBlur={(e) =>
+                      postToHost({ type: 'update_skills_config', field: 'globalDir', value: e.target.value })
+                    }
+                  />
+                  <button
+                    className="px-2 py-1 text-xs rounded border border-vscode-input-border bg-vscode-sidebar-bg text-vscode-fg hover:bg-vscode-list-hoverBackground"
+                    onClick={() => postToHost({ type: 'open_skills_dir' })}
+                  >
+                    打开目录
+                  </button>
+                  <button
+                    className="px-2 py-1 text-xs rounded border border-vscode-input-border bg-vscode-sidebar-bg text-vscode-fg hover:bg-vscode-list-hoverBackground"
+                    onClick={() => postToHost({ type: 'reload_skills' })}
+                    title="手动新增/修改 SKILL.md 后点此重新扫描"
+                  >
+                    重新加载技能
+                  </button>
+                </div>
+              </SettingRow>
+              <SettingRow
+                label="默认创建位置"
+                description="Agent 调用 create_skill 未显式指定 scope 时的落盘位置"
+              >
+                <select
+                  className="px-2 py-1 text-sm rounded border bg-vscode-input-bg text-vscode-input-fg border-vscode-input-border"
+                  value={skillsCfg?.defaultScope ?? 'workspace'}
+                  disabled={!skillsCfg}
+                  onChange={(e) => updateSkillsField('defaultScope', e.target.value)}
+                >
+                  <option value="workspace">当前工作区（仅本项目可用）</option>
+                  <option value="global">用户级（本机所有工作区共享）</option>
+                </select>
+              </SettingRow>
+              <p className="text-xs text-vscode-fg/40 py-1">
+                实际目录：<code>{skillsCfg?.resolvedDir ?? '读取中…'}</code>
+              </p>
+            </Section>
+
+            <Section title="怎么创建">
+              <ul className="text-xs text-vscode-fg/60 space-y-1 list-disc pl-5">
+                <li>
+                  对话里让 Agent 调用 <code>create_skill</code>；要跨项目复用就传{' '}
+                  <code>scope="global"</code>，或把上面「默认创建位置」设为「用户级」后直接说“创建技能”。
+                </li>
+                <li>
+                  手动放文件也可以：<code>&lt;目录&gt;/&lt;name&gt;/SKILL.md</code>，frontmatter 写{' '}
+                  <code>description</code>，正文写指令。
+                </li>
+                <li>
+                  工作区级技能在 <code>&lt;仓库&gt;/.devseeker/skills/</code>；同名时<strong>工作区覆盖用户级</strong>。
+                </li>
+                <li>手动改文件后点上方「重新加载技能」即可生效（无需重载窗口）。</li>
+              </ul>
             </Section>
           </div>
         )}

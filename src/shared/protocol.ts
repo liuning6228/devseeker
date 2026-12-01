@@ -415,6 +415,18 @@ export type WebviewInboundMessage =
         | 'embedTimeoutMs';
       value: string | number;
     }
+  /** 技能配置：读取（设置页「技能」Tab 挂载时请求） */
+  | { type: 'get_skills_config' }
+  /** 技能配置：提交单字段变更 */
+  | {
+      type: 'update_skills_config';
+      field: 'enableGlobal' | 'globalDir' | 'defaultScope';
+      value: string | boolean;
+    }
+  /** 在系统文件管理器中打开用户级技能目录（不存在则创建） */
+  | { type: 'open_skills_dir' }
+  /** 重新加载技能目录（手动新增/修改 SKILL.md 后无需重载窗口） */
+  | { type: 'reload_skills' }
   /** 索引探活：按当前配置构造 embedder 嵌入 1 条，结果回推 embed_probe_result */
   | { type: 'probe_embed' }
   /** 审批策略：设置页「审批」Tab 提交变更（即改即写 .devseeker/approval-policy.yaml） */
@@ -810,6 +822,18 @@ export interface EmbedProbeResultPayload {
   dimension?: number;
 }
 
+/** 技能配置快照（Extension → Webview，设置页「技能」Tab 数据源）。 */
+export interface SkillsConfigPayload {
+  /** 是否加载用户级技能目录（devSeeker.skills.enableGlobal） */
+  enableGlobal: boolean;
+  /** 自定义用户级技能目录；空 = 默认 `~/.devseeker/skills` */
+  globalDir: string;
+  /** create_skill 未显式指定 scope 时的默认落盘位置 */
+  defaultScope: 'workspace' | 'global';
+  /** 解析后的实际用户级目录（只读回显；关闭开关时也展示，便于用户找到文件） */
+  resolvedDir: string;
+}
+
 // ─────────── Extension → Webview ───────────
 
 export interface ProviderStatusPayload {
@@ -1125,6 +1149,8 @@ export type WebviewOutboundMessage =
   | { type: 'search_config'; payload: SearchConfigPayload }
   /** 索引配置推送（Extension → Webview） */
   | { type: 'embed_config'; payload: EmbedConfigPayload }
+  /** 技能配置推送（Extension → Webview，设置页「技能」Tab 数据源） */
+  | { type: 'skills_config'; payload: SkillsConfigPayload }
   /** 审批策略推送（Extension → Webview，设置页「审批」Tab 数据源） */
   | { type: 'approval_policy_config'; payload: ApprovalPolicyConfigPayload }
   /** 索引探活结果推送（Extension → Webview，回应 probe_embed） */
