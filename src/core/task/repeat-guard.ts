@@ -98,3 +98,87 @@ export function buildRepeatBlockMessage(toolName: string, count: number): string
     '- 若上一次是「文件不存在」，先用 list_dir 确认父目录结构。'
   );
 }
+
+// ─────────── v2.8.6 · 重复调用“提醒”（对齐 deepseek-harness guard/repeat-tool-reminder） ───────────
+
+/**
+ * 与上面的机械拦截互补：拦截只覆盖「只读发现类 + 上次失败」的一小片；
+ * 这里按**连续相同调用**做计数，在 3/5/8 次时给模型一条**不阻断**的提醒。
+ *
+ * 为什么不拦：等待类/轮询类调用（get_terminal_output）是合法的；
+ * 提醒只是让模型先分析上一次结果，避免空转烧 token。
+ */
+export const REPEAT_REMINDER_THRESHOLDS: readonly number[] = [3, 5, 8];
+
+/** 这些工具不参与计数（状态更新类，不构成“原地打转”） */
+export const REPEAT_REMINDER_EXCLUDE: ReadonlySet<string> = new Set([
+  'todo_write',
+  'report_progress',
+  'update_plan',
+  'create_plan',
+]);
+
+/** 这些工具会**重置**连续计数但自身不计数（轮询/等待是正常行为） */
+export const REPEAT_REMINDER_RESTART: ReadonlySet<string> = new Set([
+  'get_terminal_output',
+]);
+
+/** 生成提醒文本（3 次简版；5/8 次带参数预览） */
+export function renderRepeatReminder(
+  toolName: string,
+  count: number,
+  args: Record<string, unknown>,
+): string {
+  const detail = count >= 5 ? `\n调用参数：${stableArgs(args).slice(0, 300)}` : '';
+  if (count >= 8) {
+    return (
+      `[repeat-guard] 同一调用（${toolName}）已连续 ${count} 次，结果不会改变。` +
+      `请停止重复：换参数/换工具，或基于已有结果给出结论并结束。${detail}`
+    );
+  }
+  if (count >= 5) {
+    return (
+      `[repeat-guard] 同一调用（${toolName}）已连续 ${count} 次。` +
+      `请先分析上一次结果，再决定继续还是换方法。${detail}`
+    );
+  }
+  return (
+    `[repeat-guard] 你正在用相同参数重复调用 ${toolName}（第 ${count} 次）。` +
+    '请检查上一次结果，必要时换一种方法或结束任务。'
+  );
+}
+
+/**
+ * 连续重复调用追踪（按 agent loop 实例持有；新用户消息时 reset）。
+ *
+ * 语义对齐 harness：
+ * - 只统计**连续**相同指纹；中间插入被排除的工具不打断连续性；
+ * - 重启类工具清零计数；
+ * - 触发阈值时返回提醒文本，其余返回 null。
+ */
+export class RepeatReminderTracker {
+  private lastFingerprint?: string;
+  private count = 0;
+
+  reset(): void {
+    this.lastFingerprint = undefined;
+    this.count = 0;
+  }
+
+  /** 观察一次工具调用；返回需要注入的提醒文本（无则 null）。 */
+  observe(toolName: string, args: Record<string, unknown>, fingerprint: string): string | null {
+    if (REPEAT_REMINDER_EXCLUDE.has(toolName)) return null;
+    if (REPEAT_REMINDER_RESTART.has(toolName)) {
+      this.reset();
+      return null;
+    }
+    if (fingerprint === this.lastFingerprint) {
+      this.count += 1;
+    } else {
+      this.lastFingerprint = fingerprint;
+      this.count = 1;
+    }
+    if (!REPEAT_REMINDER_THRESHOLDS.includes(this.count)) return null;
+    return renderRepeatReminder(toolName, this.count, args);
+  }
+}

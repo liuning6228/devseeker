@@ -35,6 +35,7 @@ import {
   shouldBlockRepeat,
   applyRepeatBlock,
   buildRepeatBlockMessage,
+  RepeatReminderTracker,
   type RepeatRecord,
 } from './repeat-guard.js';
 import { EDIT_TOOL_NAMES } from '../tools/edit-tools.js';
@@ -532,6 +533,8 @@ export class TaskLoop {
   private toolCallLedger = new Map<string, RepeatRecord>();
   /** M5-U5 / M5-O1 · 被拦截的重复调用次数（观测埋点） */
   private repeatBlockedCount = 0;
+  /** v2.8.6 · 连续相同调用提醒（不阻断；阈值 3/5/8） */
+  private readonly repeatReminder = new RepeatReminderTracker();
 
   /** M5-U5 · 记账一条工具执行结果（仅真实执行过的调用） */
   private recordToolCallOutcome(o: ToolOutcome): void {
@@ -827,6 +830,8 @@ export class TaskLoop {
     }
     this.todosLastUpdatedAt = Date.now();
     this.reminderFingerprints.clear();
+    // v2.8.6 · 新用户消息重置连续重复计数（新鲜指令不应被当作打转）
+    this.repeatReminder.reset();
 
     this.history.addUser(userInput, images);
     this.emit({ type: 'task_start', taskId: this.taskId, userInput });
@@ -1847,6 +1852,8 @@ export class TaskLoop {
     // M5-U5 · 重复调用机械防护：只拦「只读发现类工具 + 上次失败 + 参数完全相同」。
     // 命令类（bash）不拦：失败→改代码→重跑同一条测试是正确行为。
     const callFingerprint = fingerprintToolCall(call.name, args);
+    // v2.8.6 · 连续重复提醒（不阻断）：3/5/8 次时在本次工具结果末尾附一条分析建议。
+    const reminder = this.repeatReminder.observe(call.name, args, callFingerprint);
     const previousCall = this.toolCallLedger.get(callFingerprint);
     if (shouldBlockRepeat(call.name, previousCall)) {
       this.repeatBlockedCount++;
@@ -1986,7 +1993,8 @@ export class TaskLoop {
       args,
       phase: 'executed',
       ok: result.ok,
-      content: result.content,
+      // v2.8.6 · 连续重复提醒随工具结果一起回给模型（不改 system，守住缓存纪律）
+      content: reminder ? `${result.content}\n\n${reminder}` : result.content,
       errorCode: result.errorCode,
       ...(result.display ? { display: result.display } : {}),
     };

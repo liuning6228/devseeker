@@ -41,7 +41,7 @@ describe('team member permissions', () => {
   });
 
   it('plan/skill-create/memory/progress stay Leader-only via MEMBER_EXCLUSIVE_DENY', () => {
-    for (const name of ['create_plan', 'update_plan', 'create_skill', 'memory', 'report_progress']) {
+    for (const name of ['create_plan', 'update_plan', 'create_skill', 'memory', 'report_progress', 'assign_task']) {
       expect(MEMBER_EXCLUSIVE_DENY).toContain(name);
     }
   });

@@ -125,6 +125,7 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set<string>([
   // 规划与委派
   'todo_write',
   'Agent',
+  'assign_task',
   'skill',
   // 运行时验证（MM-3）· 唯一入口是聚合 `browser`：core 档位不暴露 7 个
   // `browser_*` 单用途工具（每份 schema 都要占 tool 定义预算，且模型要在 7 个名字里选）。

@@ -89,6 +89,7 @@ import { guardSend, OutboundRateCounter } from '../core/collab/send-guard.js';
 import { canUseCommTool, isCommTool } from '../core/collab/mode.js';
 // v1.6 · 专家模式只允许临时只读子代理：需要识别可写类型
 import { isWriterSubagentType } from '../core/subagent/types.js';
+import type { SubagentDefinition } from '../core/subagent/types.js';
 import { AntiOscillation } from '../core/collab/anti-oscillation.js';
 import { ContextBudgeter } from '../core/collab/context-budget.js';
 import { Mailbox } from '../core/collab/mailbox.js';
@@ -113,7 +114,7 @@ import {
   MENTION_TIMEOUT_MS,
 } from '../core/collab/mention-obligation.js';
 import { routeDecision, buildDecisionPayload } from '../core/collab/decision.js';
-import { WriteLockTable } from '../core/collab/scope-guard.js';
+import { WriteLockTable, checkReadDeny, checkWriteScope, extractWriteTargets, toWorkspaceRelPath, isWriteTool } from '../core/collab/scope-guard.js';
 import {
   buildGroupDispatchPrompt,
   parseOrgPlan,
@@ -133,6 +134,8 @@ import {
 } from '../core/collab/member-agent.js';
 // v2.8.3 · 团队成员 = 专家模式成员：与主智能体同一套 L0/L1/L2 提示词组装
 import { composeMemberSystemPrompt } from '../core/collab/member-prompt.js';
+import { MemberRuntimeManager, type MemberTask, type MemberRuntime } from '../core/collab/member-runtime.js';
+import { MemberTaskStore } from '../core/collab/member-task-store.js';
 import {
   isDelegateBlockedFor,
   type DelegateContext,
@@ -296,6 +299,7 @@ import { formatApprovedPlanXml, appendPlanToSystemPrompt, formatSpecXml, formatS
 import { SpecManager, type SpecDocument } from '../core/task/spec-manager.js';
 import { createOrchestratorState, advancePhase, type OrchestratorState } from '../core/task/plan-orchestrator.js';
 import { SendMessageTool } from '../core/tools/send_message.js';
+import { AssignTaskTool, type AssignTaskOutcome } from '../core/tools/assign_task.js';
 import { GroupCreateTool } from '../core/tools/group_create.js';
 import { GroupAddMemberTool } from '../core/tools/group_add_member.js';
 import { GroupRenameTool } from '../core/tools/group_rename.js';
@@ -516,6 +520,15 @@ export class DualMindChatPanel {
    * 会得到明确拒绝原因而不是后写覆盖前写。切会话时清空（旧会话的锁不该生效）。
    */
   private readonly writeLocks = new WriteLockTable();
+  /**
+   * v2.8.5 · 团队常驻成员运行时（按 member.id 归属）。
+   *
+   * 与旧「每次任务起一个子代理」不同：成员有自己的 TaskLoop 与任务队列，
+   * 上下文跨任务保留；Leader 通过 `assign_task` 投递，成员完成后写回 Leader 邮箱。
+   */
+  private readonly memberRuntimes = new MemberRuntimeManager();
+  /** v2.8.6 · 成员任务队列持久化（懒初始化；sqlite 未就绪时跳过，不阻断派发） */
+  private memberTaskStore?: MemberTaskStore;
   /**
    * v2.6 · 团队成员的可续跑回调（按会话归属）。
    *
@@ -1138,6 +1151,52 @@ export class DualMindChatPanel {
     this.toolRegistry.register(
       new SendMessageTool({
         findRunningAgent: (agentId) => {
+          // v2.8.5 · 常驻成员优先：运行中注入（下一轮生效）；空闲则作为新任务执行并等待。
+          // 允许 Leader 用成员名/角色寻址（Chat 窗口与 assign_task 都用名字更自然）。
+          let runtime = this.memberRuntimes.get(agentId);
+          if (!runtime) {
+            const team = this.teamStore
+              ?.list(this.currentSession?.id ?? 'default')
+              .find((t) => (t.members ?? []).length > 0 && t.phase === 'executing');
+            const hit = team?.members?.find(
+              (m) => m.name === agentId || m.role === agentId,
+            );
+            if (hit) runtime = this.memberRuntimes.get(hit.id);
+          }
+          if (runtime) {
+            return {
+              description: runtime.displayName,
+              resume: async (msg: string) => {
+                if (runtime.snapshot().state === 'running' && runtime.steer(msg)) {
+                  return { summary: '已注入当前任务（下一个轮边界生效）。', toolCalls: 0 };
+                }
+                const task: MemberTask = {
+                  id: `mmsg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  prompt: `[Leader 消息] ${msg}`,
+                  kind: 'message',
+                  createdAt: Date.now(),
+                };
+                const sid = this.currentSession?.id ?? 'default';
+                const team = this.teamStore
+                  ?.list(sid)
+                  .find((t) => (t.members ?? []).some((m) => m.id === runtime.agentId));
+                if (team) {
+                  this.persistMemberTask({
+                    task,
+                    sessionId: sid,
+                    teamId: team.teamId,
+                    agentId: runtime.agentId,
+                    memberName: runtime.displayName,
+                  });
+                }
+                const r = await runtime.submitAndWait(task);
+                return {
+                  summary: r.ok ? r.summary || '（成员未返回摘要）' : `成员执行失败：${r.error ?? '未知错误'}`,
+                  toolCalls: 0,
+                };
+              },
+            };
+          }
           const entry = this.findMemberResumer(agentId);
           if (entry) {
             return { resume: entry.resume, description: entry.description };
@@ -1433,6 +1492,11 @@ export class DualMindChatPanel {
           }
         },
       }),
+    );
+
+    // v2.8.5 · 团队常驻成员：assign_task（默认非阻塞，成员完成后写回 Leader 邮箱）
+    this.toolRegistry.register(
+      new AssignTaskTool({ assign: (req) => this.handleAssignTask(req) }),
     );
 
     // W7b4b · ask_user_question：工具 await bridge，panel 推消息 + 等 response
@@ -3438,6 +3502,18 @@ export class DualMindChatPanel {
           };
         }
       }
+      // v2.8.5 · 团队成员是常驻专家：Agent 一次性派发会让它绕过任务队列与跨任务上下文，
+      // 统一改走 assign_task（成员名/id 都可寻址）。
+      if (
+        mode === 'team' &&
+        info?.subagentType &&
+        /^team[a-z0-9]+-expert\d+$/i.test(info.subagentType.trim())
+      ) {
+        return {
+          allowed: false,
+          reason: '团队成员是常驻专家，请用 assign_task 投递任务（不要用 Agent 一次性派发）',
+        };
+      }
       // v1.6 · 专家模式只允许临时**只读**子代理：Implement 会取回编辑工具
       if (mode === 'expert' && info?.subagentType && isWriterSubagentType(info.subagentType)) {
         return {
@@ -3872,6 +3948,17 @@ export class DualMindChatPanel {
       // v2.6 · 成员的续跑回调必须随团队删除一起失效：
       // 否则用户还能在被删成员的窗口里发言，真的会再跑一次子代理（消耗 token）。
       for (const m of team.members ?? []) this.memberResumers.delete(m.id);
+      // v2.8.6 · 未完成的成员任务随团队删除一并取消
+      const memberTaskStore = this.getMemberTaskStore();
+      for (const m of team.members ?? []) {
+        try {
+          memberTaskStore?.cancelQueuedForAgent(m.id, Date.now());
+        } catch {
+          /* 忽略持久化失败 */
+        }
+      }
+      // v2.8.5 · 常驻成员运行时随团队删除一起销毁（拒绝后续任务）
+      for (const m of team.members ?? []) this.memberRuntimes.get(m.id)?.dispose();
       store.delete(teamId);
       // v2.3.10 · 连带清掉该团队物化出来的成员专家目录（否则工作区残留过期定义）
       this.removeTeamMemberAgents(teamId);
@@ -4757,7 +4844,8 @@ export class DualMindChatPanel {
           id: `member-${withPlan.teamId}-${i + 1}`,
           name: m.name,
           role: m.role,
-          state: 'pending' as const,
+          // v2.8.5 · 成员是常驻运行时，批准即视为已创建（不再等 Agent 派发回写）
+          state: 'active' as const,
           // v1.6 · 受限写：作用域跟着方案走（缺省 = 只读）
           ...(m.scope && m.scope.length > 0 ? { scope: m.scope } : {}),
           ...(m.goal ? { goal: m.goal } : {}),
@@ -4794,36 +4882,28 @@ export class DualMindChatPanel {
         reason: 'started',
       });
 
-      // 真正创建：Leader 用 Agent 工具真派发子智能体。
-      // v2.1 修正：原先让人调 `create_agent` 是错的 —— 那个工具只写
-      // `.devseeker/agents/<slug>/AGENT.md`（自定义子代理模板），**不会启动任何实例**，
-      // 所以点了创建之后组织架构树永远停在 pending。
+      // v2.8.5 · 成员常驻：不再让 Leader 用 Agent 一次性派发，而是 assign_task 投递任务。
+      // 物化 AGENT.md 仍然需要（assign_task 时按 memberAgentName 解析定义）。
       this.collabModeOverride = 'team';
       const approved = withPlan.plan!;
-      // v2.3.7 · 每个成员物化为专属子代理（有名字、有职责、有工具白名单）；
-      // 拿不到工作区或写盘失败时 specs 为空 → 回退到内置 Research。
-      const specs = this.materializeTeamMemberAgents(withMembers);
-      const byName = new Map(specs.map((s) => [s.member.name, s]));
+      this.materializeTeamMemberAgents(withMembers);
       const roster = approved.members.map((m, i) => {
-        const spec = byName.get(m.name);
-        const type = spec ? spec.agentName : 'Research';
-        // v1.6 · 把目标/首批任务/写作用域写进派发清单：成员是 fresh 上下文，
-        // 不写进 prompt 就等于没分配。
         const hints = [
           m.goal ? `目标：${m.goal}` : '',
           m.initialTask ? `首批任务：${m.initialTask}` : '',
           m.scope && m.scope.length > 0 ? `可写：${m.scope.join('、')}` : '只读',
         ].filter(Boolean).join('；');
-        return `${i + 1}. subagent_type="${type}"  description="${m.name} — ${m.role}"：${m.duty}${hints ? `（${hints}）` : ''}`;
+        const memberId = withMembers.members?.[i]?.id;
+        return `${i + 1}. agent="${m.name}"${memberId ? `（id=${memberId}）` : ''}（${m.role}）：${m.duty}${hints ? `（${hints}）` : ''}`;
       }).join('\n');
       void this.startTask(
-        `方案 v${approved.version} 已批准。请用 Agent 工具在同一轮并行派发 ${approved.members.length} 个团队成员：\n` +
+        `方案 v${approved.version} 已批准。成员已创建为**常驻成员**（保留上下文，可多次指派）。请用 assign_task 指派本轮任务：\n` +
         roster +
         '\n\n调用要求（必须遵守）：\n' +
-        '- 工具用 `Agent`，`subagent_type` **逐个用上面给定的值**（它们已按方案物化为专属专家：有独立 systemPrompt、职责与只读工具集）；同一轮 tool_call 里并行发出，不要串行等待。\n' +
-        '- `description` 必须写成 `<成员名> — <角色>`（例：“支付拆分 — 后端工程师”）：系统靠它把成员从「计划中」绑定到真实 agent。\n' +
-        '- `prompt` 写明本轮要交的产物与需要的上下文；子代理看不到本对话，必须自带全部上下文。\n' +
-        '- **不要用 `create_agent`**：它只写 AGENT.md 模板，不会派发任何智能体（这一步系统已经替你做完了）。',
+        '- 工具用 `assign_task`，`agent` 直接填上面的成员名；默认非阻塞，成员完成后把汇报写进你的邮箱，在下一个轮边界处理。\n' +
+        '- 需要立刻拿到结果才能决策时传 `wait=true`（阻塞到本次任务结束并返回摘要）。\n' +
+        '- 同一轮可并行给多个成员 assign_task；**不要再用 `Agent` 派发团队成员**（成员是常驻专家，不是一次性子代理）。\n' +
+        '- 成员有跨任务记忆；本轮任务仍需自带目标、验收标准与相关路径。',
         undefined,
         { origin: 'system' },
       ).catch((e) => {
@@ -5495,6 +5575,8 @@ export class DualMindChatPanel {
         // 但保留（AC-1.4.1），切回团队再恢复（AC-1.4.2）。
         if (msg.mode === 'team') {
           const resumed = this.resumePausedMembers(this.currentSession?.id ?? 'default');
+          // v2.8.5 · 团队常驻成员：恢复队列
+          this.memberRuntimes.resumeAll();
           this.runtimeCollabMode = 'team';
           if (resumed > 0) {
             this.post({
@@ -5508,6 +5590,8 @@ export class DualMindChatPanel {
           }
         } else {
           const paused = this.pauseActiveMembers(this.currentSession?.id ?? 'default');
+          // v2.8.5 · 团队常驻成员：暂停队列（当前任务允许跑完，不再取新任务）
+          this.memberRuntimes.pauseAll();
           this.runtimeCollabMode = msg.mode;
           // 用户显式选择必须生效：`collabModeOverride` 是「团队创建/执行」留下的强制覆盖，
           // 不清掉会把用户选的专家模式又拽回 team（行为上等于“拒绝降级”）。
@@ -10168,6 +10252,345 @@ export class DualMindChatPanel {
   }
 
   /**
+   * v2.8.5 · assign_task：把任务投递给常驻成员（默认非阻塞）。
+   *
+   * 成员解析顺序：member id → 成员名 → 角色 → 物化 agent 名（team...-expertN）。
+   * 运行时不重复创建：同一 member.id 只有一个常驻 TaskLoop（上下文跨任务保留）。
+   */
+  private async handleAssignTask(req: {
+    agent: string;
+    task: string;
+    context?: string;
+    wait: boolean;
+  }): Promise<AssignTaskOutcome> {
+    const sessionId = this.currentSession?.id ?? 'default';
+    if (!readCollabConfig().enabled || this.effectiveCollabMode() !== 'team') {
+      return { ok: false, message: 'assign_task 仅在团队模式可用（当前不是团队）' };
+    }
+    const team = this.teamStore
+      ?.list(sessionId)
+      .find((t) => t.phase === 'executing' && (t.members?.length ?? 0) > 0);
+    if (!team?.members?.length) {
+      return { ok: false, message: '当前没有执行中的团队或成员' };
+    }
+    const members = team.members;
+    const key = req.agent.trim().toLowerCase();
+    const idx = members.findIndex(
+      (m, i) =>
+        m.id.toLowerCase() === key ||
+        m.name.toLowerCase() === key ||
+        m.role.toLowerCase() === key ||
+        memberAgentName(team.teamId, i + 1).toLowerCase() === key,
+    );
+    if (idx < 0) {
+      return {
+        ok: false,
+        message: `未找到成员 "${req.agent}"。可用成员：${members.map((m) => m.name).join('、')}`,
+      };
+    }
+    const member = members[idx]!;
+    const agentName = memberAgentName(team.teamId, idx + 1);
+    const def = (await this.getSubagentRegistry())?.resolve(agentName);
+    if (!def) {
+      return { ok: false, message: `成员定义 ${agentName} 未找到（AGENT.md 可能尚未物化）` };
+    }
+    const runtime = await this.ensureMemberRuntime(member, agentName, def).catch((e) => {
+      log.warn({ err: String(e), member: member.name }, 'ensureMemberRuntime failed');
+      return undefined;
+    });
+    if (!runtime) {
+      return { ok: false, message: `成员 ${member.name} 的运行时初始化失败（Provider/工作区不可用？）` };
+    }
+    const prompt = [
+      `[Leader 指派任务] ${req.task}`,
+      req.context ? `\n[补充上下文]\n${req.context}` : '',
+      '\n完成后把结论 / 改动 / 风险整理成简报；系统会自动转交给 Leader。',
+    ].join('\n');
+    const task: MemberTask = {
+      id: `mtask-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      prompt,
+      kind: 'assign',
+      createdAt: Date.now(),
+    };
+    // v2.8.6 · 先落库再入队：重载/崩溃后任务不丢
+    this.persistMemberTask({
+      task,
+      sessionId,
+      teamId: team.teamId,
+      agentId: member.id,
+      memberName: member.name,
+    });
+    if (req.wait) {
+      const r = await runtime.submitAndWait(task);
+      return {
+        ok: r.ok,
+        message: r.ok ? `${member.name} 已完成任务` : `${member.name} 执行失败${r.error ? `：${r.error}` : ''}`,
+        ...(r.summary ? { summary: r.summary } : {}),
+      };
+    }
+    const before = runtime.snapshot();
+    runtime.submit(task);
+    const note =
+      before.state === 'paused'
+        ? '已入队（成员当前暂停，切回团队后执行）'
+        : before.state === 'running'
+          ? `已入队（${member.name} 正在执行上一项，完成后按序执行）`
+          : '已开始执行';
+    return {
+      ok: true,
+      message: `已派发给 ${member.name}：${note}。完成后汇报会写入你的邮箱。`,
+    };
+  }
+
+  /**
+   * v2.8.6 · 成员任务持久化（懒初始化）。sqlite 未就绪/写失败都不阻断派发。
+   */
+  private getMemberTaskStore(): MemberTaskStore | undefined {
+    if (this.memberTaskStore) return this.memberTaskStore;
+    if (!this.sqliteDb) return undefined;
+    try {
+      this.memberTaskStore = new MemberTaskStore(this.sqliteDb);
+      return this.memberTaskStore;
+    } catch (e) {
+      log.warn({ err: String(e) }, 'MemberTaskStore init failed');
+      return undefined;
+    }
+  }
+
+  private persistMemberTask(args: {
+    task: MemberTask;
+    sessionId: string;
+    teamId: string;
+    agentId: string;
+    memberName: string;
+  }): void {
+    const store = this.getMemberTaskStore();
+    if (!store) return;
+    try {
+      store.enqueue({
+        taskId: args.task.id,
+        sessionId: args.sessionId,
+        teamId: args.teamId,
+        agentId: args.agentId,
+        memberName: args.memberName,
+        kind: args.task.kind,
+        prompt: args.task.prompt,
+        createdAt: args.task.createdAt,
+      });
+    } catch (e) {
+      log.warn({ err: String(e), taskId: args.task.id }, 'persistMemberTask failed');
+    }
+  }
+
+  /**
+   * 常驻成员运行时（懒创建）：一个成员一个 TaskLoop，上下文跨任务保留。
+   */
+  private async ensureMemberRuntime(
+    member: TeamMemberRecord,
+    agentName: string,
+    def: SubagentDefinition,
+  ): Promise<MemberRuntime> {
+    const existing = this.memberRuntimes.get(member.id);
+    if (existing) return existing;
+
+    const deps = this.buildSubagentRunnerDeps();
+    const writeScope = member.scope;
+    const basePrompt = def.systemPrompt?.trim()
+      ? def.systemPrompt
+      : `你是团队「${member.name}」（${member.role}）。`;
+    const systemPrompt = await this.buildTeamMemberSystemPrompt({
+      systemPrompt: basePrompt,
+      agentType: agentName,
+      ...(writeScope && writeScope.length > 0 ? { writeScope } : {}),
+    });
+
+    const delegateCtx: DelegateContext = {
+      mode: 'team',
+      role: 'worker',
+      depth: 1,
+      maxDepth: MAX_DELEGATION_DEPTH,
+      ...(writeScope && writeScope.length > 0 ? { writeScope } : {}),
+    };
+    const toolFilter = (tool: { name: string }): boolean =>
+      !MEMBER_EXCLUSIVE_DENY.includes(tool.name.toLowerCase()) &&
+      !isDelegateBlockedFor(agentName, tool.name, delegateCtx);
+    const toolGuard = ({
+      name,
+      args,
+    }: {
+      name: string;
+      args: Record<string, unknown>;
+    }): string | null => {
+      const readDenied = checkReadDeny({
+        name,
+        args,
+        ...(deps.workspaceRoot ? { workspaceRoot: deps.workspaceRoot } : {}),
+      });
+      if (readDenied) return readDenied;
+      const scopeDenied = checkWriteScope({
+        name,
+        args,
+        scope: writeScope,
+        ...(deps.workspaceRoot ? { workspaceRoot: deps.workspaceRoot } : {}),
+      });
+      if (scopeDenied) return scopeDenied;
+      if (deps.writeLocks && isWriteTool(name)) {
+        for (const target of extractWriteTargets(name, args)) {
+          const rel = toWorkspaceRelPath(target, deps.workspaceRoot);
+          const got = deps.writeLocks.acquire(rel, member.id);
+          if (!got.ok) {
+            return `文件正被 ${got.owner ?? '其他成员'} 写入（同一文件同一时刻只允许一个成员写），请稍后重试或改让主智能体处理`;
+          }
+        }
+      }
+      return null;
+    };
+    const onToolSettled = ({
+      name,
+      args,
+    }: {
+      name: string;
+      args: Record<string, unknown>;
+      ok: boolean;
+    }): void => {
+      if (!isWriteTool(name) || !deps.writeLocks) return;
+      for (const target of extractWriteTargets(name, args)) {
+        deps.writeLocks.release(toWorkspaceRelPath(target, deps.workspaceRoot), member.id);
+      }
+    };
+
+    const loop = new TaskLoop({
+      provider: deps.provider,
+      toolRegistry: deps.toolRegistry,
+      systemPrompt,
+      ...(deps.workspaceRoot ? { workspaceRoot: deps.workspaceRoot } : {}),
+      agentId: member.id,
+      maxTurns: def.maxTurns || MEMBER_AGENT_MAX_TURNS,
+      toolFilter,
+      toolGuard,
+      onToolSettled,
+      onSafePoint: (turn) => this.drainAgentMailbox(member.id, turn),
+      ...(deps.approvalGate ? { approvalGate: deps.approvalGate } : {}),
+      ...(deps.auditSink ? { auditSink: deps.auditSink } : {}),
+      ...(this.approvalOverridesCache.length > 0
+        ? { approvalOverrides: this.approvalOverridesCache }
+        : {}),
+      ...(this.approvalPolicyTableCache ? { approvalPolicyTable: this.approvalPolicyTableCache } : {}),
+      delegate: { role: agentName, allowBashWrite: deps.writeEnabled !== false },
+      contextManager: new ContextManager({ contextWindow: deps.contextWindow ?? 128_000 }),
+    });
+
+    const runtime = this.memberRuntimes.ensure({
+      agentId: member.id,
+      displayName: member.name,
+      execute: async (task: MemberTask) => {
+        const store = this.getMemberTaskStore();
+        try {
+          store?.markRunning(task.id, Date.now());
+        } catch {
+          /* 持久化失败不阻断执行 */
+        }
+        try {
+          await loop.send(task.prompt);
+          const hist = loop.getHistorySnapshot();
+          const last = [...hist].reverse().find((m) => m.role === 'assistant');
+          const summary = typeof last?.content === 'string' ? last.content : '';
+          try {
+            store?.finish(task.id, { ok: true, summary: summary.slice(0, 4000) }, Date.now());
+          } catch {
+            /* 同上 */
+          }
+          return { ok: true, summary: summary.slice(0, 8000) };
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          try {
+            store?.finish(task.id, { ok: false, error: msg }, Date.now());
+          } catch {
+            /* 同上 */
+          }
+          return { ok: false, summary: '', error: msg };
+        }
+      },
+      onSteer: (text) => loop.appendSystemNote(`[Leader 指令] ${text}`),
+      onReport: (report) => this.deliverMemberReport(member, report.task, report.result),
+    });
+
+    // v2.8.6 · 重载恢复：running → queued 回退，再把 queued 任务按序重新入队。
+    const store = this.getMemberTaskStore();
+    if (store) {
+      try {
+        store.requeueRunningForAgent(member.id);
+        for (const row of store.takeQueued(member.id)) {
+          runtime.submit({
+            id: row.taskId,
+            prompt: row.prompt,
+            kind: row.kind,
+            createdAt: row.createdAt,
+          });
+        }
+      } catch (e) {
+        log.warn({ err: String(e), member: member.name }, 'member task recovery failed');
+      }
+    }
+    return runtime;
+  }
+
+  /** 成员任务完成/失败 → 写线程 + Leader 邮箱 + 空闲唤醒。 */
+  private deliverMemberReport(
+    member: TeamMemberRecord,
+    task: MemberTask,
+    result: { ok: boolean; summary: string; error?: string },
+  ): void {
+    if (!readCollabConfig().enabled) return;
+    const headline = task.prompt.split('\n')[0]?.slice(0, 80) ?? '';
+    const text = result.ok
+      ? `[任务完成] ${headline}\n${result.summary || '（无摘要）'}`
+      : `[任务失败] ${headline}\n${result.error ?? '未知错误'}`;
+    const db = this.sqliteDb;
+    const sessionId = this.currentSession?.id ?? 'default';
+    const now = Date.now();
+    if (db) {
+      try {
+        const threadKey = deriveThreadKey({
+          kind: 'agent-agent',
+          participantIds: [member.id, 'leader'],
+        });
+        const threads = new ThreadStore(db);
+        const team = this.teamStore
+          ?.list(sessionId)
+          .find((t) => (t.members ?? []).some((m) => m.id === member.id));
+        threads.ensureThread({
+          threadKey,
+          sessionId,
+          kind: 'agent-agent',
+          mode: 'team',
+          participants: [
+            { id: member.id, name: member.name, type: 'agent', role: 'worker' },
+            { id: 'leader', name: team?.name ?? '主智能体', type: 'agent', role: 'main' },
+          ],
+          now,
+        });
+        const messageId = `msg-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        threads.appendMessage({
+          threadKey,
+          messageId,
+          ts: now,
+          sender: { id: member.id, name: member.name, type: 'agent', role: 'worker' },
+          recipientIds: ['leader'],
+          kind: 'text',
+          content: { text },
+          delivery: { priority: 'P2', requiresReply: false },
+        });
+        this.pushThreads(sessionId);
+        this.enqueueLeaderSteering(sessionId, threadKey, messageId, text, now);
+      } catch (e) {
+        log.warn({ err: String(e), member: member.name }, 'member report persist failed');
+      }
+    }
+    this.wakeLeaderIfIdle(`${member.name} 完成了一项任务，请查看汇报。`);
+  }
+
+  /**
    * 构建 SubagentRunner 依赖（W6b4）。
    * - provider：优先用当前 activeProvider；否则从 registry 按 defaultProvider 回退
    * - toolRegistry：共享主 registry（Runner 内用 toolFilter 按白名单裁剪）
@@ -11414,6 +11837,14 @@ export class DualMindChatPanel {
   dispose(): void {
     DualMindChatPanel.current = undefined;
     this.taskLoop?.abort();
+    // v2.8.6 · 未完成的成员任务回退为 queued，下次打开会话可恢复
+    try {
+      this.getMemberTaskStore()?.requeueAllRunning(this.currentSession?.id);
+    } catch {
+      /* 持久化失败不阻断 dispose */
+    }
+    // v2.8.5 · 常驻成员运行时：拒绝后续任务（当前任务自然结束）
+    this.memberRuntimes.disposeAll();
     // M7-2 · 回收受控浏览器（异步、不阻塞 dispose；终止子进程 + 关 CDP 连接）
     if (this.browserController) {
       void this.browserController.close().catch(() => undefined);

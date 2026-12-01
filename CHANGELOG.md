@@ -5,6 +5,46 @@ All notable changes to DevSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.6] - 2026-12-01
+
+> 本版合并了原计划的 2.8.5（常驻成员）与 2.8.6（循环防呆 + 任务持久化）。
+
+### 1 · 团队常驻成员 + 任务队列（原 2.8.5）
+
+**背景**：团队成员的"子 agent"此前实际是**一次性子代理**——Leader 用 `Agent` 同轮并行派发，
+每个成员一次调用即销毁，没有跨任务上下文，也不是"被指挥的专家"。
+
+- 每个成员一个**常驻 `MemberRuntime`**（独立 TaskLoop + 任务队列），上下文跨任务保留；
+- Leader 用新增的 **`assign_task`** 投递任务：默认非阻塞，成员完成后把汇报写进 Leader 邮箱，
+  Leader 在下一个轮边界消费；需要立即拿结果时传 `wait=true`；
+- 运行中追问：`appendSystemNote` 注入，成员下一轮生效；空闲追问则作为新任务执行并等待；
+- `Agent` 派发 `team*-expertN` 被拒绝并提示改用 `assign_task`；
+- 切出团队 `pauseAll`、切回 `resumeAll`、删团队/关面板 `dispose`；
+- 成员权限保持"专家同源"：L0/L1/L2 提示词、`skill`、终端、写作用域（越界拒绝）、审批门与写锁；
+  Leader 独占：`switch_mode` / `ask_user_question` / `todo_write` / `create_plan` / `create_skill` /
+  `memory` / `report_progress` / `Agent` / `create_agent` / `group_*` / `assign_task`；
+- 修正执行阶段提示词中"成员没有终端/只读工具集"等过时描述。
+
+### 2 · 连续重复调用提醒（参考 deepseek-harness guard/repeat-tool-reminder）
+
+- 原实现只有"只读发现类 + 上次失败"的硬拦截；新增**不阻断**提醒：同一调用连续 3/5/8 次时，
+  在工具结果末尾附一条"先分析上次结果/换方法"的建议；5 次起附参数预览；
+- `todo_write` / `report_progress` / `create_plan` / `update_plan` 不计数也不打断连续；
+  `get_terminal_output` 重置计数；新用户消息重置；
+- 提醒写入**工具结果**而非 system prompt，保持"system 跨轮全等"的 prompt 缓存纪律。
+
+### 3 · 成员任务持久化（schema v5）
+
+- 新增 `member_tasks` 表（queued → running → done/failed/cancelled）；
+- `assign_task` / `send_message` 先落库再入队；执行前后更新状态；
+- 扩展重载/崩溃后：`running` 回退为 `queued`，成员首次唤醒时按序恢复；
+- 删团队取消未完成任务；面板 dispose 回退 running 供下次恢复；
+- 已知边界：任务内容持久化，但成员**对话上下文**仍为内存态（恢复后重新累积）。
+
+**验证**：`tsc --noEmit`（主工程 + webview-ui）；全量 vitest **294 文件 / 4241 用例通过**
+（新增 21 例：成员运行时 6、assign_task 4、成员任务存储 5、重复提醒 6）；
+eslint 0 error；`esbuild` 与 `vite build` 成功。
+
 ## [2.8.4] - 2026-12-01
 
 ### 1 · 设置面板新增「技能」页：用户级技能可视化配置

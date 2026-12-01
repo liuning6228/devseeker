@@ -54,7 +54,7 @@ export interface SqliteStmtLike {
 }
 
 /** 当前最新 schema 版本；每次新增迁移递增。 */
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 // ─────────── better-sqlite3 包装层 ───────────
 
@@ -654,6 +654,35 @@ CREATE TABLE IF NOT EXISTS teams (
 CREATE INDEX IF NOT EXISTS idx_teams_session ON teams(session_id, updated_at DESC);
 `;
 
+/**
+ * v5 schema：团队成员任务队列（v2.8.6）。
+ *
+ * 常驻成员的任务此前只存在内存里：扩展重载/崩溃后，已入队未执行的任务丢失、
+ * 执行中的任务无法恢复。本表按成员记任务生命周期：
+ * queued → running → done/failed/cancelled。
+ * 重载时把 running 回退为 queued，由下一次 `assign_task` 唤醒成员时按序恢复。
+ */
+export const SCHEMA_V5 = /* sql */ `
+CREATE TABLE IF NOT EXISTS member_tasks (
+  task_id      TEXT PRIMARY KEY,
+  session_id   TEXT NOT NULL,
+  team_id      TEXT NOT NULL,
+  agent_id     TEXT NOT NULL,
+  member_name  TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  prompt       TEXT NOT NULL,
+  state        TEXT NOT NULL,
+  created_at   INTEGER NOT NULL,
+  started_at   INTEGER,
+  finished_at  INTEGER,
+  result_ok    INTEGER,
+  result_summary TEXT,
+  error        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_member_tasks_agent ON member_tasks(agent_id, state, created_at);
+CREATE INDEX IF NOT EXISTS idx_member_tasks_session ON member_tasks(session_id, created_at DESC);
+`;
+
 export function applyMigrations(db: SqliteDatabaseLike): void {
   const row = db.pragma('user_version') as Array<{ user_version: number }> | number;
   // better-sqlite3 pragma(string) 默认返回对象数组；加 `, { simple: true }` 返回数字。
@@ -685,6 +714,11 @@ export function applyMigrations(db: SqliteDatabaseLike): void {
     // 团队阶段与方案（FR-2）
     db.exec(SCHEMA_V4);
     db.pragma('user_version = 4');
+  }
+  if (current < 5) {
+    // v2.8.6 · 团队成员任务队列（常驻成员的任务可跨重载恢复）
+    db.exec(SCHEMA_V5);
+    db.pragma('user_version = 5');
   }
 }
 

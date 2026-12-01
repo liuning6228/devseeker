@@ -57,6 +57,8 @@ export const MEMBER_EXCLUSIVE_DENY: readonly string[] = [
   'create_skill',
   'memory',
   'report_progress',
+  // v2.8.5 · 指派/调度只属于 Leader（成员不得给同伴派活）
+  'assign_task',
 ];
 
 /**
