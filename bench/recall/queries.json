@@ -1,0 +1,707 @@
+{
+  "_comment": "M7-6 · 检索召回回归夹具（治 C7）。100 条中文查询 + 期望命中路径（ground truth 指向本仓真实文件）。由 scripts/bench-recall.mjs 配合一份检索结果 dump（{ id, rankedPaths }[]）计算 hit@10/MRR 写进 docs/BENCH.md。relevantPaths 任一命中即算该查询召回成功。",
+  "_generated": "2026-12-20",
+  "k": 10,
+  "queries": [
+    {
+      "id": "q01-secret-scan",
+      "query": "扫描代码里泄露的密钥和 access key",
+      "relevantPaths": [
+        "src/core/security/secret-scan.ts"
+      ]
+    },
+    {
+      "id": "q02-git-push-gate",
+      "query": "识别 git push 这类交接命令并触发安全检查",
+      "relevantPaths": [
+        "src/core/security/handoff.ts"
+      ]
+    },
+    {
+      "id": "q03-dependency-cve",
+      "query": "解析 npm audit 输出里的依赖漏洞 CVE",
+      "relevantPaths": [
+        "src/core/security/dependency-audit.ts"
+      ]
+    },
+    {
+      "id": "q04-static-hint-inject",
+      "query": "提示 SQL 注入和 eval 动态执行风险",
+      "relevantPaths": [
+        "src/core/security/static-hints.ts"
+      ]
+    },
+    {
+      "id": "q05-ignore-devseekerignore",
+      "query": "读取 .devseekerignore 忽略规则匹配文件",
+      "relevantPaths": [
+        "src/core/security/ignore-rules.ts"
+      ]
+    },
+    {
+      "id": "q06-security-scan-tool",
+      "query": "注册给模型调用的安全扫描工具",
+      "relevantPaths": [
+        "src/core/tools/security_scan.ts"
+      ]
+    },
+    {
+      "id": "q07-evidence-matrix",
+      "query": "判断任务是否提供了合格完成证据",
+      "relevantPaths": [
+        "src/core/verification/evidence-matrix.ts"
+      ]
+    },
+    {
+      "id": "q08-model-tier-config",
+      "query": "选择本地嵌入模型档位 e5 还是 bge",
+      "relevantPaths": [
+        "src/core/index/model-tiers.ts"
+      ]
+    },
+    {
+      "id": "q09-onnx-capability-fallback",
+      "query": "缺少原生库时把向量检索降级为 BM25",
+      "relevantPaths": [
+        "src/core/index/embed-capability.ts"
+      ]
+    },
+    {
+      "id": "q10-embedding-worker",
+      "query": "子进程里加载 ONNX 模型做向量推理",
+      "relevantPaths": [
+        "src/core/index/embedding-worker.ts"
+      ]
+    },
+    {
+      "id": "q11-worker-embedder-ipc",
+      "query": "主进程和 embedding 子进程通过 IPC 通信",
+      "relevantPaths": [
+        "src/core/index/worker-embedder.ts"
+      ]
+    },
+    {
+      "id": "q12-vector-store-similarity",
+      "query": "向量库存储和相似度检索",
+      "relevantPaths": [
+        "src/core/index/vector-store.ts"
+      ]
+    },
+    {
+      "id": "q13-bm25-tokenize",
+      "query": "BM25 词法索引的分词打分",
+      "relevantPaths": [
+        "src/core/index/bm25-index.ts"
+      ]
+    },
+    {
+      "id": "q14-fusion-search",
+      "query": "把向量结果和关键词结果做倒数排名融合",
+      "relevantPaths": [
+        "src/core/index/fusion-searcher.ts"
+      ]
+    },
+    {
+      "id": "q15-graph-symbol-call",
+      "query": "代码符号调用关系图索引",
+      "relevantPaths": [
+        "src/core/index/graph-index.ts"
+      ]
+    },
+    {
+      "id": "q16-repo-map",
+      "query": "生成仓库结构概览图喂给提示词",
+      "relevantPaths": [
+        "src/core/index/repo-map.ts"
+      ]
+    },
+    {
+      "id": "q17-auto-index-trigger",
+      "query": "打开工作区后后台自动建索引",
+      "relevantPaths": [
+        "src/core/index/auto-indexer.ts"
+      ]
+    },
+    {
+      "id": "q18-scanner-walk-files",
+      "query": "遍历工作区文件并跳过忽略目录",
+      "relevantPaths": [
+        "src/core/index/scanner.ts"
+      ]
+    },
+    {
+      "id": "q19-chunker-split",
+      "query": "把长文件切成带重叠的文本块",
+      "relevantPaths": [
+        "src/core/index/chunker.ts"
+      ]
+    },
+    {
+      "id": "q20-dashscope-embedder",
+      "query": "调用云端 embedding 接口批量向量化",
+      "relevantPaths": [
+        "src/core/index/embedder.ts"
+      ]
+    },
+    {
+      "id": "q21-search-codebase-tool",
+      "query": "模型检索代码库的工具入口",
+      "relevantPaths": [
+        "src/core/tools/search_codebase.ts"
+      ]
+    },
+    {
+      "id": "q22-memory-search-recall",
+      "query": "记忆库的语义召回与检索",
+      "relevantPaths": [
+        "src/core/memory/search.ts"
+      ]
+    },
+    {
+      "id": "q23-prompt-l0-identity",
+      "query": "系统提示 L0 身份与纪律模块拼接顺序",
+      "relevantPaths": [
+        "src/core/prompts/layers/identity.ts"
+      ]
+    },
+    {
+      "id": "q24-prompt-builder-layers",
+      "query": "按 L0 到 L3 组装完整系统提示",
+      "relevantPaths": [
+        "src/core/prompts/builder.ts"
+      ]
+    },
+    {
+      "id": "q25-mode-core-tools",
+      "query": "定义默认档位暴露哪些核心工具",
+      "relevantPaths": [
+        "src/core/modes/index.ts"
+      ]
+    },
+    {
+      "id": "q26-index-status-bar",
+      "query": "右下角状态栏显示索引就绪与无向量",
+      "relevantPaths": [
+        "src/ui/index-status-bar.ts"
+      ]
+    },
+    {
+      "id": "q27-panel-approval-gate",
+      "query": "命令审批前做安全预扫描并展示",
+      "relevantPaths": [
+        "src/webview/panel.ts"
+      ]
+    },
+    {
+      "id": "q28-recall-hit-mrr",
+      "query": "计算检索召回率 hit at k 和 MRR",
+      "relevantPaths": [
+        "src/core/index/recall-metrics.ts"
+      ]
+    },
+    {
+      "id": "q29-codebase-index-build",
+      "query": "建索引主流程与持久化快照",
+      "relevantPaths": [
+        "src/core/index/codebase-index.ts"
+      ]
+    },
+    {
+      "id": "q30-local-bert-embedder",
+      "query": "本地直接加载 BERT 模型做向量化",
+      "relevantPaths": [
+        "src/core/index/local-bert-embedder.ts"
+      ]
+    },
+    {
+      "id": "q31-agent-loader",
+      "query": "加载自定义 AGENT.md 代理定义",
+      "relevantPaths": [
+        "src/core/agents/loader.ts"
+      ]
+    },
+    {
+      "id": "q32-agent-parser",
+      "query": "解析 AGENT.md frontmatter 与正文",
+      "relevantPaths": [
+        "src/core/agents/parser.ts"
+      ]
+    },
+    {
+      "id": "q33-cdp-client",
+      "query": "通过 WebSocket 发送 Chrome DevTools 协议命令",
+      "relevantPaths": [
+        "src/core/browser/cdp-client.ts"
+      ]
+    },
+    {
+      "id": "q34-browser-executable",
+      "query": "探测本机 Chrome 或 Edge 可执行文件路径",
+      "relevantPaths": [
+        "src/core/browser/executable.ts"
+      ]
+    },
+    {
+      "id": "q35-browser-session",
+      "query": "启动无头浏览器并建立 CDP 连接",
+      "relevantPaths": [
+        "src/core/browser/session.ts"
+      ]
+    },
+    {
+      "id": "q36-browser-page-ops",
+      "query": "页面快照与元素点击输入等浏览器操作",
+      "relevantPaths": [
+        "src/core/browser/page-ops.ts"
+      ]
+    },
+    {
+      "id": "q37-browser-verify-parse",
+      "query": "解析浏览器验证结果 verdict",
+      "relevantPaths": [
+        "src/core/browser/verify-parse.ts"
+      ]
+    },
+    {
+      "id": "q38-reasoning-cache",
+      "query": "缓存推理内容减少重复思考 token",
+      "relevantPaths": [
+        "src/core/cache/reasoning-cache.ts"
+      ]
+    },
+    {
+      "id": "q39-checkpoint-coordinator",
+      "query": "写前快照与 step 粒度 checkpoint 协调",
+      "relevantPaths": [
+        "src/core/checkpoints/coordinator.ts"
+      ]
+    },
+    {
+      "id": "q40-checkpoint-store",
+      "query": "内容寻址文件池保存与回滚检查点",
+      "relevantPaths": [
+        "src/core/checkpoints/store.ts"
+      ]
+    },
+    {
+      "id": "q41-collab-anti-oscillation",
+      "query": "防止协作任务来回摇摆震荡",
+      "relevantPaths": [
+        "src/core/collab/anti-oscillation.ts"
+      ]
+    },
+    {
+      "id": "q42-bash-write-analyzer",
+      "query": "分析 bash 命令是否会写文件",
+      "relevantPaths": [
+        "src/core/collab/bash-write-analyzer.ts"
+      ]
+    },
+    {
+      "id": "q43-collab-context-budget",
+      "query": "协作团队上下文预算管理",
+      "relevantPaths": [
+        "src/core/collab/context-budget.ts"
+      ]
+    },
+    {
+      "id": "q44-collab-mailbox",
+      "query": "智能体邮箱在安全点投递消息",
+      "relevantPaths": [
+        "src/core/collab/mailbox.ts"
+      ]
+    },
+    {
+      "id": "q45-collab-scope-guard",
+      "query": "成员写作用域与越界写拦截",
+      "relevantPaths": [
+        "src/core/collab/scope-guard.ts"
+      ]
+    },
+    {
+      "id": "q46-collab-task-graph",
+      "query": "团队任务依赖与写作用域冲突检测",
+      "relevantPaths": [
+        "src/core/collab/task-graph.ts"
+      ]
+    },
+    {
+      "id": "q47-worktree-manager",
+      "query": "使用 git worktree 隔离并行任务",
+      "relevantPaths": [
+        "src/core/collab/worktree-manager.ts"
+      ]
+    },
+    {
+      "id": "q48-context-manager",
+      "query": "三级上下文压缩与语义摘要",
+      "relevantPaths": [
+        "src/core/context/manager.ts"
+      ]
+    },
+    {
+      "id": "q49-token-estimate",
+      "query": "中英文混合 token 估算",
+      "relevantPaths": [
+        "src/core/context/token-estimate.ts"
+      ]
+    },
+    {
+      "id": "q50-cost-tracker",
+      "query": "记录会话与全局 token 成本",
+      "relevantPaths": [
+        "src/core/cost/tracker.ts"
+      ]
+    },
+    {
+      "id": "q51-cost-budget",
+      "query": "成本预算限制与告警",
+      "relevantPaths": [
+        "src/core/cost/budget.ts"
+      ]
+    },
+    {
+      "id": "q52-diff-hunk-parser",
+      "query": "解析 unified diff 的 hunk",
+      "relevantPaths": [
+        "src/core/diff/hunk-parser.ts"
+      ]
+    },
+    {
+      "id": "q53-agent-error",
+      "query": "统一 Agent 错误类型与错误归一化",
+      "relevantPaths": [
+        "src/core/errors/AgentError.ts"
+      ]
+    },
+    {
+      "id": "q54-failover-reason",
+      "query": "错误分类决定降级策略",
+      "relevantPaths": [
+        "src/core/errors/failover-reason.ts"
+      ]
+    },
+    {
+      "id": "q55-hook-executor",
+      "query": "执行 hooks 命令并终止进程树",
+      "relevantPaths": [
+        "src/core/hooks/executor.ts"
+      ]
+    },
+    {
+      "id": "q56-hook-manager",
+      "query": "管理 pre post 工具调用钩子",
+      "relevantPaths": [
+        "src/core/hooks/manager.ts"
+      ]
+    },
+    {
+      "id": "q57-ast-chunker",
+      "query": "使用 tree-sitter 按 AST 切分代码块",
+      "relevantPaths": [
+        "src/core/index/ast-chunker.ts"
+      ]
+    },
+    {
+      "id": "q58-auto-indexer",
+      "query": "工作区打开后自动触发建索引",
+      "relevantPaths": [
+        "src/core/index/auto-indexer.ts"
+      ]
+    },
+    {
+      "id": "q59-bm25-codebase-index",
+      "query": "代码库 BM25 词法索引",
+      "relevantPaths": [
+        "src/core/index/bm25-codebase-index.ts"
+      ]
+    },
+    {
+      "id": "q60-chunker",
+      "query": "按行滑窗切分文本块",
+      "relevantPaths": [
+        "src/core/index/chunker.ts"
+      ]
+    },
+    {
+      "id": "q61-embedder",
+      "query": "支持多种 embedding 服务商接口",
+      "relevantPaths": [
+        "src/core/index/embedder.ts"
+      ]
+    },
+    {
+      "id": "q62-embed-capability",
+      "query": "检测原生依赖缺失并降级 BM25",
+      "relevantPaths": [
+        "src/core/index/embed-capability.ts"
+      ]
+    },
+    {
+      "id": "q63-embedding-worker",
+      "query": "在子进程加载 ONNX 模型做嵌入",
+      "relevantPaths": [
+        "src/core/index/embedding-worker.ts"
+      ]
+    },
+    {
+      "id": "q64-graph-extractor",
+      "query": "基于 tree-sitter 提取符号与调用关系",
+      "relevantPaths": [
+        "src/core/index/graph-extractor.ts"
+      ]
+    },
+    {
+      "id": "q65-graph-index",
+      "query": "维护代码符号调用图索引",
+      "relevantPaths": [
+        "src/core/index/graph-index.ts"
+      ]
+    },
+    {
+      "id": "q66-graph-sync",
+      "query": "文件变更时增量同步图索引",
+      "relevantPaths": [
+        "src/core/index/graph-sync.ts"
+      ]
+    },
+    {
+      "id": "q67-hit-expansion",
+      "query": "检索命中后扩展一跳调用关系",
+      "relevantPaths": [
+        "src/core/index/hit-expansion.ts"
+      ]
+    },
+    {
+      "id": "q68-hybrid-lexical",
+      "query": "向量主档与词法融合控制器",
+      "relevantPaths": [
+        "src/core/index/hybrid-lexical.ts"
+      ]
+    },
+    {
+      "id": "q69-local-bert-embedder",
+      "query": "本地加载 BERT 模型做向量化",
+      "relevantPaths": [
+        "src/core/index/local-bert-embedder.ts"
+      ]
+    },
+    {
+      "id": "q70-model-tiers",
+      "query": "本地嵌入模型档位配置",
+      "relevantPaths": [
+        "src/core/index/model-tiers.ts"
+      ]
+    },
+    {
+      "id": "q71-recall-metrics",
+      "query": "计算 hit at k 与 MRR 召回指标",
+      "relevantPaths": [
+        "src/core/index/recall-metrics.ts"
+      ]
+    },
+    {
+      "id": "q72-repo-map",
+      "query": "生成仓库结构概览注入提示词",
+      "relevantPaths": [
+        "src/core/index/repo-map.ts"
+      ]
+    },
+    {
+      "id": "q73-reranker",
+      "query": "基于路径与关键词的重排",
+      "relevantPaths": [
+        "src/core/index/reranker.ts"
+      ]
+    },
+    {
+      "id": "q74-scanner",
+      "query": "扫描工作区文件并过滤忽略目录",
+      "relevantPaths": [
+        "src/core/index/scanner.ts"
+      ]
+    },
+    {
+      "id": "q75-sqlite-vector-store",
+      "query": "SQLite 向量存储与相似度检索",
+      "relevantPaths": [
+        "src/core/index/sqlite-vector-store.ts"
+      ]
+    },
+    {
+      "id": "q76-vector-store",
+      "query": "向量库接口定义",
+      "relevantPaths": [
+        "src/core/index/vector-store.ts"
+      ]
+    },
+    {
+      "id": "q77-index-watcher",
+      "query": "监听文件变化增量更新索引",
+      "relevantPaths": [
+        "src/core/index/watcher.ts"
+      ]
+    },
+    {
+      "id": "q78-worker-embedder",
+      "query": "主进程与嵌入子进程 IPC 通信",
+      "relevantPaths": [
+        "src/core/index/worker-embedder.ts"
+      ]
+    },
+    {
+      "id": "q79-knowledge-index",
+      "query": "私有知识库只检索 markdown 文档",
+      "relevantPaths": [
+        "src/core/knowledge/knowledge-index.ts"
+      ]
+    },
+    {
+      "id": "q80-lsp-bridge",
+      "query": "封装 VSCode LSP 命令桥接",
+      "relevantPaths": [
+        "src/core/lsp/bridge.ts"
+      ]
+    },
+    {
+      "id": "q81-mcp-client",
+      "query": "MCP JSON-RPC 客户端握手与工具调用",
+      "relevantPaths": [
+        "src/core/mcp/client.ts"
+      ]
+    },
+    {
+      "id": "q82-mcp-config",
+      "query": "加载 mcp.json 并展开环境变量",
+      "relevantPaths": [
+        "src/core/mcp/config.ts"
+      ]
+    },
+    {
+      "id": "q83-mcp-registry",
+      "query": "管理 MCP 服务重连与灰化工具",
+      "relevantPaths": [
+        "src/core/mcp/registry.ts"
+      ]
+    },
+    {
+      "id": "q84-mcp-stdio-transport",
+      "query": "MCP stdio 传输与行分帧",
+      "relevantPaths": [
+        "src/core/mcp/stdio-transport.ts"
+      ]
+    },
+    {
+      "id": "q85-mcp-tool-adapter",
+      "query": "把 MCP 工具包装成本地工具",
+      "relevantPaths": [
+        "src/core/mcp/tool-adapter.ts"
+      ]
+    },
+    {
+      "id": "q86-memory-builtin-provider",
+      "query": "内置记忆提供者自动提炼记忆",
+      "relevantPaths": [
+        "src/core/memory/builtin-provider.ts"
+      ]
+    },
+    {
+      "id": "q87-memory-categories",
+      "query": "记忆分类注册表二十二加六类",
+      "relevantPaths": [
+        "src/core/memory/categories.ts"
+      ]
+    },
+    {
+      "id": "q88-memory-explore-inject",
+      "query": "构建记忆树骨架注入上下文",
+      "relevantPaths": [
+        "src/core/memory/explore-inject.ts"
+      ]
+    },
+    {
+      "id": "q89-memory-prefetch",
+      "query": "后台预取记忆并在下一轮注入",
+      "relevantPaths": [
+        "src/core/memory/prefetch.ts"
+      ]
+    },
+    {
+      "id": "q90-memory-snapshot",
+      "query": "构建会话冻结记忆快照",
+      "relevantPaths": [
+        "src/core/memory/snapshot.ts"
+      ]
+    },
+    {
+      "id": "q91-memory-store",
+      "query": "以 JSONL 原子写入记忆记录",
+      "relevantPaths": [
+        "src/core/memory/store.ts"
+      ]
+    },
+    {
+      "id": "q92-memory-task-continuity",
+      "query": "写入任务连续性记忆摘要",
+      "relevantPaths": [
+        "src/core/memory/task-continuity.ts"
+      ]
+    },
+    {
+      "id": "q93-decision-tree",
+      "query": "判断任务是否需要进入规划模式",
+      "relevantPaths": [
+        "src/core/modes/decision-tree.ts"
+      ]
+    },
+    {
+      "id": "q94-modes-gating",
+      "query": "四种模式与工具白名单门控",
+      "relevantPaths": [
+        "src/core/modes/index.ts"
+      ]
+    },
+    {
+      "id": "q95-pdf-extract",
+      "query": "提取 PDF 文本层内容",
+      "relevantPaths": [
+        "src/core/pdf/extract.ts"
+      ]
+    },
+    {
+      "id": "q96-pdf-vision-ocr",
+      "query": "扫描件 PDF 使用视觉 OCR 兜底",
+      "relevantPaths": [
+        "src/core/pdf/vision-ocr.ts"
+      ]
+    },
+    {
+      "id": "q97-problems-bridge",
+      "query": "读取 VSCode 诊断问题列表",
+      "relevantPaths": [
+        "src/core/problems/vscode-bridge.ts"
+      ]
+    },
+    {
+      "id": "q98-prompt-cache-boundary",
+      "query": "计算提示词分层前缀缓存键",
+      "relevantPaths": [
+        "src/core/prompts/cache-boundary.ts"
+      ]
+    },
+    {
+      "id": "q99-context-assembler",
+      "query": "组装文件选中片段等附件上下文",
+      "relevantPaths": [
+        "src/core/prompts/context-assembler.ts"
+      ]
+    },
+    {
+      "id": "q100-environment-probe",
+      "query": "采集操作系统与工作区环境信息",
+      "relevantPaths": [
+        "src/core/prompts/environment-probe.ts"
+      ]
+    }
+  ]
+}

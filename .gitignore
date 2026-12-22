@@ -1,0 +1,44 @@
+# Build
+out/
+dist/
+*.vsix
+*.tsbuildinfo
+
+# Deps
+node_modules/
+.pnpm-store/
+
+# IDE
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local test fixtures
+tmp/
+.tmp-vitest/
+.tmp-*
+coverage/
+evals/out/
+# @vscode/test-electron 下载的 VS Code 运行时（数百 MB，切勿提交）
+.vscode-test/
+test-onnx.js
+test-transformers.js
+
+# Offline BERT model (downloaded by npm run package)
+models/
+# PDF 翻译中文字体（scripts/download-font.mjs 拉取，随 VSIX 分发）
+fonts/
+
+# Old logo preview page
+logo.html
+
+# DualMind runtime data — must NOT be in open-source repo
+.dualmind/
+
+# DevSeeker runtime data
+.devseeker/
+
+# Design docs — internal only, not to be pushed to public remotes
+docs/
